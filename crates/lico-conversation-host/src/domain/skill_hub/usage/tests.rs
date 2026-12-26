@@ -30,17 +30,14 @@ fn real_conversation_events_record_sanitized_local_skill_invocations() {
     .unwrap();
     assert_eq!(receipt["recordedCount"], 3);
 
-    let ledger = store.read_collection(ledger::COLLECTION).unwrap();
-    assert_eq!(
-        ledger["items"]
-            .as_array()
-            .unwrap()
+    let db = super::sqlite_store::SkillUsageSqliteStore::open(&store).unwrap();
+    let rows = db.query_day_buckets(None, None).unwrap();
+    assert_eq!(rows.iter().map(|row| row.count).sum::<u64>(), 3);
+    assert!(
+        !rows
             .iter()
-            .filter_map(|item| item["count"].as_u64())
-            .sum::<u64>(),
-        3
+            .any(|row| row.skill_id.contains("must never be retained"))
     );
-    assert!(!ledger.to_string().contains("must never be retained"));
 }
 
 #[test]
@@ -374,14 +371,9 @@ fn runtime_recording_preserves_backfill_watermark_items() {
     )
     .unwrap();
 
-    let document = store.read_collection(ledger::COLLECTION).unwrap();
-    let items = document["items"].as_array().unwrap();
-    assert!(
-        items
-            .iter()
-            .any(|item| item["kind"] == "skill-usage-scan-source")
-    );
-    assert!(items.iter().any(|item| item["kind"] == "skill-usage-day"));
+    let db = super::sqlite_store::SkillUsageSqliteStore::open(&store).unwrap();
+    assert!(db.count_scan_sources().unwrap() >= 1);
+    assert!(db.count_day_buckets().unwrap() >= 1);
 
     // The surviving watermark still makes the next scan free.
     let rescan = scan(&store, &params).unwrap();

@@ -199,6 +199,11 @@ fn main() -> Result<()> {
     {
         return conversation_host::request_host_stop();
     }
+    if pre_dispatch_args == ["rpc", "conversation-endpoint"] {
+        let info = conversation_host::ensure_endpoint_info()?;
+        println!("{}", serde_json::to_string(&info)?);
+        return Ok(());
+    }
     if pre_dispatch_args == ["rpc", "conversation-host"] {
         panic::set_hook(Box::new(|_| {
             eprintln!("lico conversation RPC host terminated unexpectedly");

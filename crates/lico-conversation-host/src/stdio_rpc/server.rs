@@ -4,7 +4,6 @@ use crate::platform::runtime_adapters::RuntimeAdapterError;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, OnceLock};
-use std::time::Duration;
 
 const MAX_CONVERSATION_SERVICE_ROOTS: usize = 4;
 
@@ -50,6 +49,15 @@ fn notify_catalog_changed() {
         let mut generation = lock.lock().unwrap_or_else(|poison| poison.into_inner());
         *generation += 1;
     }
+    cv.notify_all();
+}
+
+/// Wake `catalog-observe` threads (e.g., on `rpc.cancel` or session EOF)
+/// without bumping the catalog mutation generation.
+fn notify_catalog_waiters() {
+    let hub = catalog_change_hub();
+    let (lock, cv) = &*hub;
+    let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
     cv.notify_all();
 }
 
@@ -215,6 +223,35 @@ where
         let line = read_stdio_rpc_line(&mut reader, STDIO_RPC_MAX_REQUEST_BYTES)?;
         let bytes = match line {
             StdioRpcLine::Eof => {
+                // Cancel observer-only subscriptions (catalog.observe /
+                // conversation.observe) when the client disconnects so their
+                // Condvar waiters exit immediately without delaying shutdown.
+                let observer_entries: Vec<Arc<CancellationEntry>> = cancellations
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .values()
+                    .filter(|entry| {
+                        entry
+                            .turn_handle
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .is_none()
+                    })
+                    .cloned()
+                    .collect();
+                if !observer_entries.is_empty() {
+                    for entry in observer_entries {
+                        entry.flag.store(true, Ordering::Release);
+                        let _guard = entry
+                            .notice
+                            .0
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner());
+                        entry.notice.1.notify_all();
+                    }
+                    notify_catalog_waiters();
+                    store_watch::notify_conversation_store_changed();
+                }
                 // The observer disappeared; the dispatched work did not. Keep
                 // this native host alive until every Agent reaches a terminal
                 // state. Only the explicit conversation cancel operation may
@@ -420,6 +457,7 @@ where
                                 .unwrap_or_else(|poison| poison.into_inner());
                             entry.notice.1.notify_all();
                         }
+                        notify_catalog_waiters();
                         store_watch::notify_conversation_store_changed();
                         if let Some(handle) = entry
                             .turn_handle
@@ -1301,23 +1339,19 @@ fn spawn_catalog_observation<W: Write + Send + 'static>(
             let hub = catalog_change_hub();
             let mut seen_generation = catalog_generation();
             loop {
-                // Wait on the entry notice (cancel) with a bounded wake so
-                // catalog generation bumps are observed promptly even though
-                // they live on a separate condvar.
-                {
-                    let guard = entry
-                        .notice
-                        .0
-                        .lock()
+                // Unified Condvar wait: parks with 0 wakeups/hr while idle and
+                // wakes immediately on either a catalog generation bump or
+                // cancellation (`rpc.cancel` / session EOF).
+                let generation = {
+                    let (lock, cv) = &*hub;
+                    let guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+                    let guard = cv
+                        .wait_while(guard, |generation| {
+                            *generation == seen_generation && !entry.flag.load(Ordering::Acquire)
+                        })
                         .unwrap_or_else(|poison| poison.into_inner());
-                    if !entry.flag.load(Ordering::Acquire) {
-                        let _ = entry
-                            .notice
-                            .1
-                            .wait_timeout(guard, Duration::from_millis(100))
-                            .unwrap_or_else(|poison| poison.into_inner());
-                    }
-                }
+                    *guard
+                };
                 if entry.flag.load(Ordering::Acquire) {
                     let _ = write_stdio_rpc_success_shared(
                         writer.stream(),
@@ -1327,8 +1361,6 @@ fn spawn_catalog_observation<W: Write + Send + 'static>(
                     );
                     break;
                 }
-                let generation = catalog_generation();
-                let _ = &hub;
                 if generation != seen_generation {
                     seen_generation = generation;
                     sequence += 1;

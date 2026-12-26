@@ -1,4 +1,4 @@
-use super::ledger::COLLECTION;
+use super::sqlite_store::SkillUsageSqliteStore;
 use crate::domain::skill_hub::{
     ClientStateStore, Result, Value, json, sanitize_skill_id, string_param,
 };
@@ -16,48 +16,32 @@ pub(super) fn report(store: &ClientStateStore, params: &Value) -> Result<Value> 
     let skill_filter = string_param(params, &["skill", "skillId"], usize::MAX)
         .map(|value| sanitize_skill_id(&value))
         .transpose()?;
-    let document = store.read_collection(COLLECTION)?;
+    let db = SkillUsageSqliteStore::open(store)?;
+    let rows = db.query_day_buckets(agent_filter.as_deref(), skill_filter.as_deref())?;
     let mut total = 0_u64;
     let mut by_agent = BTreeMap::<String, u64>::new();
     let mut by_skill = BTreeMap::<String, u64>::new();
     let mut by_day = BTreeMap::<String, u64>::new();
     let mut all_time_total = 0_u64;
     let mut totals_by_skill = BTreeMap::<String, u64>::new();
-    for item in document
-        .get("items")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-    {
-        let Some((agent_id, skill_id, day_text, count)) = report_item(item) else {
-            continue;
-        };
-        if agent_filter
-            .as_deref()
-            .is_some_and(|value| value != agent_id)
-            || skill_filter
-                .as_deref()
-                .is_some_and(|value| value != skill_id)
-        {
-            continue;
-        }
+    for row in rows {
         // All-time totals ignore the window but honor the same filters.
         all_time_total = all_time_total
-            .checked_add(count)
+            .checked_add(row.count)
             .ok_or_else(|| anyhow!("skill usage report counter overflow"))?;
-        add_count(&mut totals_by_skill, skill_id, count)?;
-        let Ok(day) = parse_date(day_text) else {
+        add_count(&mut totals_by_skill, &row.skill_id, row.count)?;
+        let Ok(day) = parse_date(&row.date) else {
             continue;
         };
         if day < from || day > to {
             continue;
         }
         total = total
-            .checked_add(count)
+            .checked_add(row.count)
             .ok_or_else(|| anyhow!("skill usage report counter overflow"))?;
-        add_count(&mut by_agent, agent_id, count)?;
-        add_count(&mut by_skill, skill_id, count)?;
-        add_count(&mut by_day, day_text, count)?;
+        add_count(&mut by_agent, &row.agent_id, row.count)?;
+        add_count(&mut by_skill, &row.skill_id, row.count)?;
+        add_count(&mut by_day, &row.date, row.count)?;
     }
     Ok(json!({
         "ok": true,
@@ -79,19 +63,6 @@ pub(super) fn report(store: &ClientStateStore, params: &Value) -> Result<Value> 
         "collectionSource": "runtime-skill-invocation-events+history-backfill-scan",
         "privacy": "aggregate-only"
     }))
-}
-
-fn report_item(item: &Value) -> Option<(&str, &str, &str, u64)> {
-    (item.get("kind").and_then(Value::as_str) == Some("skill-usage-day"))
-        .then(|| {
-            Some((
-                item.get("agentId")?.as_str()?,
-                item.get("skillId")?.as_str()?,
-                item.get("date")?.as_str()?,
-                item.get("count")?.as_u64()?,
-            ))
-        })
-        .flatten()
 }
 
 fn report_window(params: &Value) -> Result<(Date, Date)> {

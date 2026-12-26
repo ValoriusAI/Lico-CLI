@@ -602,6 +602,29 @@ fn spawn_host() -> Result<()> {
         .context("conversation host start failed")
 }
 
+/// Ensure the current-generation `conversation-host` is listening and return
+/// connection metadata so desktop clients on Unix can connect directly to the
+/// host's Unix domain socket without keeping a resident `conversation serve --stdio`
+/// byte-relay proxy process alive.
+pub fn ensure_endpoint_info() -> Result<serde_json::Value> {
+    let stream = connect_or_start()?;
+    drop(stream);
+    #[cfg(unix)]
+    if let Some(socket_path) =
+        crate::platform::conversation_host_transport::endpoint_filesystem_socket_path()?
+    {
+        return Ok(serde_json::json!({
+            "ok": true,
+            "transport": "unix",
+            "socketPath": socket_path.to_string_lossy(),
+        }));
+    }
+    Ok(serde_json::json!({
+        "ok": true,
+        "transport": "stdio",
+    }))
+}
+
 pub fn serve_proxy() -> Result<()> {
     let stream = connect_or_start()?;
     let (mut receiver, mut sender) = stream.split();

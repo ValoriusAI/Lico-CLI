@@ -19,6 +19,7 @@ mod backfill;
 mod invocation;
 mod ledger;
 mod report;
+mod sqlite_store;
 #[cfg(test)]
 mod tests;
 

@@ -10,11 +10,11 @@
 //! aggregates per UTC day.
 //!
 //! Idempotency: per-source watermarks (file identity, size, mtime, parsed
-//! byte offset, append guard, scanner revision) make unchanged files free to
-//! skip and append-only growth cheap to resume. Every counted invocation is
-//! also digested (agent + source + vendor call id or record byte offset +
-//! skill); digests persist next to the ledger buckets, so a re-scan after a
-//! rewrite, truncation, or forced refresh never double counts.
+//! byte offset, O(1) boundary-anchor append guard, scanner revision) live in
+//! `skill-usage.sqlite3` so unchanged files are free to skip and append-only
+//! growth resumes without O(N^2) byte-0 re-hashing. Every counted invocation is
+//! digested in `skill_usage_digests`, so a re-scan after a rewrite, truncation,
+//! or forced refresh never double counts.
 //!
 //! Privacy posture matches the agent-usage token scanner: only aggregate
 //! counts, sanitized skill ids, hashed source identities, and invocation
@@ -22,20 +22,20 @@
 //! leave the transcript.
 
 use super::ledger::{self, RecordSource};
+use super::sqlite_store::{
+    FileScanUpdate, InvocationUpdate, ScanSourceRecord, SkillUsageSqliteStore,
+};
 use crate::domain::conversation::history_discovery::{
     HistoryDiscoveryOptions, discover_history_files,
 };
 use crate::domain::conversation::source_catalog::{
     HistoryAdapter, adapter_for_agent, history_roots,
 };
-use crate::domain::skill_hub::{
-    ClientStateStore, Result, Value, bool_param, collection_items_mut, json, string_param,
-};
+use crate::domain::skill_hub::{ClientStateStore, Result, Value, bool_param, json, string_param};
 use anyhow::anyhow;
-use fs2::FileExt;
 use lico_agent_adapter_sdk::skill_invocation_projection::project_history_skill_invocations;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 #[cfg(unix)]
@@ -48,9 +48,9 @@ use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
 pub(super) const SCANNER_REVISION: &str = "skill-usage-backfill-v1";
 const SCAN_SOURCE_KIND: &str = "skill-usage-scan-source";
-const MAX_STORED_DIGESTS: usize = 8_192;
-const HASH_BUFFER_BYTES: usize = 64 * 1024;
-/// Changed files flushed to the ledger per lock acquisition.
+const ANCHOR_PREFIX: &str = "anchor-v2:";
+const ANCHOR_WINDOW_BYTES: u64 = 64 * 1024;
+/// Changed files flushed to SQLite per transaction.
 const SCAN_BATCH_FILES: usize = 128;
 /// One transcript line never grows the read buffer past this bound; a longer
 /// line is skipped as a record while byte accounting keeps the watermark exact.
@@ -130,69 +130,6 @@ struct SourceMetadata {
     file_id: Option<String>,
 }
 
-#[derive(Clone, Default)]
-struct ScanSourceState {
-    file_id: Option<String>,
-    size: u64,
-    modified_ns: u64,
-    parsed_bytes: u64,
-    append_guard: String,
-    digests: BTreeSet<String>,
-    revision: String,
-}
-
-impl ScanSourceState {
-    fn from_json(item: &Value) -> Option<Self> {
-        Some(Self {
-            file_id: item
-                .get("fileId")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            size: item.get("size")?.as_u64()?,
-            modified_ns: item.get("modifiedNs")?.as_u64()?,
-            parsed_bytes: item.get("parsedBytes")?.as_u64()?,
-            append_guard: item
-                .get("appendGuard")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            digests: item
-                .get("digests")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|digest| digest.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            revision: item
-                .get("scannerRevision")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-        })
-    }
-
-    fn to_json(&self, source_key: &str, agent_id: &str) -> Value {
-        json!({
-            "kind": SCAN_SOURCE_KIND,
-            "sourceKey": source_key,
-            "agentId": agent_id,
-            "fileId": self.file_id,
-            "size": self.size,
-            "modifiedNs": self.modified_ns,
-            "parsedBytes": self.parsed_bytes,
-            "appendGuard": self.append_guard,
-            "digests": self.digests.iter().collect::<Vec<_>>(),
-            "scannerRevision": self.revision,
-            "scannedAt": OffsetDateTime::now_utc()
-                .format(&Rfc3339)
-                .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
-        })
-    }
-}
-
 struct Invocation {
     day: String,
     occurred_at: OffsetDateTime,
@@ -217,6 +154,7 @@ pub(super) fn scan(store: &ClientStateStore, params: &Value) -> Result<Value> {
         })
         .transpose()?;
     let force_refresh = bool_param(params, "forceRefresh") == Some(true);
+    let mut db = SkillUsageSqliteStore::open(store)?;
     let mut agents = Vec::new();
     let mut totals = AgentScanStats::default();
     for agent_id in BACKFILL_AGENT_IDS {
@@ -226,7 +164,7 @@ pub(super) fn scan(store: &ClientStateStore, params: &Value) -> Result<Value> {
         if filter_adapter.is_some_and(|filter| filter != adapter) {
             continue;
         }
-        let stats = scan_agent(store, adapter, params, force_refresh)?;
+        let stats = scan_agent(&mut db, adapter, params, force_refresh)?;
         totals.merge(&stats);
         agents.push(stats.to_json(adapter.id()));
     }
@@ -245,7 +183,7 @@ pub(super) fn scan(store: &ClientStateStore, params: &Value) -> Result<Value> {
         "watermark": {
             "collection": ledger::COLLECTION,
             "sourceKind": SCAN_SOURCE_KIND,
-            "sourcesTracked": count_scan_sources(store)?
+            "sourcesTracked": db.count_scan_sources()?
         },
         "collectionSource": RecordSource::Backfill.label(),
         "privacy": "aggregate-only"
@@ -253,7 +191,7 @@ pub(super) fn scan(store: &ClientStateStore, params: &Value) -> Result<Value> {
 }
 
 fn scan_agent(
-    store: &ClientStateStore,
+    db: &mut SkillUsageSqliteStore,
     adapter: HistoryAdapter,
     params: &Value,
     force_refresh: bool,
@@ -269,14 +207,8 @@ fn scan_agent(
         .into_iter()
         .map(|candidate| candidate.path)
         .collect::<BTreeSet<_>>();
-    // Classification snapshot; every file is revalidated against fresh
-    // collection state inside the usage lock before counts are applied.
-    let states = load_scan_states(store, adapter.id())?;
-    // Scan results accumulate in memory and flush in bounded batches: one
-    // lock acquisition, one collection read, and one collection write per
-    // batch instead of per file. A 16 MB ledger across thousands of history
-    // files otherwise rewrites gigabytes and dominates the scan cost.
-    let mut batch: Vec<FileScan> = Vec::new();
+    let states = db.load_scan_states_for_agent(adapter.id())?;
+    let mut batch: Vec<FileScanUpdate> = Vec::new();
     for path in paths {
         if !is_append_format(&path) {
             continue;
@@ -284,19 +216,12 @@ fn scan_agent(
         let Some(metadata) = source_metadata(&path) else {
             continue;
         };
-        let prior = states.get(&source_key(adapter.id(), &path)).cloned();
-        match scan_file_parse(
-            adapter,
-            &path,
-            &metadata,
-            prior.as_ref(),
-            force_refresh,
-            &mut stats,
-        ) {
+        let prior = states.get(&source_key(adapter.id(), &path));
+        match scan_file_parse(adapter, &path, &metadata, prior, force_refresh, &mut stats) {
             Ok(Some(scan)) => {
                 batch.push(scan);
                 if batch.len() >= SCAN_BATCH_FILES
-                    && flush_batch(store, adapter.id(), &mut batch, &mut stats).is_err()
+                    && flush_batch(db, adapter.id(), &mut batch, &mut stats).is_err()
                 {
                     stats.files_failed = stats.files_failed.saturating_add(batch.len() as u64);
                     batch.clear();
@@ -308,30 +233,22 @@ fn scan_agent(
             }
         }
     }
-    if flush_batch(store, adapter.id(), &mut batch, &mut stats).is_err() {
+    if flush_batch(db, adapter.id(), &mut batch, &mut stats).is_err() {
         stats.files_failed = stats.files_failed.saturating_add(batch.len() as u64);
     }
     Ok(stats)
 }
 
-/// Apply a batch of parsed file scans under a single usage-lock acquisition:
-/// the collection is decoded once, scan sources and day buckets are indexed
-/// by key so every update lands in O(1), and the document is written once.
 fn flush_batch(
-    store: &ClientStateStore,
+    db: &mut SkillUsageSqliteStore,
     agent_id: &str,
-    batch: &mut Vec<FileScan>,
+    batch: &mut Vec<FileScanUpdate>,
     stats: &mut AgentScanStats,
 ) -> Result<()> {
     if batch.is_empty() {
         return Ok(());
     }
-    let lock = ledger::usage_lock(store)?;
-    lock.lock_exclusive()?;
-    let recorded = record_file_scans_batch(store, agent_id, batch);
-    let unlock_result = lock.unlock();
-    let counts = recorded?;
-    unlock_result?;
+    let counts = db.apply_file_scans_batch(agent_id, batch)?;
     for (added, duplicates) in counts {
         stats.invocations_added = stats.invocations_added.saturating_add(added);
         stats.invocations_duplicate = stats.invocations_duplicate.saturating_add(duplicates);
@@ -340,25 +257,17 @@ fn flush_batch(
     Ok(())
 }
 
-struct FileScan {
-    key: String,
-    path: std::path::PathBuf,
-    metadata: SourceMetadata,
-    parsed: ParsedFile,
-    append: bool,
-}
-
-/// Classify and parse one file without touching the ledger. Returns `None`
-/// for unchanged files; the batch flush applies every returned scan under
-/// one lock and revalidates digests against fresh collection state.
+/// Classify and parse one file without touching SQLite. Returns `None` for
+/// unchanged files; the batch flush commits every returned update in one
+/// SQLite transaction and deduplicates against `skill_usage_digests`.
 fn scan_file_parse(
     adapter: HistoryAdapter,
     path: &Path,
     metadata: &SourceMetadata,
-    prior: Option<&ScanSourceState>,
+    prior: Option<&ScanSourceRecord>,
     force_refresh: bool,
     stats: &mut AgentScanStats,
-) -> Result<Option<FileScan>> {
+) -> Result<Option<FileScanUpdate>> {
     let agent_id = adapter.id();
     let key = source_key(agent_id, path);
     let current_revision = prior.is_some_and(|state| state.revision == SCANNER_REVISION);
@@ -388,6 +297,7 @@ fn scan_file_parse(
         0
     };
     let parsed = parse_file_range(path, start_offset)?;
+    let guard = append_guard(path, parsed.end_bytes)?;
     stats.files_scanned = stats.files_scanned.saturating_add(1);
     stats.invocations_found = stats
         .invocations_found
@@ -400,108 +310,31 @@ fn scan_file_parse(
     } else {
         stats.files_replaced = stats.files_replaced.saturating_add(1);
     }
-    Ok(Some(FileScan {
-        key,
-        path: path.to_path_buf(),
-        metadata: SourceMetadata {
-            modified_ns: metadata.modified_ns,
-            size: metadata.size,
-            file_id: metadata.file_id.clone(),
-        },
-        parsed,
+    let invocations = parsed
+        .invocations
+        .into_iter()
+        .map(|invocation| {
+            let digest =
+                invocation_digest(agent_id, &key, &invocation.dedup_key, &invocation.skill_id);
+            InvocationUpdate {
+                day: invocation.day,
+                occurred_at: invocation.occurred_at,
+                skill_id: invocation.skill_id,
+                digest,
+            }
+        })
+        .collect();
+    Ok(Some(FileScanUpdate {
+        source_key: key,
+        file_id: metadata.file_id.clone(),
+        size: metadata.size,
+        modified_ns: metadata.modified_ns,
+        parsed_bytes: parsed.end_bytes,
+        append_guard: guard,
+        revision: SCANNER_REVISION.to_owned(),
         append,
+        invocations,
     }))
-}
-
-/// Apply a batch of file scans inside the usage lock: dedup against fresh
-/// state, merge day buckets, and advance every watermark in one document
-/// write. Scan sources update in place (or push when new) so the key index
-/// built once per batch never invalidates.
-fn record_file_scans_batch(
-    store: &ClientStateStore,
-    agent_id: &str,
-    batch: &[FileScan],
-) -> Result<Vec<(u64, u64)>> {
-    let mut document = store.read_collection(ledger::COLLECTION)?;
-    let items = collection_items_mut(&mut document)?;
-    let mut source_positions = std::collections::HashMap::new();
-    for (index, item) in items.iter().enumerate() {
-        if item.get("kind").and_then(Value::as_str) == Some(SCAN_SOURCE_KIND)
-            && let Some(key) = item.get("sourceKey").and_then(Value::as_str)
-        {
-            source_positions.insert(key.to_owned(), index);
-        }
-    }
-    let mut bucket_positions = ledger::bucket_positions(items);
-    let mut results = Vec::with_capacity(batch.len());
-    for scan in batch {
-        let metadata = &scan.metadata;
-        let parsed = &scan.parsed;
-        let mut fresh = source_positions
-            .get(scan.key.as_str())
-            .and_then(|index| ScanSourceState::from_json(&items[*index]))
-            .unwrap_or_default();
-        let mut added = 0_u64;
-        let mut duplicates = 0_u64;
-        let mut by_day = BTreeMap::<String, (BTreeMap<String, u64>, OffsetDateTime)>::new();
-        for invocation in &parsed.invocations {
-            let digest = invocation_digest(
-                agent_id,
-                &scan.key,
-                &invocation.dedup_key,
-                &invocation.skill_id,
-            );
-            if !fresh.digests.insert(digest) {
-                duplicates = duplicates.saturating_add(1);
-                continue;
-            }
-            let entry = by_day
-                .entry(invocation.day.clone())
-                .or_insert_with(|| (BTreeMap::new(), invocation.occurred_at));
-            *entry.0.entry(invocation.skill_id.clone()).or_default() += 1;
-            if invocation.occurred_at > entry.1 {
-                entry.1 = invocation.occurred_at;
-            }
-            added = added.saturating_add(1);
-        }
-        for (day, (counts, occurred_at)) in &by_day {
-            ledger::upsert_day_buckets_with_positions(
-                items,
-                &mut bucket_positions,
-                agent_id,
-                day,
-                counts,
-                *occurred_at,
-            )?;
-        }
-        if !scan.append || parsed.end_bytes > fresh.parsed_bytes {
-            fresh.parsed_bytes = parsed.end_bytes;
-            fresh.size = metadata.size;
-            fresh.modified_ns = metadata.modified_ns;
-            fresh.file_id = metadata.file_id.clone();
-            fresh.append_guard = append_guard(&scan.path, parsed.end_bytes)?;
-        }
-        fresh.revision = SCANNER_REVISION.to_owned();
-        if fresh.digests.len() > MAX_STORED_DIGESTS {
-            fresh.digests = fresh
-                .digests
-                .iter()
-                .take(MAX_STORED_DIGESTS)
-                .cloned()
-                .collect();
-        }
-        let record = fresh.to_json(&scan.key, agent_id);
-        match source_positions.get(scan.key.as_str()) {
-            Some(index) => items[*index] = record,
-            None => {
-                source_positions.insert(scan.key.clone(), items.len());
-                items.push(record);
-            }
-        }
-        results.push((added, duplicates));
-    }
-    store.write_collection(ledger::COLLECTION, document)?;
-    Ok(results)
 }
 
 fn parse_file_range(path: &Path, start_offset: u64) -> Result<ParsedFile> {
@@ -633,40 +466,6 @@ fn utc_day(value: &OffsetDateTime) -> Result<String> {
     Ok(value.date().format(&format)?)
 }
 
-fn load_scan_states(
-    store: &ClientStateStore,
-    agent_id: &str,
-) -> Result<BTreeMap<String, ScanSourceState>> {
-    let document = store.read_collection(ledger::COLLECTION)?;
-    Ok(document
-        .get("items")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-        .iter()
-        .filter(|item| {
-            item.get("kind").and_then(Value::as_str) == Some(SCAN_SOURCE_KIND)
-                && item.get("agentId").and_then(Value::as_str) == Some(agent_id)
-        })
-        .filter_map(|item| {
-            let key = item.get("sourceKey")?.as_str()?.to_string();
-            Some((key, ScanSourceState::from_json(item)?))
-        })
-        .collect())
-}
-
-fn count_scan_sources(store: &ClientStateStore) -> Result<u64> {
-    let document = store.read_collection(ledger::COLLECTION)?;
-    Ok(document
-        .get("items")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-        .iter()
-        .filter(|item| item.get("kind").and_then(Value::as_str) == Some(SCAN_SOURCE_KIND))
-        .count() as u64)
-}
-
 fn source_metadata(path: &Path) -> Option<SourceMetadata> {
     let metadata = fs::symlink_metadata(path).ok()?;
     if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
@@ -693,29 +492,41 @@ fn source_metadata(path: &Path) -> Option<SourceMetadata> {
     })
 }
 
-fn append_guard(path: &Path, guarded_bytes: u64) -> Result<String> {
-    let file = fs::File::open(path)?;
+/// O(1) boundary-anchor hash: hashes the first 64 KiB and the last 64 KiB
+/// before `guarded_bytes` (plus `guarded_bytes`), eliminating O(N^2) byte-0
+/// full-file SHA-256 re-hashing on every append to large transcripts.
+pub(super) fn append_guard(path: &Path, guarded_bytes: u64) -> Result<String> {
+    let mut file = fs::File::open(path)?;
     if file.metadata()?.len() < guarded_bytes {
         return Err(anyhow!(
             "skill usage scan append guard exceeds source length"
         ));
     }
-    let mut limited = file.take(guarded_bytes);
     let mut hasher = Sha256::new();
-    hasher.update(b"lico.skill-usage-scan-source-v1\0");
-    let mut buffer = vec![0_u8; HASH_BUFFER_BYTES];
-    loop {
-        let read = limited.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
+    hasher.update(b"lico.skill-usage-append-anchor-v2\0");
+    hasher.update(guarded_bytes.to_le_bytes());
+
+    let head_len = guarded_bytes.min(ANCHOR_WINDOW_BYTES) as usize;
+    if head_len > 0 {
+        let mut head = vec![0_u8; head_len];
+        file.read_exact(&mut head)?;
+        hasher.update(&head);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+
+    if guarded_bytes > ANCHOR_WINDOW_BYTES {
+        let tail_start = guarded_bytes - ANCHOR_WINDOW_BYTES;
+        file.seek(SeekFrom::Start(tail_start))?;
+        let mut tail = vec![0_u8; ANCHOR_WINDOW_BYTES as usize];
+        file.read_exact(&mut tail)?;
+        hasher.update(b"\0tail\0");
+        hasher.update(&tail);
+    }
+
+    Ok(format!("{ANCHOR_PREFIX}{:x}", hasher.finalize()))
 }
 
 fn append_guard_matches(path: &Path, guarded_bytes: u64, expected: &str) -> bool {
-    !expected.is_empty()
+    expected.starts_with(ANCHOR_PREFIX)
         && append_guard(path, guarded_bytes)
             .map(|observed| observed == expected)
             .unwrap_or(false)

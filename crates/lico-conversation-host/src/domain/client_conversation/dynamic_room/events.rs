@@ -175,6 +175,7 @@ impl From<&LivePrismRun> for LiveRunSnapshot {
 #[derive(Default)]
 struct HubState {
     room_seq: HashMap<String, u64>,
+    room_durable_gen: HashMap<String, u64>,
     room_events: HashMap<String, VecDeque<PrismProgressEvent>>,
     runs: HashMap<String, LivePrismRun>,
     settled_order: HashMap<String, VecDeque<String>>,
@@ -623,6 +624,26 @@ impl PrismEventHub {
         guard.room_seq.get(conversation_id).copied().unwrap_or(0)
     }
 
+    pub fn latest_durable_gen(&self, conversation_id: &str) -> u64 {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .room_durable_gen
+            .get(conversation_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn notify_durable_event(&self, conversation_id: &str) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = guard
+            .room_durable_gen
+            .entry(conversation_id.to_owned())
+            .or_insert(0);
+        *entry = entry.wrapping_add(1);
+        drop(guard);
+        self.changed.notify_all();
+    }
+
     pub fn progress_events_for_run(
         &self,
         conversation_id: &str,
@@ -689,6 +710,55 @@ impl PrismEventHub {
             .unwrap_or_else(|p| p.into_inner());
         let latest = guard.room_seq.get(conversation_id).copied().unwrap_or(0);
         (latest, latest > since_progress_seq)
+    }
+
+    /// Block on `Condvar::wait_timeout` until either `latest_progress_seq(room) > since_progress_seq`
+    /// or `latest_durable_gen(room) != since_durable_gen`, or `timeout` elapses.
+    pub fn wait_for_room_change(
+        &self,
+        conversation_id: &str,
+        since_progress_seq: u64,
+        since_durable_gen: u64,
+        timeout: Duration,
+    ) -> (u64, bool) {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let current_seq = guard.room_seq.get(conversation_id).copied().unwrap_or(0);
+        let current_durable = guard
+            .room_durable_gen
+            .get(conversation_id)
+            .copied()
+            .unwrap_or(0);
+        if current_seq > since_progress_seq
+            || current_durable != since_durable_gen
+            || timeout.is_zero()
+        {
+            return (
+                current_seq,
+                current_seq > since_progress_seq || current_durable != since_durable_gen,
+            );
+        }
+        let (guard, _) = self
+            .changed
+            .wait_timeout_while(guard, timeout, |state| {
+                state.room_seq.get(conversation_id).copied().unwrap_or(0) <= since_progress_seq
+                    && state
+                        .room_durable_gen
+                        .get(conversation_id)
+                        .copied()
+                        .unwrap_or(0)
+                        == since_durable_gen
+            })
+            .unwrap_or_else(|p| p.into_inner());
+        let latest = guard.room_seq.get(conversation_id).copied().unwrap_or(0);
+        let latest_durable = guard
+            .room_durable_gen
+            .get(conversation_id)
+            .copied()
+            .unwrap_or(0);
+        (
+            latest,
+            latest > since_progress_seq || latest_durable != since_durable_gen,
+        )
     }
 }
 

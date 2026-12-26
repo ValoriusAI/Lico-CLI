@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::catalog::TargetCandidate;
 
@@ -12,6 +12,7 @@ use super::catalog::TargetCandidate;
 /// not a durable model, so the persisted cache never keeps it.
 const CODEX_RESERVE_MODEL: &str = "gpt-reserve";
 const BUILTIN_FALLBACK_SOURCE: &str = "builtin-fallback";
+const MODEL_CATALOGS_DIR: &str = "model-catalogs";
 use crate::port::AgentTargetPort;
 use lico_client_state::{
     ClientStateStore, TARGET_DISCOVERY_CACHE_SCHEMA as CACHE_SCHEMA, TargetRouteRecord,
@@ -27,6 +28,7 @@ pub(super) fn persist_discovery_cache(
         .iter()
         .filter_map(|candidate| {
             cache_record(
+                store,
                 candidate,
                 cached_at,
                 archived.get(candidate.target.as_str()),
@@ -56,13 +58,15 @@ pub(super) fn upsert_discovery_cache_many(
         let archived = records
             .iter()
             .filter_map(|record| {
-                persisted_scan_catalog(record.extension.get("modelCatalog"))
+                read_archived_catalog_for_target(store, &record.target)
+                    .or_else(|| persisted_scan_catalog(record.extension.get("modelCatalog")))
                     .map(|catalog| (record.target.clone(), catalog))
             })
             .collect::<BTreeMap<_, _>>();
         records.retain(|record| !selected.contains(record.target.as_str()));
         for &candidate in candidates {
             if let Some(record) = cache_record(
+                store,
                 candidate,
                 cached_at,
                 archived.get(candidate.target.as_str()),
@@ -108,7 +112,9 @@ pub(super) fn hydrate_model_catalog(
     if model_catalog_has_models(candidate.model_catalog.as_ref()) {
         return;
     }
-    if let Ok(Some(record)) = store.target_route(&candidate.target)
+    if let Some(archived) = read_archived_catalog_for_target(store, &candidate.target) {
+        candidate.model_catalog = Some(archived);
+    } else if let Ok(Some(record)) = store.target_route(&candidate.target)
         && let Some(archived) = persisted_scan_catalog(record.extension.get("modelCatalog"))
     {
         candidate.model_catalog = Some(archived);
@@ -121,6 +127,7 @@ pub(super) fn hydrate_model_catalog(
 }
 
 fn cache_record(
+    store: &ClientStateStore,
     candidate: &TargetCandidate,
     cached_at: u64,
     archived_catalog: Option<&Value>,
@@ -139,7 +146,14 @@ fn cache_record(
     if let Some(catalog) =
         persistable_model_catalog(candidate.model_catalog.as_ref(), archived_catalog)
     {
-        extension.insert("modelCatalog".to_string(), catalog);
+        // Keep the full archived catalog in a dedicated compact per-target
+        // file read lazily on hydration, and persist only a lightweight
+        // `modelCatalogSummary` inside `target-discovery-cache.json`.
+        let _ = write_archived_catalog_for_target(store, &candidate.target, &catalog);
+        extension.insert(
+            "modelCatalogSummary".to_string(),
+            model_catalog_summary(&catalog),
+        );
     }
     if !candidate.available_sources.is_empty()
         && let Ok(sources) = serde_json::to_value(&candidate.available_sources)
@@ -171,10 +185,90 @@ fn archived_model_catalogs(store: &ClientStateStore) -> BTreeMap<String, Value> 
         .into_iter()
         .flatten()
         .filter_map(|record| {
-            persisted_scan_catalog(record.extension.get("modelCatalog"))
+            read_archived_catalog_for_target(store, &record.target)
+                .or_else(|| persisted_scan_catalog(record.extension.get("modelCatalog")))
                 .map(|catalog| (record.target, catalog))
         })
         .collect()
+}
+
+fn archived_catalog_path(store: &ClientStateStore, target: &str) -> Option<PathBuf> {
+    let trimmed = target.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(
+        store
+            .root()
+            .join(MODEL_CATALOGS_DIR)
+            .join(format!("{trimmed}.json")),
+    )
+}
+
+fn read_archived_catalog_for_target(store: &ClientStateStore, target: &str) -> Option<Value> {
+    let path = archived_catalog_path(store, target)?;
+    let raw = fs::read(&path).ok()?;
+    let parsed: Value = serde_json::from_slice(&raw).ok()?;
+    persisted_scan_catalog(Some(&parsed))
+}
+
+fn write_archived_catalog_for_target(
+    store: &ClientStateStore,
+    target: &str,
+    catalog: &Value,
+) -> Result<()> {
+    let Some(path) = archived_catalog_path(store, target) else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        lico_foundation::platform::file_security::ensure_private_dir(parent)?;
+    }
+    let bytes = serde_json::to_vec(catalog)?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, bytes)?;
+    let _ = lico_foundation::platform::file_security::harden_private_path(&tmp);
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn model_catalog_summary(catalog: &Value) -> Value {
+    let models = catalog
+        .get("models")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let count = models.len();
+    let status = catalog
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("available");
+    let default_model = catalog
+        .get("defaultModel")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let sources = catalog.get("sources").cloned().unwrap_or_else(|| json!([]));
+    let encoded = serde_json::to_vec(catalog).unwrap_or_default();
+    let revision = format!("{:016x}", fnv1a64(&encoded));
+    json!({
+        "status": status,
+        "modelCount": count,
+        "defaultModel": default_model,
+        "sources": sources,
+        "revision": revision,
+    })
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 fn persistable_model_catalog(live: Option<&Value>, archived: Option<&Value>) -> Option<Value> {
@@ -373,9 +467,10 @@ mod tests {
         }));
         persist_discovery_cache(&store, &[item]).unwrap();
         let document = store.read_collection(COLLECTION).unwrap();
-        let models = document["items"][0]["modelCatalog"]["models"]
-            .as_array()
-            .unwrap();
+        assert!(document["items"][0].get("modelCatalog").is_none());
+        assert_eq!(document["items"][0]["modelCatalogSummary"]["modelCount"], 1);
+        let archived = read_archived_catalog_for_target(&store, "codex").unwrap();
+        let models = archived["models"].as_array().unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0]["name"], "gpt-6-luna");
         let _ = fs::remove_dir_all(root);
@@ -398,7 +493,15 @@ mod tests {
         assert_eq!(item["schemaVersion"], CACHE_SCHEMA);
         assert!(item.get("detail").is_none());
         assert!(item.get("historyRoots").is_none());
-        assert_eq!(item["modelCatalog"]["models"][0]["name"], "gemini-3");
+        assert!(item.get("modelCatalog").is_none());
+        assert_eq!(item["modelCatalogSummary"]["modelCount"], 1);
+        assert!(
+            item["modelCatalogSummary"]["revision"]
+                .as_str()
+                .is_some_and(|rev| rev.len() == 16)
+        );
+        let archived = read_archived_catalog_for_target(&store, "codex").unwrap();
+        assert_eq!(archived["models"][0]["name"], "gemini-3");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -420,10 +523,13 @@ mod tests {
         upsert_discovery_cache(&store, &empty).unwrap();
 
         let route = store.target_route("codex").unwrap().unwrap();
+        assert!(route.extension.get("modelCatalog").is_none());
         assert_eq!(
-            route.extension.get("modelCatalog").unwrap()["models"][0]["name"],
-            "gemini-3"
+            route.extension.get("modelCatalogSummary").unwrap()["modelCount"],
+            1
         );
+        let archived = read_archived_catalog_for_target(&store, "codex").unwrap();
+        assert_eq!(archived["models"][0]["name"], "gemini-3");
         let _ = fs::remove_dir_all(dir);
     }
 

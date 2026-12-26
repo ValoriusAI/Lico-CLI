@@ -211,6 +211,19 @@ pub fn endpoint_name_for_root(root: &Path) -> Result<interprocess::local_socket:
     endpoint_name_from_token(&token)
 }
 
+/// Filesystem path of the Unix domain socket backing `GenericNamespaced` on
+/// platforms that bind namespaced local sockets under `/tmp/` (such as macOS).
+/// Returns `None` if no filesystem socket exists at that path (for example on
+/// Linux abstract sockets or Windows named pipes).
+#[cfg(unix)]
+pub fn endpoint_filesystem_socket_path() -> Result<Option<PathBuf>> {
+    let root = lico_foundation::platform::paths::portable_data_dir()?;
+    let token = ensure_endpoint_token_for_root(&root)?;
+    let generation = executable_generation().context("conversation endpoint unavailable")?;
+    let path = PathBuf::from(format!("/tmp/licoup-conversation-{token}-{generation}"));
+    Ok(fs::symlink_metadata(&path).is_ok().then_some(path))
+}
+
 pub fn connect() -> io::Result<Stream> {
     let name = endpoint_name().map_err(io::Error::other)?;
     let stream = Stream::connect(name)?;

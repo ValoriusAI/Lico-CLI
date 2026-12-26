@@ -218,6 +218,7 @@ pub(super) fn wait_runs(
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
 
     loop {
+        let durable_gen = hub.map(|h| h.latest_durable_gen(room)).unwrap_or(0);
         let now_ms = now_unix_ms();
         let live_map = hub.map(|h| h.live_runs_for_room(room)).unwrap_or_default();
         let latest_event_seq = store.latest_event_sequence(room)?.max(0) as u64;
@@ -354,12 +355,24 @@ pub(super) fn wait_runs(
             }));
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let max_slice_ms = stall_timeout_ms.map(|t| t.clamp(25, 250)).unwrap_or(500);
-        let slice = remaining.min(Duration::from_millis(max_slice_ms));
         if let Some(h) = hub {
-            h.wait_for_change(room, latest_progress_seq, slice);
+            let slice = if let Some(t) = stall_timeout_ms {
+                remaining.min(Duration::from_millis(t.clamp(25, 250)))
+            } else if since_event_seq.is_none() {
+                // Pure progress/run wait: park on the Condvar for the entire
+                // remaining window with zero periodic SQLite wakeups.
+                remaining
+            } else if active_count == 0 {
+                // Idle room watching durable events: park on the Condvar and
+                // only cross-check external CLI writes every 5s.
+                remaining.min(Duration::from_secs(5))
+            } else {
+                remaining.min(Duration::from_millis(500))
+            };
+            h.wait_for_room_change(room, latest_progress_seq, durable_gen, slice);
         } else {
-            std::thread::sleep(slice);
+            let max_slice_ms = stall_timeout_ms.map(|t| t.clamp(25, 250)).unwrap_or(500);
+            std::thread::sleep(remaining.min(Duration::from_millis(max_slice_ms)));
         }
     }
 }

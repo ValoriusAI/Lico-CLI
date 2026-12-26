@@ -1,32 +1,39 @@
-//! Private bounded projection cache for browse-mode conversation rows.
+//! Private bounded SQLite projection cache for browse-mode conversation rows.
 //!
 //! A browse row is derived state: the same source files produce the same
-//! visible row until the source changes. Caching that projection beneath the
-//! client-state root removes whole-file re-parsing for warm pages. The cache is
-//! strictly bounded (256 entries, 8 MiB), keyed by adapter, canonical identity,
-//! source size, and modification metadata, schema-versioned, written
-//! atomically, and discarded as a whole on schema mismatch, corruption, or
-//! ambiguity (fail-closed). Cached content is the same newest-page, redacted
-//! browse projection the page already renders; the full transcript stays in the
-//! single-session read path.
+//! visible row until the source changes. Storing projections in an indexed
+//! SQLite WAL database beneath the client-state root eliminates whole-file
+//! 8 MiB JSON reads/rewrites and repeated serialization churn while keeping
+//! point lookups O(1) and concurrent publications naturally row-merged.
+//! The cache is strictly bounded (256 entries, 8 MiB), keyed by adapter,
+//! canonical identity, source size, and modification metadata, schema-versioned,
+//! and discarded as a whole on schema mismatch, corruption, or ambiguity
+//! (fail-closed).
 
 use crate::domain::conversation::parameters::text_param;
 use crate::domain::conversation::paths::expand_home;
 use fs2::FileExt;
+use lico_foundation::platform::file_security::{
+    ensure_private_dir, harden_private_path, open_private_lock_file,
+};
 use lico_foundation::platform::paths::portable_data_dir;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub(crate) const HISTORY_PROJECTION_CACHE_SCHEMA: &str = "licoup.history-projection-cache/v7";
+pub(crate) const HISTORY_PROJECTION_CACHE_SCHEMA: &str = "licoup.history-projection-cache/v8";
 pub(crate) const MAX_PROJECTION_CACHE_ENTRIES: usize = 256;
 pub(crate) const MAX_PROJECTION_CACHE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_PROJECTION_CACHE_FILE_BYTES: usize = MAX_PROJECTION_CACHE_BYTES + 4096;
-const HISTORY_PROJECTION_CACHE_FILE: &str = "history-projections.json";
+const MAX_PROJECTION_CACHE_FILE_BYTES: usize = MAX_PROJECTION_CACHE_BYTES * 2;
+const HISTORY_PROJECTION_CACHE_FILE: &str = "history-projections.sqlite3";
+const HISTORY_PROJECTION_INIT_LOCK: &str = ".history-projections.init.lock";
+const LEGACY_JSON_CACHE_FILE: &str = "history-projections.json";
+const LEGACY_JSON_LOCK_FILE: &str = "history-projections.lock";
 
 /// Stat snapshot of one source file that shaped a cached projection.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -71,24 +78,19 @@ pub(crate) struct ProjectionCacheKey {
     pub(crate) scope: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct CacheEntry {
-    key: ProjectionCacheKey,
-    sessions: Vec<Value>,
+struct StagedEntry {
+    key_json: String,
+    sessions_json: String,
+    byte_len: usize,
     last_used_ns: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct CacheFile {
-    schema: String,
-    entries: Vec<CacheEntry>,
-}
-
 pub(crate) struct HistoryProjectionCache {
-    file_path: Option<PathBuf>,
-    entries: BTreeMap<String, CacheEntry>,
-    removed_keys: HashSet<String>,
-    bytes: usize,
+    db_path: Option<PathBuf>,
+    conn: Option<Connection>,
+    pending_inserts: BTreeMap<String, StagedEntry>,
+    pending_deletes: HashSet<String>,
+    pending_touches: BTreeMap<String, u64>,
     dirty: bool,
     /// Fail-closed discards (schema mismatch, corruption, ambiguous keys).
     pub(crate) discard_count: usize,
@@ -96,231 +98,444 @@ pub(crate) struct HistoryProjectionCache {
 
 impl HistoryProjectionCache {
     pub(crate) fn open(params: &Value) -> Self {
-        let file_path = projection_cache_file_path(params);
+        let db_path = projection_cache_file_path(params);
         let mut cache = Self {
-            file_path,
-            entries: BTreeMap::new(),
-            removed_keys: HashSet::new(),
-            bytes: 0,
+            db_path: db_path.clone(),
+            conn: None,
+            pending_inserts: BTreeMap::new(),
+            pending_deletes: HashSet::new(),
+            pending_touches: BTreeMap::new(),
             dirty: false,
             discard_count: 0,
         };
-        if let Some(path) = cache.file_path.clone() {
-            cache.load(&path);
+        match db_path {
+            Some(path) => {
+                cleanup_legacy_json_files(&path);
+                cache.open_disk(&path);
+            }
+            None => {
+                if let Ok(conn) = Connection::open_in_memory()
+                    && init_schema(&conn).is_ok()
+                {
+                    cache.conn = Some(conn);
+                }
+            }
         }
         cache
     }
 
+    fn open_disk(&mut self, path: &Path) {
+        if let Some(parent) = path.parent()
+            && ensure_private_dir(parent).is_err()
+        {
+            return;
+        }
+        let init_lock = path.parent().and_then(|parent| {
+            open_private_lock_file(&parent.join(HISTORY_PROJECTION_INIT_LOCK)).ok()
+        });
+        if let Some(lock) = init_lock.as_ref() {
+            let _ = lock.lock_exclusive();
+        }
+        if let Ok(metadata) = fs::metadata(path)
+            && metadata.len() as usize > MAX_PROJECTION_CACHE_FILE_BYTES
+        {
+            self.discard_disk(path);
+            if let Some(lock) = init_lock.as_ref() {
+                let _ = lock.unlock();
+            }
+            return;
+        }
+        let existed = path.exists();
+        match open_and_validate_disk(path, existed) {
+            Ok(conn) => {
+                self.conn = Some(conn);
+            }
+            Err(ValidateFailure::Discard) => {
+                self.discard_disk(path);
+            }
+            Err(ValidateFailure::Unavailable) => {}
+        }
+        if let Some(lock) = init_lock.as_ref() {
+            let _ = lock.unlock();
+        }
+    }
+
+    fn discard_disk(&mut self, path: &Path) {
+        self.discard_count += 1;
+        self.conn = None;
+        remove_sqlite_files(path);
+        if let Ok(conn) = open_fresh_disk(path) {
+            self.conn = Some(conn);
+        }
+    }
+
     pub(crate) fn get(&mut self, key: &ProjectionCacheKey) -> Option<Vec<Value>> {
-        let key_string = key_string(key);
-        if !self.entries.contains_key(&key_string) {
+        if !key_is_valid(key) {
+            return None;
+        }
+        let hash = key_hash(key);
+        if self.pending_deletes.contains(&hash) {
             return None;
         }
         if !key_is_current(key) {
-            self.evict(&key_string);
+            self.evict(&hash);
             return None;
         }
-        let entry = self.entries.get(&key_string)?;
-        let sessions = entry.sessions.clone();
-        if let Some(entry) = self.entries.get_mut(&key_string) {
-            entry.last_used_ns = now_ns();
+        if let Some(staged) = self.pending_inserts.get_mut(&hash) {
+            staged.last_used_ns = now_ns();
+            return serde_json::from_str::<Vec<Value>>(&staged.sessions_json).ok();
         }
+        let conn = self.conn.as_ref()?;
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT key_json, sessions_json FROM entries WHERE key_hash = ?1",
+                params![&hash],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let (stored_key_json, sessions_json) = row?;
+        let Ok(stored_key) = serde_json::from_str::<ProjectionCacheKey>(&stored_key_json) else {
+            self.evict(&hash);
+            return None;
+        };
+        if !key_is_valid(&stored_key) || stored_key != *key {
+            self.evict(&hash);
+            return None;
+        }
+        let Ok(sessions) = serde_json::from_str::<Vec<Value>>(&sessions_json) else {
+            self.evict(&hash);
+            return None;
+        };
+        self.pending_touches.insert(hash, now_ns());
         Some(sessions)
     }
 
     pub(crate) fn insert(&mut self, key: ProjectionCacheKey, sessions: Vec<Value>) {
-        let key_string = key_string(&key);
-        self.removed_keys.remove(&key_string);
-        if let Some(previous) = self.entries.remove(&key_string) {
-            self.bytes = self.bytes.saturating_sub(previous.serialized_bytes());
+        if !key_is_valid(&key) {
+            return;
         }
-        let entry = CacheEntry {
-            key,
-            sessions,
-            last_used_ns: now_ns(),
+        let Ok(key_json) = serde_json::to_string(&key) else {
+            return;
         };
-        let serialized_bytes = entry.serialized_bytes();
-        self.entries.insert(key_string, entry);
-        self.bytes = self.bytes.saturating_add(serialized_bytes);
+        let Ok(sessions_json) = serde_json::to_string(&sessions) else {
+            return;
+        };
+        let hash = hash_key_json(&key_json);
+        let byte_len = key_json.len().saturating_add(sessions_json.len());
+        self.pending_deletes.remove(&hash);
+        self.pending_touches.remove(&hash);
+        self.pending_inserts.insert(
+            hash,
+            StagedEntry {
+                key_json,
+                sessions_json,
+                byte_len,
+                last_used_ns: now_ns(),
+            },
+        );
         self.dirty = true;
-        self.enforce_bounds();
+        self.enforce_staged_bounds();
     }
 
     pub(crate) fn save(&mut self) {
-        if !self.dirty {
+        if !self.dirty && self.pending_touches.is_empty() {
             return;
         }
-        let Some(path) = self.file_path.clone() else {
-            return;
-        };
-        if let Some(parent) = path.parent()
-            && fs::create_dir_all(parent).is_err()
+        if self.conn.is_none()
+            && let Some(path) = self.db_path.clone()
         {
-            return;
+            self.open_disk(&path);
         }
-        let Ok(lock) = private_cache_file(&path.with_extension("lock"), false) else {
+        let Some(conn) = self.conn.as_mut() else {
             return;
         };
-        if lock.lock_exclusive().is_err() {
+        let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) else {
             return;
-        }
-        // Only publication is serialized. Independent readers hydrate in
-        // parallel, then merge the latest on-disk entries before atomic rename.
-        let mut latest = Self {
-            file_path: None,
-            entries: BTreeMap::new(),
-            removed_keys: HashSet::new(),
-            bytes: 0,
-            dirty: false,
-            discard_count: 0,
         };
-        latest.load(&path);
-        for (key, entry) in latest.entries {
-            if self.removed_keys.contains(&key) {
-                continue;
-            }
-            if self
-                .entries
-                .get(&key)
-                .is_none_or(|current| current.last_used_ns < entry.last_used_ns)
-            {
-                self.entries.insert(key, entry);
+        if !self.pending_deletes.is_empty()
+            && let Ok(mut delete_stmt) = tx.prepare("DELETE FROM entries WHERE key_hash = ?1")
+        {
+            for hash in &self.pending_deletes {
+                let _ = delete_stmt.execute(params![hash]);
             }
         }
-        self.bytes = self
-            .entries
-            .values()
-            .map(CacheEntry::serialized_bytes)
-            .sum();
-        self.enforce_bounds();
-        let file = CacheFile {
-            schema: HISTORY_PROJECTION_CACHE_SCHEMA.to_string(),
-            entries: self.entries.values().cloned().collect(),
-        };
-        let Ok(serialized) = serde_json::to_vec(&file) else {
-            return;
-        };
-        let temporary = path.with_extension("json.tmp");
-        if private_cache_file(&temporary, true)
-            .and_then(|mut file| file.write_all(&serialized))
-            .is_ok()
-            && fs::rename(&temporary, &path).is_ok()
+        if !self.pending_inserts.is_empty()
+            && let Ok(mut upsert_stmt) = tx.prepare(
+                "INSERT INTO entries (key_hash, key_json, sessions_json, byte_len, last_used_ns)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(key_hash) DO UPDATE SET
+                     key_json = excluded.key_json,
+                     sessions_json = excluded.sessions_json,
+                     byte_len = excluded.byte_len,
+                     last_used_ns = MAX(entries.last_used_ns, excluded.last_used_ns)",
+            )
         {
+            for (hash, entry) in &self.pending_inserts {
+                let _ = upsert_stmt.execute(params![
+                    hash,
+                    entry.key_json,
+                    entry.sessions_json,
+                    entry.byte_len as i64,
+                    entry.last_used_ns as i64,
+                ]);
+            }
+        }
+        if !self.pending_touches.is_empty()
+            && let Ok(mut touch_stmt) = tx.prepare(
+                "UPDATE entries SET last_used_ns = MAX(last_used_ns, ?2) WHERE key_hash = ?1",
+            )
+        {
+            for (hash, ts) in &self.pending_touches {
+                let _ = touch_stmt.execute(params![hash, *ts as i64]);
+            }
+        }
+        let _ = enforce_sqlite_bounds(&tx);
+        if tx.commit().is_ok() {
+            self.pending_inserts.clear();
+            self.pending_deletes.clear();
+            self.pending_touches.clear();
             self.dirty = false;
-            self.removed_keys.clear();
         }
     }
 
     pub(crate) fn entry_count(&self) -> usize {
-        self.entries.len()
+        self.live_summary().0
     }
 
     pub(crate) fn byte_count(&self) -> usize {
-        self.bytes
+        self.live_summary().1
     }
 
-    fn load(&mut self, path: &Path) {
-        let file = match fs::File::open(path) {
-            Ok(file) => file,
-            Err(_) => return,
-        };
-        let mut raw = Vec::new();
-        if file
-            .take((MAX_PROJECTION_CACHE_FILE_BYTES as u64).saturating_add(1))
-            .read_to_end(&mut raw)
-            .is_err()
+    fn live_summary(&self) -> (usize, usize) {
+        let mut entries = BTreeMap::<String, usize>::new();
+        if let Some(conn) = self.conn.as_ref()
+            && let Ok(mut stmt) = conn.prepare("SELECT key_hash, byte_len FROM entries")
+            && let Ok(rows) = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
         {
-            return;
-        }
-        if raw.len() > MAX_PROJECTION_CACHE_FILE_BYTES {
-            self.discard("oversized_cache_file");
-            return;
-        }
-        let Ok(file) = serde_json::from_slice::<CacheFile>(&raw) else {
-            self.discard("corrupt_cache_file");
-            return;
-        };
-        if file.schema != HISTORY_PROJECTION_CACHE_SCHEMA {
-            self.discard("cache_schema_mismatch");
-            return;
-        }
-        for entry in file.entries {
-            if entry.key.adapter_id.is_empty()
-                || entry.key.kind.is_empty()
-                || entry.key.sources.is_empty()
-            {
-                self.discard("ambiguous_cache_key");
-                return;
-            }
-            let serialized_bytes = entry.serialized_bytes();
-            self.bytes = self.bytes.saturating_add(serialized_bytes);
-            if self.entries.insert(key_string(&entry.key), entry).is_some() {
-                self.discard("duplicate_cache_key");
-                return;
+            for row in rows.flatten() {
+                if !self.pending_deletes.contains(&row.0) {
+                    entries.insert(row.0, row.1.max(0) as usize);
+                }
             }
         }
-        self.enforce_bounds();
+        for (hash, staged) in &self.pending_inserts {
+            entries.insert(hash.clone(), staged.byte_len);
+        }
+        let count = entries.len();
+        let bytes = entries.values().copied().sum();
+        (count, bytes)
     }
 
-    fn discard(&mut self, _reason: &str) {
-        self.entries.clear();
-        self.bytes = 0;
-        self.discard_count += 1;
-        // Rewrite the invalid file on the next save so the failure cannot
-        // recur on every process start.
-        self.dirty = true;
-    }
-
-    fn evict(&mut self, key: &str) {
-        if let Some(entry) = self.entries.remove(key) {
-            self.bytes = self.bytes.saturating_sub(entry.serialized_bytes());
-            self.removed_keys.insert(key.to_string());
+    fn evict(&mut self, hash: &str) {
+        let mut removed = self.pending_inserts.remove(hash).is_some();
+        self.pending_touches.remove(hash);
+        if self.conn.as_ref().is_some_and(|conn| {
+            conn.query_row(
+                "SELECT 1 FROM entries WHERE key_hash = ?1",
+                params![hash],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+        }) {
+            self.pending_deletes.insert(hash.to_string());
+            removed = true;
+        }
+        if removed {
             self.dirty = true;
         }
     }
 
-    fn enforce_bounds(&mut self) {
-        while self.entries.len() > MAX_PROJECTION_CACHE_ENTRIES
-            || self.bytes > MAX_PROJECTION_CACHE_BYTES
+    fn enforce_staged_bounds(&mut self) {
+        // Compute effective live items (persisted minus deleted + staged) and
+        // evict oldest entries until both count and byte budgets hold.
+        let mut items = Vec::<(String, usize, u64)>::new();
+        if let Some(conn) = self.conn.as_ref()
+            && let Ok(mut stmt) =
+                conn.prepare("SELECT key_hash, byte_len, last_used_ns FROM entries")
+            && let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?.max(0) as usize,
+                    row.get::<_, i64>(2)?.max(0) as u64,
+                ))
+            })
         {
-            let Some(oldest) = self
-                .entries
-                .values()
-                .min_by_key(|entry| entry.last_used_ns)
-                .map(|entry| key_string(&entry.key))
-            else {
+            for (hash, byte_len, ts) in rows.flatten() {
+                if !self.pending_deletes.contains(&hash)
+                    && !self.pending_inserts.contains_key(&hash)
+                {
+                    items.push((hash, byte_len, ts));
+                }
+            }
+        }
+        for (hash, entry) in &self.pending_inserts {
+            items.push((hash.clone(), entry.byte_len, entry.last_used_ns));
+        }
+        let mut total_count = items.len();
+        let mut total_bytes: usize = items.iter().map(|item| item.1).sum();
+        if total_count <= MAX_PROJECTION_CACHE_ENTRIES && total_bytes <= MAX_PROJECTION_CACHE_BYTES
+        {
+            return;
+        }
+        items.sort_by_key(|item| item.2);
+        for (hash, byte_len, _) in items {
+            if total_count <= MAX_PROJECTION_CACHE_ENTRIES
+                && total_bytes <= MAX_PROJECTION_CACHE_BYTES
+            {
                 break;
-            };
-            self.evict(&oldest);
+            }
+            self.evict(&hash);
+            total_count = total_count.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(byte_len);
         }
     }
 }
 
-fn private_cache_file(path: &Path, truncate: bool) -> std::io::Result<fs::File> {
-    let mut options = fs::OpenOptions::new();
-    options
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(truncate);
-    #[cfg(unix)]
+enum ValidateFailure {
+    Discard,
+    Unavailable,
+}
+
+fn open_and_validate_disk(path: &Path, existed: bool) -> Result<Connection, ValidateFailure> {
+    if !existed {
+        return open_fresh_disk(path).map_err(|_| ValidateFailure::Unavailable);
+    }
+    let conn = Connection::open(path).map_err(|_| ValidateFailure::Discard)?;
+    let _ = conn.busy_timeout(Duration::from_secs(15));
+    let schema: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'schema'", [], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(|_| ValidateFailure::Discard)?;
+    if schema.as_deref() != Some(HISTORY_PROJECTION_CACHE_SCHEMA) {
+        return Err(ValidateFailure::Discard);
+    }
+    // Verify integrity of stored keys (fail-closed on any ambiguous/corrupt key).
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        let mut stmt = conn
+            .prepare("SELECT key_json FROM entries")
+            .map_err(|_| ValidateFailure::Discard)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|_| ValidateFailure::Discard)?;
+        for row in rows {
+            let key_json = row.map_err(|_| ValidateFailure::Discard)?;
+            let key = serde_json::from_str::<ProjectionCacheKey>(&key_json)
+                .map_err(|_| ValidateFailure::Discard)?;
+            if !key_is_valid(&key) {
+                return Err(ValidateFailure::Discard);
+            }
+        }
     }
-    options.open(path)
+    let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+    Ok(conn)
 }
 
-impl CacheEntry {
-    fn serialized_bytes(&self) -> usize {
-        serde_json::to_vec(self)
-            .map(|bytes| bytes.len())
-            .unwrap_or(0)
+fn open_fresh_disk(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(Duration::from_secs(15))?;
+    let _ = harden_private_path(path);
+    init_schema(&conn)?;
+    Ok(conn)
+}
+
+fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.busy_timeout(Duration::from_secs(15))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         CREATE TABLE IF NOT EXISTS meta (
+             key TEXT PRIMARY KEY,
+             value TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS entries (
+             key_hash TEXT PRIMARY KEY,
+             key_json TEXT NOT NULL,
+             sessions_json TEXT NOT NULL,
+             byte_len INTEGER NOT NULL,
+             last_used_ns INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_entries_lru ON entries (last_used_ns ASC);",
+    )?;
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema', ?1)",
+        params![HISTORY_PROJECTION_CACHE_SCHEMA],
+    )?;
+    Ok(())
+}
+
+fn enforce_sqlite_bounds(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    let mut rows = Vec::<(String, usize)>::new();
+    {
+        let mut stmt =
+            tx.prepare("SELECT key_hash, byte_len FROM entries ORDER BY last_used_ns ASC")?;
+        let mapped = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?.max(0) as usize,
+            ))
+        })?;
+        for row in mapped {
+            rows.push(row?);
+        }
+    }
+    let mut count = rows.len();
+    let mut bytes: usize = rows.iter().map(|r| r.1).sum();
+    if count <= MAX_PROJECTION_CACHE_ENTRIES && bytes <= MAX_PROJECTION_CACHE_BYTES {
+        return Ok(());
+    }
+    let mut delete = tx.prepare("DELETE FROM entries WHERE key_hash = ?1")?;
+    for (hash, byte_len) in rows {
+        if count <= MAX_PROJECTION_CACHE_ENTRIES && bytes <= MAX_PROJECTION_CACHE_BYTES {
+            break;
+        }
+        delete.execute(params![hash])?;
+        count = count.saturating_sub(1);
+        bytes = bytes.saturating_sub(byte_len);
+    }
+    Ok(())
+}
+
+fn remove_sqlite_files(path: &Path) {
+    let _ = fs::remove_file(path);
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = fs::remove_file(PathBuf::from(sidecar));
     }
 }
 
-fn key_string(key: &ProjectionCacheKey) -> String {
-    serde_json::to_string(key).unwrap_or_default()
+fn cleanup_legacy_json_files(db_path: &Path) {
+    let Some(parent) = db_path.parent() else {
+        return;
+    };
+    for legacy in [LEGACY_JSON_CACHE_FILE, LEGACY_JSON_LOCK_FILE] {
+        let path = parent.join(legacy);
+        if path.is_file() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn key_is_valid(key: &ProjectionCacheKey) -> bool {
+    !key.adapter_id.is_empty() && !key.kind.is_empty() && !key.sources.is_empty()
+}
+
+fn key_hash(key: &ProjectionCacheKey) -> String {
+    let key_json = serde_json::to_string(key).unwrap_or_default();
+    hash_key_json(&key_json)
+}
+
+fn hash_key_json(key_json: &str) -> String {
+    format!("{:x}", Sha256::digest(key_json.as_bytes()))
 }
 
 fn key_is_current(key: &ProjectionCacheKey) -> bool {
@@ -437,7 +652,7 @@ mod tests {
                     key,
                     vec![json!({"nativeSessionId": format!("session-{index}"), "messages": []})],
                 );
-                // All readers opened before any publisher acquires its lock.
+                // All readers opened before any publisher commits.
                 barrier.wait();
                 cache.save();
             }));
@@ -518,15 +733,15 @@ mod tests {
     #[test]
     fn schema_mismatch_discards_the_whole_cache() {
         let root = temp_dir("schema-mismatch");
-        fs::write(
-            root.join(HISTORY_PROJECTION_CACHE_FILE),
-            json!({
-                "schema": "licoup.history-projection-cache/v0",
-                "entries": []
-            })
-            .to_string(),
+        let db = root.join(HISTORY_PROJECTION_CACHE_FILE);
+        let conn = open_fresh_disk(&db).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema', 'licoup.history-projection-cache/v0')",
+            [],
         )
         .unwrap();
+        drop(conn);
+
         let cache = open_in(&root);
         assert_eq!(cache.entry_count(), 0);
         assert_eq!(cache.discard_count, 1);
@@ -536,7 +751,11 @@ mod tests {
     #[test]
     fn corrupt_cache_file_discards_the_whole_cache() {
         let root = temp_dir("corrupt");
-        fs::write(root.join(HISTORY_PROJECTION_CACHE_FILE), b"not json at all").unwrap();
+        fs::write(
+            root.join(HISTORY_PROJECTION_CACHE_FILE),
+            b"not sqlite at all",
+        )
+        .unwrap();
         let cache = open_in(&root);
         assert_eq!(cache.entry_count(), 0);
         assert_eq!(cache.discard_count, 1);
@@ -560,26 +779,25 @@ mod tests {
     #[test]
     fn ambiguous_cache_key_discards_the_whole_cache() {
         let root = temp_dir("ambiguous");
-        fs::write(
-            root.join(HISTORY_PROJECTION_CACHE_FILE),
-            json!({
-                "schema": HISTORY_PROJECTION_CACHE_SCHEMA,
-                "entries": [{
-                    "key": {
-                        "adapterId": "codex",
-                        "sourceKind": "codex-session-store",
-                        "kind": "file",
-                        "sources": [],
-                        "authority": null,
-                        "scope": []
-                    },
-                    "sessions": [{"nativeSessionId": "s1"}],
-                    "lastUsedNs": 1
-                }]
-            })
-            .to_string(),
+        let db = root.join(HISTORY_PROJECTION_CACHE_FILE);
+        let conn = open_fresh_disk(&db).unwrap();
+        let bad_key = json!({
+            "adapter_id": "codex",
+            "source_kind": "codex-session-store",
+            "kind": "file",
+            "sources": [],
+            "authority": null,
+            "scope": []
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO entries (key_hash, key_json, sessions_json, byte_len, last_used_ns)
+             VALUES ('bad', ?1, '[{\"nativeSessionId\":\"s1\"}]', 32, 1)",
+            params![bad_key],
         )
         .unwrap();
+        drop(conn);
+
         let cache = open_in(&root);
         assert_eq!(cache.entry_count(), 0);
         assert_eq!(cache.discard_count, 1);
