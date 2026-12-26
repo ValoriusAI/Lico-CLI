@@ -1068,6 +1068,22 @@ pub fn sync_room(input: &Value) -> Result<Value> {
     sync_room_in(&data_home()?, input)
 }
 
+fn sync_request_cursor(
+    compactor: &BlindRoomCompactor,
+    room: &PersistedRoom,
+) -> (Vec<[u8; 32]>, u64) {
+    // Known heads must come strictly from locally verified/persisted compactor
+    // state (never falling back to unverified or invite-seeded
+    // `room.head_hashes_hex` when `room.events` is empty).
+    let known_heads = compactor.heads();
+    // Request events starting from the latest verified snapshot epoch (or
+    // genesis epoch 0 when no snapshot is held) so a newly joined peer receives
+    // prior-epoch Hash-DAG ancestors as undisclosed commits instead of
+    // rejecting current-epoch events with MissingParents.
+    let from_epoch = room.snapshots.last().map(|s| s.epoch).unwrap_or(0);
+    (known_heads, from_epoch)
+}
+
 pub fn sync_room_in(data_home: &Path, input: &Value) -> Result<Value> {
     let id = load_or_create_identity(data_home)?;
     let room_id_hex = input
@@ -1125,19 +1141,9 @@ pub fn sync_room_in(data_home: &Path, input: &Value) -> Result<Value> {
             .map_err(|e| anyhow!("blind_room_connect_failed: {e}"))?;
 
         for _ in 0..max_pages {
-            let known_heads: Vec<[u8; 32]> = {
-                let compactor_heads = compactor.heads();
-                if !compactor_heads.is_empty() {
-                    compactor_heads
-                } else {
-                    room.head_hashes_hex
-                        .iter()
-                        .map(|h| decode_hex_fixed::<32>(h, "headHash"))
-                        .collect::<Result<Vec<_>>>()?
-                }
-            };
+            let (known_heads, from_epoch) = sync_request_cursor(&compactor, &room);
             let sync_receipt = client
-                .request_sync(known_heads, room.epoch, limit)
+                .request_sync(known_heads, from_epoch, limit)
                 .await
                 .map_err(|e| anyhow!("blind_room_sync_req_failed: {e}"))?;
             pages_fetched += 1;
@@ -1227,8 +1233,6 @@ pub fn sync_room_in(data_home: &Path, input: &Value) -> Result<Value> {
 
             if !local_heads.is_empty() {
                 room.head_hashes_hex = local_heads;
-            } else if reached_end && !remote_heads.is_empty() {
-                room.head_hashes_hex = remote_heads;
             }
             if reached_end && synced_snapshots.is_empty() && sync_receipt.state_root != [0_u8; 32] {
                 room.current_state_root_hex = encode_hex(&sync_receipt.state_root);
@@ -2515,5 +2519,128 @@ mod tests {
             apply_inbound_room_event(&mut host_room, &mut host_compactor, &orphan_ev0).is_err(),
             "prior-epoch event with missing parent must fail closed"
         );
+    }
+
+    #[test]
+    fn newly_joined_peer_with_seeded_head_hashes_and_empty_events_syncs_from_empty_heads_and_epoch_zero()
+     {
+        let host_home = tempfile::tempdir().expect("host home");
+        let peer_home = tempfile::tempdir().expect("peer home");
+
+        let created = create_room_in(
+            host_home.path(),
+            &json!({
+                "conversationId": "lico-group-default",
+                "stationUrl": "wss://hel1-station.badtower.com/room",
+                "bearerToken": "station-inv-cursor-regression",
+            }),
+        )
+        .expect("create room");
+        let room_id = created["roomId"].as_str().unwrap();
+
+        let ev0 = append_event_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "plaintext": "EPOCH-0-EVENT",
+                "offline": true,
+            }),
+        )
+        .expect("append epoch-0");
+        let ev0_hash_hex = ev0["eventHashHex"].as_str().unwrap().to_owned();
+        let ev0_hash = decode_hex_fixed::<32>(&ev0_hash_hex, "ev0").unwrap();
+
+        let invite = export_peer_invite_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "conversationId": "lico-group-default",
+                "principal": "agent:chatgpt-bot",
+            }),
+        )
+        .expect("export invite");
+        join_peer_invite_in(
+            peer_home.path(),
+            &json!({ "invite": invite["inviteToken"] }),
+        )
+        .expect("peer joins at epoch 1");
+
+        let ev1 = append_event_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "plaintext": "EPOCH-1-AFTER-JOIN",
+                "offline": true,
+            }),
+        )
+        .expect("append epoch-1");
+        let ev1_hash =
+            decode_hex_fixed::<32>(ev1["eventHashHex"].as_str().unwrap(), "ev1").unwrap();
+
+        // Simulate stale/seeded head_hashes_hex=[ev0_hash_hex] while room.events is still empty.
+        let peer_id = load_or_create_identity(peer_home.path()).expect("peer identity");
+        let mut peer_room = load_room(peer_home.path(), room_id).expect("peer room");
+        peer_room.head_hashes_hex = vec![ev0_hash_hex.clone()];
+        assert!(peer_room.events.is_empty());
+
+        let mut peer_compactor =
+            reconstruct_compactor(&peer_room, &peer_id).expect("peer compactor");
+        let (known_heads, from_epoch) = sync_request_cursor(&peer_compactor, &peer_room);
+        assert!(
+            known_heads.is_empty(),
+            "known_heads must be empty when compactor has no locally verified events"
+        );
+        assert_eq!(
+            from_epoch, 0,
+            "from_epoch must start at 0 when no verified snapshot is held"
+        );
+
+        // Simulate BadTower.js station filtering (`event.epoch >= from_epoch && !known_heads.contains(hash)`).
+        let to_inbound = |ev: &Value| -> RoomInboundEvent {
+            RoomInboundEvent {
+                delivery_sequence: ev["sequence"].as_u64().unwrap(),
+                event_hash: decode_hex_fixed::<32>(ev["eventHashHex"].as_str().unwrap(), "hash")
+                    .unwrap(),
+                epoch: ev["epoch"].as_u64().unwrap(),
+                parent_hashes: ev["parentHashes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| decode_hex_fixed::<32>(p.as_str().unwrap(), "parent").unwrap())
+                    .collect(),
+                payload_cid: decode_hex_fixed::<32>(ev["payloadCidHex"].as_str().unwrap(), "cid")
+                    .unwrap(),
+                encrypted_event: BASE64
+                    .decode(ev["sealedEventB64"].as_str().unwrap())
+                    .unwrap(),
+                state_root: decode_hex_fixed::<32>(ev["stateRootHex"].as_str().unwrap(), "root")
+                    .unwrap(),
+                pactium_envelope_json: None,
+            }
+        };
+        let station_log = [to_inbound(&ev0), to_inbound(&ev1)];
+        let delivered: Vec<&RoomInboundEvent> = station_log
+            .iter()
+            .filter(|e| e.epoch >= from_epoch && !known_heads.contains(&e.event_hash))
+            .collect();
+        assert_eq!(delivered.len(), 2);
+
+        let (s0, new0) =
+            apply_inbound_room_event(&mut peer_room, &mut peer_compactor, delivered[0])
+                .expect("admit prior-epoch ancestor");
+        assert!(new0);
+        assert_eq!(s0["undisclosed"], true);
+        let (s1, new1) =
+            apply_inbound_room_event(&mut peer_room, &mut peer_compactor, delivered[1])
+                .expect("open epoch-1 event chained to epoch-0 ancestor");
+        assert!(new1);
+        assert_eq!(s1["undisclosed"], false);
+        assert_eq!(s1["plaintext"], "EPOCH-1-AFTER-JOIN");
+
+        // Subsequent sync now advertises the verified local frontier [ev1_hash].
+        let (next_heads, next_from_epoch) = sync_request_cursor(&peer_compactor, &peer_room);
+        assert_eq!(next_heads, vec![ev1_hash]);
+        assert_ne!(next_heads, vec![ev0_hash]);
+        assert_eq!(next_from_epoch, 0);
     }
 }
