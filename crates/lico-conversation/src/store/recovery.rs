@@ -6,12 +6,16 @@ use rusqlite::{OptionalExtension, params};
 
 const HOST_INTERRUPTED: &str = "host_lifecycle_interrupted";
 
-/// Privacy-safe result of rebuilding process state from SQLite.
+/// Privacy-safe result of rebuilding process state from SQLite + Telostate.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ColdRecoveryReport {
     pub recovered_dispatches: usize,
     pub finalized_events: usize,
     pub interrupted_turns: usize,
+    pub telostate_resumed: usize,
+    pub telostate_in_doubt: usize,
+    pub telostate_exhausted: usize,
+    pub telostate_suspended: usize,
 }
 
 /// Public host-neutral recovery boundary. Desktop restart and mobile resume
@@ -96,6 +100,14 @@ impl ColdRecoverableConversationStore for ConversationStore {
             }
             super::dispatches::reconcile_terminal_subagent_claims(&transaction)?;
             transaction.commit()?;
+            Ok(report)
+        })
+        .and_then(|mut report| {
+            let boot = self.recover_telostate_tasks_on_boot()?;
+            report.telostate_resumed = boot.resumable.len();
+            report.telostate_in_doubt = boot.in_doubt.len();
+            report.telostate_exhausted = boot.exhausted.len();
+            report.telostate_suspended = boot.suspended_count;
             Ok(report)
         })
     }

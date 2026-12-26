@@ -17,7 +17,11 @@ impl ConversationStore {
             transaction.commit()?;
             Ok(id)
         })?;
-        self.membership(conversation_id, &membership_id)
+        let membership = self.membership(conversation_id, &membership_id)?;
+        if let Ok(conversation) = self.get(conversation_id) {
+            self.sync_telostate_conversation(&conversation);
+        }
+        Ok(membership)
     }
 
     pub(super) fn insert_member(
@@ -289,7 +293,7 @@ impl ConversationStore {
         }
         let event_id = new_id("event");
         let now = now_ms();
-        self.with_connection(|connection| {
+        let event = self.with_connection(|connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let event = insert_event(
@@ -307,7 +311,9 @@ impl ConversationStore {
             )?;
             transaction.commit()?;
             Ok(event)
-        })
+        })?;
+        self.sync_telostate_event(&event, None);
+        Ok(event)
     }
 
     /// Persist one human Message and its exact structured mention work in one
@@ -440,6 +446,9 @@ impl ConversationStore {
             )?;
             transaction.commit()?;
             Ok((event, turns))
+        })
+        .inspect(|(event, _)| {
+            self.sync_telostate_event(event, None);
         })
     }
 

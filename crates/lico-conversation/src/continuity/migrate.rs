@@ -1,12 +1,9 @@
-//! Idempotent continuity schema. Repeated apply does not insert Goals,
-//! rewrite authors, or revive deleted summaries.
+//! Idempotent continuity schema initialization. Repeated apply creates any
+//! missing tables or default policy rows without rewriting existing state.
 
 use super::error::store_to_continuity;
 use super::generated::ContinuityFailure;
 use crate::store::{ContinuityUnitOfWork, StoreResult};
-use anyhow::anyhow;
-
-pub use crate::store::CONTINUITY_VERSION as CONTINUITY_SCHEMA_VERSION;
 
 const DESIGNATION_EPOCH_COLUMN: &str =
     "ALTER TABLE conversations ADD COLUMN designation_epoch INTEGER NOT NULL DEFAULT 0";
@@ -211,86 +208,24 @@ const STATEMENTS: &[&str] = &[
 ];
 
 pub fn ensure_continuity_schema(unit: &ContinuityUnitOfWork<'_>) -> StoreResult<bool> {
-    let current = match unit.query_row(
-        "SELECT value FROM continuity_schema WHERE key='version'",
-        [],
-        |row| row.get::<_, String>(0),
-    ) {
-        Ok(value) => Some(value),
-        Err(rusqlite::Error::QueryReturnedNoRows) => None,
-        Err(error) if is_missing_table(&error) => None,
-        Err(error) => return Err(error.into()),
-    };
-    let current_version = current
-        .as_deref()
-        .map(|value| {
-            value
-                .parse::<u32>()
-                .map_err(|_| anyhow!("continuity_schema_unsupported_version"))
-        })
-        .transpose()?;
-    if current_version == Some(CONTINUITY_SCHEMA_VERSION) {
-        let mut dirty = ensure_designation_epoch(unit)?;
-        dirty |= ensure_adoption_policy_keys(unit)?;
-        return Ok(dirty);
-    }
-    if let Some(version) = current_version
-        && version > CONTINUITY_SCHEMA_VERSION
-    {
-        // Forward-compatibility boundary: a newer owner wrote this store.
-        // Repair any of this build's tables that are missing, but leave the
-        // newer version marker and every unrecognized row exactly as they
-        // are instead of rewriting the store down to this build's version.
-        let mut missing_table = false;
-        for statement in STATEMENTS {
-            if let Some(rest) = statement.strip_prefix("CREATE TABLE IF NOT EXISTS ") {
-                let name = rest.split_whitespace().next().unwrap_or("");
-                let present: i64 = unit.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-                    [name],
-                    |row| row.get(0),
-                )?;
-                if present == 0 {
-                    missing_table = true;
-                }
-            }
-            unit.execute(statement, [])?;
-        }
-        let mut dirty = missing_table;
-        dirty |= ensure_designation_epoch(unit)?;
-        dirty |= ensure_adoption_policy_keys(unit)?;
-        return Ok(dirty);
-    }
+    let mut dirty = false;
     for statement in STATEMENTS {
+        if let Some(rest) = statement.strip_prefix("CREATE TABLE IF NOT EXISTS ") {
+            let name = rest.split_whitespace().next().unwrap_or("");
+            let present: i64 = unit.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [name],
+                |row| row.get(0),
+            )?;
+            if present == 0 {
+                dirty = true;
+            }
+        }
         unit.execute(statement, [])?;
     }
-    if current.is_some() {
-        migrate_outstanding_pending_state(unit)?;
-    }
-    unit.execute(
-        "INSERT INTO continuity_schema(key, value) VALUES ('version', ?1)
-         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        [CONTINUITY_SCHEMA_VERSION.to_string()],
-    )?;
-    ensure_designation_epoch(unit)?;
-    ensure_adoption_policy_keys(unit)?;
-    Ok(true)
-}
-
-/// Build the persistence owner's contract on an in-memory Conversation schema.
-/// This shares the actual owner DDL; callers never run it on the source database.
-pub(crate) fn add_schema_contract(
-    reference: &rusqlite::Connection,
-    designation_epoch: bool,
-) -> StoreResult<()> {
-    for statement in STATEMENTS {
-        reference.execute(statement, [])?;
-    }
-    if designation_epoch {
-        reference.execute(DESIGNATION_EPOCH_COLUMN, [])?;
-        reference.execute(DESIGNATION_EPOCH_TRIGGER, [])?;
-    }
-    Ok(())
+    dirty |= ensure_designation_epoch(unit)?;
+    dirty |= ensure_adoption_policy_keys(unit)?;
+    Ok(dirty)
 }
 
 fn ensure_adoption_policy_keys(unit: &ContinuityUnitOfWork<'_>) -> StoreResult<bool> {
@@ -310,85 +245,6 @@ fn ensure_adoption_policy_keys(unit: &ContinuityUnitOfWork<'_>) -> StoreResult<b
         }
     }
     Ok(dirty)
-}
-
-fn migrate_outstanding_pending_state(unit: &ContinuityUnitOfWork<'_>) -> StoreResult<()> {
-    unit.execute(
-        "INSERT OR IGNORE INTO continuity_source_cursors(
-           conversation_id, source_event_id, interpretation_key, payload
-         )
-         SELECT i.conversation_id, i.source_event_id,
-                replace(i.interpretation_key, ':child-work-intent', ':child-work-pending'),
-                i.payload
-         FROM continuity_source_cursors i
-         WHERE i.interpretation_key LIKE 'work:%:child-work-intent'
-           AND NOT EXISTS (
-             SELECT 1 FROM continuity_source_cursors s
-             WHERE s.conversation_id = i.conversation_id
-               AND s.source_event_id = i.source_event_id
-               AND s.interpretation_key = 'work:' || i.source_event_id || ':' ||
-                   COALESCE(
-                     CAST(json_extract(i.payload, '$.admittedRevision') AS TEXT),
-                     CAST(json_extract(i.payload, '$.revision') AS TEXT),
-                     '0'
-                   )
-           )",
-        [],
-    )?;
-    unit.execute(
-        "DELETE FROM continuity_source_cursors
-         WHERE interpretation_key LIKE 'settlement:%:settlement-pending'
-           AND EXISTS (
-             SELECT 1 FROM continuity_source_cursors a
-             WHERE a.conversation_id = continuity_source_cursors.conversation_id
-               AND a.source_event_id = continuity_source_cursors.source_event_id
-               AND a.interpretation_key = 'settlement:' ||
-                   continuity_source_cursors.source_event_id || ':settlement-applied'
-           )",
-        [],
-    )?;
-    unit.execute(
-        "INSERT OR IGNORE INTO continuity_source_cursors(
-           conversation_id, source_event_id, interpretation_key, payload
-         )
-         SELECT a.conversation_id, a.source_event_id,
-                'work:' || a.source_event_id || ':child-work-live',
-                a.payload
-         FROM continuity_source_cursors a
-         WHERE a.interpretation_key LIKE 'work:%:child-work-accepted'
-           AND EXISTS (
-             SELECT 1 FROM continuity_source_cursors s
-             WHERE s.conversation_id = a.conversation_id
-               AND s.source_event_id = a.source_event_id
-               AND s.interpretation_key = 'work:' || a.source_event_id || ':' ||
-                   COALESCE(
-                     CAST(json_extract(a.payload, '$.admittedRevision') AS TEXT),
-                     CAST(json_extract(a.payload, '$.revision') AS TEXT),
-                     '0'
-                   )
-           )",
-        [],
-    )?;
-    unit.execute(
-        "DROP INDEX IF EXISTS continuity_source_cursors_pending_work_idx",
-        [],
-    )?;
-    unit.execute(
-        "DROP INDEX IF EXISTS continuity_source_cursors_pending_settlement_idx",
-        [],
-    )?;
-    Ok(())
-}
-
-fn is_missing_table(error: &rusqlite::Error) -> bool {
-    match error {
-        rusqlite::Error::SqliteFailure(_, Some(message)) => message.contains("no such table"),
-        rusqlite::Error::SqliteFailure(code, _) => {
-            code.extended_code == rusqlite::ffi::SQLITE_ERROR
-                && format!("{error}").contains("no such table")
-        }
-        other => format!("{other}").contains("no such table"),
-    }
 }
 
 fn ensure_designation_epoch(unit: &ContinuityUnitOfWork<'_>) -> StoreResult<bool> {

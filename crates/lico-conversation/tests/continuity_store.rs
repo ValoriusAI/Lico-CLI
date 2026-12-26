@@ -224,15 +224,11 @@ fn current_schema_repairs_missing_defaults_and_designation_trigger() {
 }
 
 #[test]
-fn newer_continuity_schema_repairs_required_tables_without_rewriting_version() {
+fn continuity_schema_repairs_dropped_table_idempotently() {
     let store = ConversationStore::open_in_memory().unwrap();
     store.ensure_continuity_migrated().unwrap();
     store
         .with_continuity_unit_of_work(|unit| {
-            unit.execute(
-                "UPDATE continuity_schema SET value='8' WHERE key='version'",
-                [],
-            )?;
             unit.execute("DROP TABLE continuity_effects", [])?;
             unit.request_commit();
             Ok(())
@@ -240,20 +236,16 @@ fn newer_continuity_schema_repairs_required_tables_without_rewriting_version() {
         .unwrap();
 
     assert!(store.ensure_continuity_migrated().unwrap());
-    let version = store
+    let count = store
         .with_continuity_unit_of_work(|unit| {
-            let count = unit.query_row("SELECT COUNT(*) FROM continuity_effects", [], |row| {
-                row.get::<_, i64>(0)
-            })?;
-            assert_eq!(count, 0);
-            Ok(unit.query_row(
-                "SELECT value FROM continuity_schema WHERE key='version'",
-                [],
-                |row| row.get::<_, String>(0),
-            )?)
+            Ok(
+                unit.query_row("SELECT COUNT(*) FROM continuity_effects", [], |row| {
+                    row.get::<_, i64>(0)
+                })?,
+            )
         })
         .unwrap();
-    assert_eq!(version, "8");
+    assert_eq!(count, 0);
 }
 
 #[test]

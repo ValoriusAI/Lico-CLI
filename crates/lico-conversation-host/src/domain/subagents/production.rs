@@ -146,6 +146,28 @@ fn logical_session(
 }
 
 impl ConversationHostPort for NativeConversationHost {
+    fn room_verb(
+        &self,
+        caller: &CallerContext,
+        verb: &str,
+        arguments: &Map<String, Value>,
+    ) -> Result<Value, SubagentError> {
+        let mut payload = arguments.clone();
+        payload.insert("action".to_owned(), json!(format!("room.{verb}")));
+        if !payload.contains_key("room")
+            && let Some(room_id) = caller.conversation_id.as_deref()
+        {
+            payload.insert("room".to_owned(), json!(room_id));
+        }
+        if matches!(verb, "say" | "board")
+            && !payload.contains_key("authorMembershipId")
+            && let Some(member_id) = caller.membership_id.as_deref()
+        {
+            payload.insert("authorMembershipId".to_owned(), json!(member_id));
+        }
+        self.execute(Value::Object(payload))
+    }
+
     fn room(
         &self,
         caller: &CallerContext,

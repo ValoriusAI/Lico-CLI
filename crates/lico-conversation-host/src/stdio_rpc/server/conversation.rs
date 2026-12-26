@@ -18,7 +18,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -28,6 +28,10 @@ const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const MAX_TRACKED_TURNS: usize = 64;
 const DEFAULT_TURN_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const REPLAY_PAGE_SIZE: usize = 256;
+/// Default silence observation window (5 minutes) before emitting a
+/// non-destructive `stalled / waiting_for_intervention` notice. NEVER kills
+/// or aborts the running Agent/Subagent process.
+pub(super) const DEFAULT_STALL_OBSERVATION_MS: u64 = 5 * 60 * 1_000;
 
 #[path = "conversation/execution.rs"]
 mod execution;
@@ -52,10 +56,11 @@ struct PersistentConversationRuntimeInner {
     /// the timeout watchdog race here and the loser stays silent. Deadlines
     /// are durable on the claim; host boot re-arms the in-memory watcher.
     subagent_callback_fired: Mutex<BTreeSet<String>>,
-    /// Watchdog deadlines (claim/dispatch id → fire-at) for claimed subagent
-    /// dispatches after the writable timeout policy resolves. One watcher
-    /// thread wakes at the earliest registered deadline.
-    subagent_watchdog: Mutex<BTreeMap<String, Instant>>,
+    /// Non-destructive liveness stall observers (dispatch id → (next_check_at,
+    /// silence_window)) for active turns and subagent dispatches. NEVER kills
+    /// or aborts a running process; only emits a non-destructive `stalled`
+    /// notice if zero activity occurs for the entire silence window.
+    subagent_watchdog: Mutex<BTreeMap<String, (Instant, Duration)>>,
     subagent_watchdog_changed: Condvar,
     subagent_watchdog_spawned: AtomicBool,
     #[allow(clippy::type_complexity)]
@@ -72,6 +77,13 @@ pub(super) struct PersistentTurn {
     turn_id: Mutex<String>,
     state: Mutex<PersistentTurnState>,
     cancel_requested: AtomicBool,
+    /// Epoch ms of the most recent streaming chunk, tool event, raw frame, or
+    /// acceptance heartbeat. Used by the non-destructive liveness observer.
+    last_activity_unix_ms: AtomicI64,
+    /// Records the `last_activity_unix_ms` value for which a non-destructive
+    /// stall notice has already been emitted, ensuring at most one notice per
+    /// silence window while resetting automatically when progress resumes.
+    stall_notified_activity_ms: AtomicI64,
     changed: Condvar,
     store: ConversationStore,
     cache_budget: usize,

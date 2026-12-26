@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-/// The 8 orthogonal top-level CLI domains.
+/// The 7 orthogonal top-level CLI domains.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DomainId {
@@ -15,20 +15,18 @@ pub enum DomainId {
     Network,
     Extensions,
     Conversation,
-    Migrate,
     System,
 }
 
 impl DomainId {
     /// All canonical top-level domains in display/catalog order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::Targets,
         Self::Statistics,
         Self::Gateway,
         Self::Network,
         Self::Extensions,
         Self::Conversation,
-        Self::Migrate,
         Self::System,
     ];
 
@@ -41,7 +39,6 @@ impl DomainId {
             Self::Network => "network",
             Self::Extensions => "extensions",
             Self::Conversation => "conversation",
-            Self::Migrate => "migrate",
             Self::System => "system",
         }
     }
@@ -55,7 +52,6 @@ impl DomainId {
             "network" => Some(Self::Network),
             "extensions" => Some(Self::Extensions),
             "conversation" => Some(Self::Conversation),
-            "migrate" => Some(Self::Migrate),
             "system" => Some(Self::System),
             _ => None,
         }
@@ -94,8 +90,7 @@ pub enum LockPolicy {
 pub struct RouteSpec {
     /// Full canonical path including the top-level domain prefix.
     pub path: &'static [&'static str],
-    /// Existing admitted path in command dispatch (empty for process-mode
-    /// entries or pluggable bridge hooks like `migrate`).
+    /// Existing admitted path in command dispatch (empty for process-mode entries).
     pub legacy_path: &'static [&'static str],
     /// Whether this specific route requires the exclusive data-home barrier.
     pub lock_policy: LockPolicy,
@@ -326,8 +321,8 @@ mod tests {
     }
 
     #[test]
-    fn domain_id_round_trips_all_eight_prefixes() {
-        assert_eq!(DomainId::ALL.len(), 8);
+    fn domain_id_round_trips_all_seven_prefixes() {
+        assert_eq!(DomainId::ALL.len(), 7);
         for id in DomainId::ALL {
             assert_eq!(DomainId::from_prefix(id.as_str()), Some(id));
         }

@@ -26,7 +26,6 @@ lico --version
 lico commands --json
 lico targets scan --json
 lico statistics token usage report --json
-lico migrate status --json
 lico conversation serve --stdio
 ```
 

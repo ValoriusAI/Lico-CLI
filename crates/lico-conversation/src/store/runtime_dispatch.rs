@@ -63,10 +63,7 @@ impl ConversationStore {
                     } else {
                         transaction
                             .query_row(
-                                "SELECT conversation_id FROM migration_provenance
-                                 WHERE source_kind='projection' AND source_identity=?1
-                                 UNION ALL
-                                 SELECT conversation_id FROM source_links
+                                "SELECT conversation_id FROM source_links
                                  WHERE source_kind='agent-runtime' AND native_identity=?1
                                  LIMIT 1",
                                 params![source_identity],
@@ -149,12 +146,6 @@ impl ConversationStore {
                     };
                     if !session_id.trim().is_empty() {
                         transaction.execute(
-                            "INSERT INTO migration_provenance(source_kind, source_identity, conversation_id)
-                             VALUES ('projection', ?1, ?2)
-                             ON CONFLICT(source_kind, source_identity) DO NOTHING",
-                            params![source_identity, conversation_id],
-                        )?;
-                        transaction.execute(
                             "INSERT INTO source_links(id, conversation_id, source_kind, native_identity)
                              VALUES (?1, ?2, 'agent-runtime', ?3)
                              ON CONFLICT(source_kind, native_identity) DO NOTHING",
@@ -231,6 +222,22 @@ impl ConversationStore {
                 membership_id,
                 event_id,
             })
+        })
+        .inspect(|scope| {
+            self.sync_telostate_begin_task(
+                scope,
+                agent_id,
+                "runtime_dispatch",
+                telostate::dialogue::ReplayPolicy::NonReplayable,
+                serde_json::json!({
+                    "agentId": agent_id,
+                    "membershipId": scope.membership_id,
+                    "eventId": scope.event_id,
+                }),
+            );
+            if !session_id.trim().is_empty() {
+                self.sync_telostate_bind_task_session(&scope.dispatch_id, session_id);
+            }
         })
     }
 
@@ -820,6 +827,18 @@ impl ConversationStore {
             bump_revision(&transaction, &scope.conversation_id, now)?;
             transaction.commit()?;
             Ok(persisted_state)
+        })
+        .inspect(|persisted_state| {
+            self.sync_telostate_finish_task(
+                &scope.dispatch_id,
+                *persisted_state,
+                terminal,
+                error_code,
+            );
+            if let Ok(event) = self.with_connection(|conn| event_by_id(conn, &scope.event_id)) {
+                self.sync_telostate_event(&event, None);
+            }
+            let _ = self.release_write_scope(&scope.conversation_id, &scope.dispatch_id);
         })
     }
 }

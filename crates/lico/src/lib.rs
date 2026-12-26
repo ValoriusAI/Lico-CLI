@@ -5,7 +5,6 @@ mod conv_host_ports;
 pub mod core;
 pub mod domain;
 pub mod ffi;
-pub mod migrate_bridge;
 pub mod platform;
 pub mod platform_bridge;
 pub mod runtime_mcp_composition;

@@ -153,7 +153,9 @@ impl ConversationStore {
             bump_revision(&transaction, &conversation_id, now_ms())?;
             transaction.commit()?;
             Ok(())
-        })
+        })?;
+        self.sync_telostate_finalize_event(event_id);
+        Ok(())
     }
 
     pub fn source_link(
@@ -438,107 +440,8 @@ impl ConversationStore {
         })
     }
 
-    pub fn migration_conversation(
-        &self,
-        source_kind: &str,
-        source_identity: &str,
-    ) -> StoreResult<Option<String>> {
-        self.with_connection(|connection| {
-            connection
-                .query_row(
-                    "SELECT conversation_id FROM migration_provenance WHERE source_kind=?1 AND source_identity=?2",
-                    params![source_kind, source_identity],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(Into::into)
-        })
-    }
-
-    /// Remove a partially written deterministic migration target before the
-    /// source is replayed. A completed provenance row always wins and is never
-    /// modified here.
-    #[doc(hidden)]
-    pub fn reset_incomplete_migration_conversation(
-        &self,
-        source_kind: &str,
-        source_identity: &str,
-        conversation_id: &str,
-    ) -> StoreResult<()> {
-        validate_required_text(source_kind, "migration_source_kind")?;
-        validate_required_text(source_identity, "migration_source_identity")?;
-        validate_identifier(conversation_id, "conversation_id")?;
-        self.with_connection(|connection| {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let completed: Option<i64> = transaction
-                .query_row(
-                    "SELECT 1 FROM migration_provenance
-                     WHERE source_kind=?1 AND source_identity=?2",
-                    params![source_kind, source_identity],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if completed.is_none() {
-                transaction.execute(
-                    "DELETE FROM event_search WHERE conversation_id=?1",
-                    params![conversation_id],
-                )?;
-                transaction.execute(
-                    "DELETE FROM event_parts WHERE event_id IN
-                     (SELECT id FROM events WHERE conversation_id=?1)",
-                    params![conversation_id],
-                )?;
-                transaction.execute(
-                    "DELETE FROM direct_turns WHERE conversation_id=?1",
-                    params![conversation_id],
-                )?;
-                transaction.execute(
-                    "DELETE FROM events WHERE conversation_id=?1",
-                    params![conversation_id],
-                )?;
-                for table in [
-                    "subagent_dispatch_deliveries",
-                    "subagent_dispatch_claims",
-                    "conversation_dispatches",
-                    "runtime_bindings",
-                    "source_links",
-                    "room_blackboards",
-                    "memberships",
-                ] {
-                    transaction.execute(
-                        &format!("DELETE FROM {table} WHERE conversation_id=?1"),
-                        params![conversation_id],
-                    )?;
-                }
-                transaction.execute(
-                    "DELETE FROM conversations WHERE id=?1",
-                    params![conversation_id],
-                )?;
-            }
-            transaction.commit()?;
-            Ok(())
-        })
-    }
-
-    pub fn record_migration(
-        &self,
-        source_kind: &str,
-        source_identity: &str,
-        conversation_id: &str,
-    ) -> StoreResult<()> {
-        self.with_connection(|connection| {
-            connection.execute(
-                "INSERT INTO migration_provenance(source_kind, source_identity, conversation_id)
-                 VALUES (?1, ?2, ?3) ON CONFLICT(source_kind, source_identity) DO NOTHING",
-                params![source_kind, source_identity, conversation_id],
-            )?;
-            Ok(())
-        })
-    }
-
     /// Export public Conversation facts without runtime handles, executor
-    /// claims, absolute paths, or migration internals.
+    /// claims, or absolute paths.
     pub fn export_bundle(
         &self,
         destination: &Path,

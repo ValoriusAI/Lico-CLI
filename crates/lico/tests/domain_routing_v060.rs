@@ -86,7 +86,6 @@ fn commands_catalog_exposes_all_eight_orthogonal_domains() {
         "network",
         "extensions",
         "conversation",
-        "migrate",
         "system",
     ]
     .into_iter()
@@ -97,14 +96,14 @@ fn commands_catalog_exposes_all_eight_orthogonal_domains() {
         .as_array()
         .expect("canonicalCommands array must exist");
     assert!(
-        canonical.len() >= 100,
+        canonical.len() >= 90,
         "expected full canonical route catalog, got {}",
         canonical.len()
     );
 }
 
 #[test]
-fn all_eight_domain_prefixes_execute_cleanly_without_global_lock() {
+fn all_seven_domain_prefixes_execute_cleanly_without_global_lock() {
     let home = IsolatedHome::new("domains");
 
     // 1. targets
@@ -189,34 +188,7 @@ fn all_eight_domain_prefixes_execute_cleanly_without_global_lock() {
     let conv_json: Value = serde_json::from_slice(&conv.stdout).unwrap();
     assert_eq!(conv_json["prefix"], "conversation");
 
-    // 7. migrate
-    for args in [
-        &["migrate", "status", "--json"][..],
-        &["migrate", "patch", "check", "--json"][..],
-        &["migrate", "plan", "--json"][..],
-        &["migrate", "run", "--json"][..],
-        &[
-            "migrate",
-            "dismiss",
-            "--domain",
-            "conversation",
-            "--from",
-            "v20",
-            "--json",
-        ][..],
-    ] {
-        let out = licoup_cmd(home.path()).args(args).output().unwrap();
-        assert!(
-            out.status.success(),
-            "{args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(body["ok"], true);
-        assert_eq!(body["domain"], "migrate");
-    }
-
-    // 8. system
+    // 7. system
     let sys = licoup_cmd(home.path())
         .args(["system", "state", "get", "settings", "--json"])
         .output()
@@ -269,7 +241,6 @@ fn conversation_stdio_rpc_rejects_non_conversation_domains() {
             "extensions",
             vec!["extensions", "package", "catalog", "--json"],
         ),
-        ("migrate", vec!["migrate", "status", "--json"]),
         (
             "system",
             vec!["system", "state", "get", "settings", "--json"],

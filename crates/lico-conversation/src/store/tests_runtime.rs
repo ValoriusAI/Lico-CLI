@@ -224,7 +224,7 @@ fn rejoining_member_reuses_the_left_membership_id() {
 fn import_converges_duplicate_left_and_active_memberships() {
     let root = std::env::temp_dir().join(format!("lico-conv-memberships-{}", Uuid::new_v4()));
     path_security::ensure_private_dir(&root).unwrap();
-    let store = ConversationStore::open_for_migration(&root).unwrap();
+    let store = ConversationStore::open(&root).unwrap();
     let conversation = store
         .create_group_with_id(DEFAULT_LOCAL_AGENT_GROUP_ID, "Project", owner())
         .unwrap();
@@ -263,7 +263,6 @@ fn import_converges_duplicate_left_and_active_memberships() {
     store
         .normalize_reserved_default_group_after_legacy_import()
         .unwrap();
-    assert_eq!(schema_version(&root), CURRENT_SCHEMA_VERSION);
     let matching = store
         .get(&conversation_id)
         .unwrap()

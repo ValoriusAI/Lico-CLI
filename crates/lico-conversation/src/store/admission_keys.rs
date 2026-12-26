@@ -148,5 +148,10 @@ impl ConversationStore {
             transaction.commit()?;
             Ok(EventAppendOutcome::Appended(event))
         })
+        .inspect(|outcome| {
+            if let EventAppendOutcome::Appended(event) = outcome {
+                self.sync_telostate_event(event, Some(admission_key));
+            }
+        })
     }
 }

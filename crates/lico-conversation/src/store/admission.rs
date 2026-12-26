@@ -148,15 +148,8 @@ pub fn read_unfinished_local_work(portable_root: &Path) -> StoreResult<Unfinishe
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|_| anyhow!("conversation_database_open_failed"))?;
-    let version: String = connection
-        .query_row(
-            "SELECT value FROM schema_meta WHERE key='version'",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|_| anyhow!("conversation_database_preflight_failed"))?;
-    if version != CURRENT_SCHEMA_VERSION {
-        return Err(anyhow!("conversation_schema_migration_required"));
+    if !table_exists(&connection, "events")? {
+        return Ok(UnfinishedLocalWork::empty());
     }
     unfinished_local_work(&connection)
 }
@@ -749,9 +742,8 @@ mod tests {
         assert_eq!(
             path,
             root.join("stores")
-                .join("conversation")
-                .join("current")
-                .join("conversations.sqlite3")
+                .join("telostate")
+                .join("telostate.sqlite3")
         );
         assert!(!path.exists(), "reading the path creates nothing");
         let store = ConversationStore::open(&root).expect("open");

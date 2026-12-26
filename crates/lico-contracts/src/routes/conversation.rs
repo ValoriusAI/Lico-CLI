@@ -14,12 +14,11 @@ pub const ISOLATED_NON_CONVERSATION_DOMAINS: &[&str] = &[
     "gateway",
     "network",
     "extensions",
-    "migrate",
     "system",
 ];
 
 /// Returns the offending non-conversation domain name if `args` attempts to
-/// invoke one of the 7 isolated domains over the conversation stdio RPC pipe.
+/// invoke one of the 6 isolated domains over the conversation stdio RPC pipe.
 pub fn is_isolated_non_conversation_cli_args(args: &[String]) -> Option<&'static str> {
     let first = args.first()?.as_str();
     ISOLATED_NON_CONVERSATION_DOMAINS
@@ -295,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn isolates_all_seven_non_conversation_domains() {
+    fn isolates_all_six_non_conversation_domains() {
         for domain in ISOLATED_NON_CONVERSATION_DOMAINS {
             assert_eq!(
                 is_isolated_non_conversation_cli_args(&s(&[domain, "status"])),

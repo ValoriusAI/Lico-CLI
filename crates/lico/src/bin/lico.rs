@@ -1,7 +1,7 @@
 //! Native client CLI and bounded stdio RPC entry point.
 
 use anyhow::{Result, anyhow};
-use lico_contracts::domains::{CommandError, DomainId, run_with_bulkhead};
+use lico_contracts::domains::{CommandError, DomainId};
 use serde_json::{Value, json};
 #[cfg(test)]
 use std::sync::Arc;
@@ -15,6 +15,8 @@ use lico_conversation_host::{conversation_host, prism_hook, private_stdin_json, 
 use lico_runtime_adapters::lico_agent_bin as lico_agent;
 #[path = "lico/presentation.rs"]
 mod presentation;
+#[path = "lico/room_verbs_cli.rs"]
+mod room_verbs_cli;
 
 use presentation::{print_json, print_usage};
 use private_stdin_json::materialize_private_stdin_json;
@@ -123,7 +125,7 @@ fn main() -> Result<()> {
         ));
     }
     // Zero-lock argv[1] routing: ordinary domain commands (`targets`,
-    // `statistics`, `gateway`, `network`, `extensions`, `migrate`, `commands`,
+    // `statistics`, `gateway`, `network`, `extensions`, `commands`,
     // and non-mutating `system` reads) NEVER acquire a global data-home file
     // lock or run startup handoff reconciliation before dispatch. Only
     // `system data-home relocate|recover|cleanup`, `system backup ...`, and the
@@ -210,6 +212,10 @@ fn main() -> Result<()> {
         return conversation_host::serve_host();
     }
 
+    if let Some(outcome) = room_verbs_cli::try_dispatch(pre_dispatch_args, json_output) {
+        return outcome;
+    }
+
     if let Some(domain) = args.first().and_then(|arg| DomainId::from_prefix(arg)) {
         return dispatch_canonical_domain(domain, &args[1..], json_output, self_update);
     }
@@ -243,7 +249,7 @@ fn serve_network_stdio() -> Result<()> {
     lico_network::serve_stdio()
 }
 
-/// Dispatch one of the 8 canonical top-level domain prefixes through its
+/// Dispatch one of the 7 canonical top-level domain prefixes through its
 /// isolated `licoup-cmd-*` crate bulkhead.
 fn dispatch_canonical_domain(
     domain: DomainId,
@@ -261,15 +267,6 @@ fn dispatch_canonical_domain(
     {
         print_json(&serde_json::to_value(desc)?);
         return Ok(());
-    }
-
-    if domain == DomainId::Migrate {
-        let outcome = run_with_bulkhead(DomainId::Migrate, || {
-            lico::migrate_bridge::execute_migrate_cli(sub_args).map_err(|err| {
-                CommandError::new(DomainId::Migrate, "migrate_failed", err.to_string())
-            })
-        });
-        return emit_domain_value(outcome, json_output);
     }
 
     if domain == DomainId::System && sub_args.first().map(String::as_str) == Some("data-home") {
@@ -321,7 +318,6 @@ fn dispatch_canonical_domain(
         DomainId::Extensions => lico_contracts::routes::extensions::resolve_canonical(sub_args),
         DomainId::Conversation => lico_contracts::routes::conversation::resolve_canonical(sub_args),
         DomainId::System => lico_contracts::routes::system::resolve_canonical(sub_args),
-        DomainId::Migrate => unreachable!("handled above"),
     };
     let resolution = match resolution {
         Ok(res) => res,
@@ -367,19 +363,6 @@ fn extract_data_home_params(args: &[String]) -> Result<Value> {
         i += 1;
     }
     Ok(json!({}))
-}
-
-fn emit_domain_value(
-    outcome: std::result::Result<Value, CommandError>,
-    json_output: bool,
-) -> Result<()> {
-    match outcome {
-        Ok(value) => {
-            print_json(&value);
-            Ok(())
-        }
-        Err(err) => emit_domain_error(err, json_output),
-    }
 }
 
 fn emit_domain_error(err: CommandError, json_output: bool) -> Result<()> {

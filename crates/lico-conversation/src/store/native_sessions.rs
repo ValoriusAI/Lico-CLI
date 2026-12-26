@@ -63,12 +63,7 @@ impl ConversationStore {
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        let version: String = connection.query_row(
-            "SELECT value FROM schema_meta WHERE key='version'",
-            [],
-            |row| row.get(0),
-        )?;
-        if version != CURRENT_SCHEMA_VERSION {
+        if !table_exists(&connection, "archived_native_sessions")? {
             return Ok(Default::default());
         }
         let mut statement = connection
@@ -102,6 +97,7 @@ pub(super) fn record_native_session(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn backfill_native_sessions(connection: &Connection) -> StoreResult<()> {
     connection.execute_batch(
         "INSERT OR IGNORE INTO conversation_native_sessions

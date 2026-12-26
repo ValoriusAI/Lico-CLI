@@ -73,9 +73,6 @@ const AGENT_EXECUTION_PROFILE: &str = "agent-execution";
 /// The polling interval one `serve` call uses while it waits for settlement.
 const SETTLEMENT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
-/// The longest a caller may wait for one call to settle.
-const MAX_SETTLEMENT_WAIT: Duration = Duration::from_secs(10 * 60);
-
 /// One composed extension runtime over a managed root.
 pub struct ExtensionRuntime {
     root: PathBuf,
@@ -324,7 +321,8 @@ impl ExtensionRuntime {
         }
         let admitted = self.begin(&capability, &call.request)?;
         let binding = admitted.binding.clone();
-        let deadline = Instant::now() + call.wait.min(MAX_SETTLEMENT_WAIT);
+        // Zero wait means unbounded settlement (never hard-kill at 10 minutes).
+        let deadline = (!call.wait.is_zero()).then(|| Instant::now() + call.wait);
         let cancel_at = call.cancel_after.map(|after| Instant::now() + after);
         let mut cancellation: Option<CancelDisposition> = None;
         let outcome = match &admitted.outcome {
@@ -347,7 +345,7 @@ impl ExtensionRuntime {
                         break InvocationOutcome::Unknown { code };
                     }
                 }
-                if Instant::now() >= deadline {
+                if deadline.is_some_and(|at| Instant::now() >= at) {
                     return Err(refusal("extension_execution_timeout", "extension/execute")
                         .with_field("invocationId")
                         .with_presentation_arg("invocationId", binding.invocation_id()));

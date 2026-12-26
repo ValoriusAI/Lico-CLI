@@ -62,16 +62,23 @@ impl ConversationStore {
             tx.commit()?;
             Ok(row)
         })
+        .inspect(|_| {
+            self.sync_telostate_meshrix_links(conversation_id);
+        })
     }
 
     pub fn detach_meshrix_plan(&self, conversation_id: &str, plan_id: &str) -> StoreResult<bool> {
-        self.with_connection(|db| {
+        let removed = self.with_connection(|db| {
             let changed = db.execute(
                 "DELETE FROM conversation_meshrix_plan_links WHERE conversation_id = ?1 AND plan_id = ?2",
                 params![conversation_id, plan_id.trim()],
             )?;
             Ok(changed > 0)
-        })
+        })?;
+        if removed {
+            self.sync_telostate_meshrix_links(conversation_id);
+        }
+        Ok(removed)
     }
 
     pub fn list_meshrix_plan_links(

@@ -69,6 +69,9 @@ impl ConversationStore {
             tx.commit()?;
             Ok(row)
         })
+        .inspect(|row| {
+            self.sync_telostate_blind_room(row);
+        })
     }
 
     pub fn get_blind_room_binding(

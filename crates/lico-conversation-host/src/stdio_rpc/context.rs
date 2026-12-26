@@ -16,9 +16,6 @@ fn resolve_canonical_rpc_args(args: Vec<String>) -> Result<Vec<String>> {
     let Some(domain) = args.first().and_then(|arg| DomainId::from_prefix(arg)) else {
         return Ok(args);
     };
-    if domain == DomainId::Migrate {
-        return Ok(args);
-    }
     let resolution = match domain {
         DomainId::Targets => lico_contracts::routes::targets::resolve_canonical(&args[1..]),
         DomainId::Statistics => lico_contracts::routes::statistics::resolve_canonical(&args[1..]),
@@ -29,7 +26,6 @@ fn resolve_canonical_rpc_args(args: Vec<String>) -> Result<Vec<String>> {
             lico_contracts::routes::conversation::resolve_canonical(&args[1..])
         }
         DomainId::System => lico_contracts::routes::system::resolve_canonical(&args[1..]),
-        DomainId::Migrate => unreachable!(),
     };
     match resolution {
         Ok(res) if !res.legacy_args.is_empty() => Ok(res.legacy_args),

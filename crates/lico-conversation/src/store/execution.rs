@@ -116,12 +116,7 @@ impl ConversationStore {
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        let version: String = connection.query_row(
-            "SELECT value FROM schema_meta WHERE key='version'",
-            [],
-            |row| row.get(0),
-        )?;
-        if version != CURRENT_SCHEMA_VERSION {
+        if !table_exists(&connection, "conversation_dispatches")? {
             return Ok(HashMap::new());
         }
         let mut statement = connection.prepare(
@@ -859,72 +854,6 @@ mod tests {
             references.get(&("message".to_owned(), "provider-message".to_owned())),
             Some(&Some(reference))
         );
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn execution_schema_upgrade_preserves_existing_runtime_records() {
-        let root = std::env::temp_dir().join(format!("lico-execution-upgrade-{}", Uuid::new_v4()));
-        let store = ConversationStore::open_for_migration(&root).unwrap();
-        let scope = scope(&store);
-        let original = json!({"event":"agent.synthetic","payload":{"unknown":[1,2,3]}});
-        store.append_runtime_frame(&scope, 1, &original).unwrap();
-        store
-            .finish_runtime_dispatch(&scope, &json!({"ok":true}), DispatchState::Completed, None)
-            .unwrap();
-        store
-            .with_connection(|connection| {
-                connection.execute_batch(
-                    "DROP INDEX conversation_dispatches_native_provenance_idx;
-                ALTER TABLE conversation_dispatches DROP COLUMN native_provenance;
-                ALTER TABLE event_parts DROP COLUMN execution_kind;
-                ALTER TABLE conversation_dispatches DROP COLUMN request_payload;
-                ALTER TABLE conversation_dispatches DROP COLUMN terminal_payload;
-                UPDATE schema_meta SET value='12' WHERE key='version';",
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        store.checkpoint().unwrap();
-        drop(store);
-        let upgraded = ConversationStore::open_for_migration(&root).unwrap();
-        upgraded
-            .record_native_execution_provenance(
-                &scope,
-                "synthetic",
-                "upgraded-session",
-                Some("upgraded-turn"),
-                None,
-            )
-            .unwrap();
-        let references: Vec<String> = upgraded
-            .with_connection(|connection| {
-                let mut stmt = connection.prepare(
-                    "SELECT id FROM conversation_dispatches WHERE native_provenance IS NOT NULL AND json_extract(native_provenance,'$.agentId')=?1 AND json_extract(native_provenance,'$.nativeSessionId')=?2",
-                )?;
-                let rows = stmt
-                    .query_map(params!["synthetic", "upgraded-session"], |row| row.get(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(rows)
-            })
-            .unwrap();
-        assert_eq!(references, vec![scope.dispatch_id.clone()]);
-        upgraded.with_connection(|connection| {
-            let plan:String = connection.query_row("EXPLAIN QUERY PLAN SELECT id FROM conversation_dispatches WHERE native_provenance IS NOT NULL AND json_extract(native_provenance,'$.agentId')=?1 AND json_extract(native_provenance,'$.nativeSessionId')=?2",params!["synthetic","upgraded-session"],|row|row.get(3))?;
-            assert!(plan.contains("conversation_dispatches_native_provenance_idx"));
-            Ok(())
-        }).unwrap();
-        let snapshot = upgraded.runtime_execution_snapshot(&scope).unwrap();
-        assert_eq!(snapshot.status, "completed");
-        assert!(!snapshot.request_payload_available);
-        assert!(!snapshot.terminal_payload_available);
-        let records = upgraded
-            .runtime_execution_records_after(&scope, &snapshot, 0, 20)
-            .unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].raw_text, original.to_string());
-        drop(upgraded);
-        assert!(ConversationStore::open(&root).is_ok());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

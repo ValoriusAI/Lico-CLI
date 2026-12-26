@@ -1,9 +1,8 @@
-//! Canonical 8-domain route tables, descriptors, and legacy mapping.
+//! Canonical 7-domain route tables, descriptors, and legacy mapping.
 
 pub mod conversation;
 pub mod extensions;
 pub mod gateway;
-pub mod migrate;
 pub mod network;
 pub mod statistics;
 pub mod system;
@@ -13,7 +12,7 @@ pub use conversation::{ISOLATED_NON_CONVERSATION_DOMAINS, is_isolated_non_conver
 
 use crate::domains::{CommandError, CommandResponse, DomainDescriptor, DomainId, RouteResolution};
 
-/// Return all 8 canonical domain descriptors in catalog order.
+/// Return all 7 canonical domain descriptors in catalog order.
 pub fn domain_catalog() -> Vec<DomainDescriptor> {
     vec![
         targets::descriptor(),
@@ -22,7 +21,6 @@ pub fn domain_catalog() -> Vec<DomainDescriptor> {
         network::descriptor(),
         extensions::descriptor(),
         conversation::descriptor(),
-        migrate::descriptor(),
         system::descriptor(),
     ]
 }
@@ -36,7 +34,6 @@ pub fn find_domain_descriptor(id: DomainId) -> DomainDescriptor {
         DomainId::Network => network::descriptor(),
         DomainId::Extensions => extensions::descriptor(),
         DomainId::Conversation => conversation::descriptor(),
-        DomainId::Migrate => migrate::descriptor(),
         DomainId::System => system::descriptor(),
     }
 }
@@ -50,7 +47,6 @@ pub fn resolve_domain(id: DomainId, sub_args: &[String]) -> Result<RouteResoluti
         DomainId::Network => network::resolve_canonical(sub_args),
         DomainId::Extensions => extensions::resolve_canonical(sub_args),
         DomainId::Conversation => conversation::resolve_canonical(sub_args),
-        DomainId::Migrate => migrate::resolve_canonical(sub_args),
         DomainId::System => system::resolve_canonical(sub_args),
     }
 }
@@ -71,12 +67,11 @@ where
         DomainId::Network => network::execute_bulkhead(sub_args, runner),
         DomainId::Extensions => extensions::execute_bulkhead(sub_args, runner),
         DomainId::Conversation => conversation::execute_bulkhead(sub_args, runner),
-        DomainId::Migrate => migrate::execute_bulkhead(sub_args, runner),
         DomainId::System => system::execute_bulkhead(sub_args, runner),
     }
 }
 
-/// Map a legacy argv invocation to its canonical 8-domain form if recognized.
+/// Map a legacy argv invocation to its canonical 7-domain form if recognized.
 pub fn map_legacy_command(args: &[String]) -> Option<Vec<String>> {
     targets::map_legacy(args)
         .or_else(|| statistics::map_legacy(args))

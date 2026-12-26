@@ -35,10 +35,8 @@ const RESIDENT_STATUS_SCHEMA: &str = "licoup.extension-host.resident-status.v1";
 const ERROR_SCHEMA: &str = "licoup.extension-host.error.v1";
 
 /// How long a call waits for settlement when the caller names no bound.
-const DEFAULT_WAIT_MS: u64 = 30_000;
-
-/// The longest a caller may wait for one call to settle.
-const MAX_WAIT_MS: u64 = 10 * 60 * 1_000;
+/// Zero means unbounded (never auto-killed by a 10-minute wall-clock cap).
+const DEFAULT_WAIT_MS: u64 = 0;
 
 /// Run one `agent-execution` call through the host composed over a managed root.
 pub(super) fn handle_serve(command: AdmittedCommand) -> Result<CliExecution> {
@@ -373,7 +371,7 @@ fn isolation_mode(raw: Option<&str>) -> Result<IsolationMode> {
     Ok(optional_isolation_mode(raw)?.unwrap_or(IsolationMode::Restricted))
 }
 
-/// One bounded millisecond option.
+/// One non-negative millisecond option (0 = unbounded, no 10-minute cap).
 fn millis_option(raw: Option<&str>, name: &str) -> Result<Option<u64>> {
     let Some(raw) = raw else {
         return Ok(None);
@@ -381,9 +379,6 @@ fn millis_option(raw: Option<&str>, name: &str) -> Result<Option<u64>> {
     let value: u64 = raw
         .parse::<u64>()
         .map_err(|_| anyhow!("extension_host_{name}_invalid"))?;
-    if value > MAX_WAIT_MS {
-        return Err(anyhow!("extension_host_{name}_out_of_range"));
-    }
     Ok(Some(value))
 }
 

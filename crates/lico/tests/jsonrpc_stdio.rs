@@ -1603,7 +1603,7 @@ fn cold_boot_and_future_state_round_trip_on_both_interfaces() {
             expected
         );
     }
-    let active_db = root.join("stores/conversation/current/conversations.sqlite3");
+    let active_db = root.join("stores/telostate/telostate.sqlite3");
     let active_conn = Connection::open(active_db).unwrap();
     assert_eq!(
         active_conn
@@ -1696,7 +1696,7 @@ fn malformed_frames_notifications_and_live_subscription_control() {
 fn unreadable_conversation_data_does_not_gate_independent_rpc() {
     let home = Home::new();
     let root = home.0.join("selected");
-    let db = root.join("stores/conversation/current/conversations.sqlite3");
+    let db = root.join("stores/telostate/telostate.sqlite3");
     private_dir(db.parent().unwrap()).unwrap();
     private_write(&db, b"invalid SQLite fixture").unwrap();
     let mut rpc = Session::new(&home);
@@ -1708,36 +1708,24 @@ fn unreadable_conversation_data_does_not_gate_independent_rpc() {
         json!({"collection":"settings","portableDataDir":home.0.join("foreign")}),
     );
     assert_eq!(rpc.next()["error"]["code"], -32602);
-    // Zero-brick quarantine: unreadable current store is quarantined byte-for-byte
-    // and a clean current store is initialized immediately.
+    // Corrupt conversation store returns a localized error without gating
+    // independent state/ping RPCs or inventing a quarantine directory.
     rpc.call(
         json!(3),
         "client.conversation.execute",
         json!({"action":"conversation.list"}),
     );
-    assert_eq!(rpc.next()["result"]["ok"], true);
+    assert!(rpc.next().get("error").is_some());
     rpc.call(json!(4), "rpc.ping", json!({}));
     assert_eq!(rpc.next()["result"]["ok"], true);
     assert!(!home.0.join("foreign").exists());
-    let quarantined_root = root.join("stores/conversation/quarantined");
-    let quarantined_entry = fs::read_dir(&quarantined_root)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    assert_eq!(
-        fs::read(quarantined_entry.join("conversations.sqlite3")).unwrap(),
-        b"invalid SQLite fixture"
-    );
+    assert_eq!(fs::read(&db).unwrap(), b"invalid SQLite fixture");
 }
 
 #[test]
 fn recovered_store_dispatches_on_existing_sessions_and_preserves_one_message() {
     let home = Home::new();
-    let db = home
-        .0
-        .join("selected/stores/conversation/current/conversations.sqlite3");
+    let db = home.0.join("selected/stores/telostate/telostate.sqlite3");
     private_dir(&db).unwrap();
     let mut rpc = Session::new(&home);
     let mut peer = Session::new(&home);

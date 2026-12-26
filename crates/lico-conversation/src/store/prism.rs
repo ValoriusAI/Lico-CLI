@@ -1378,39 +1378,19 @@ mod tests {
     }
 
     #[test]
-    fn resolve_portable_root_handles_versioned_and_legacy_db_paths() {
+    fn resolve_portable_root_handles_telostate_db_paths() {
         let root = Path::new("/tmp/licoup-home");
         assert_eq!(
             resolve_portable_root_from_db_path(
                 &root
                     .join("stores")
-                    .join("conversation")
-                    .join("v21")
-                    .join("conversations.sqlite3")
+                    .join("telostate")
+                    .join("telostate.sqlite3")
             ),
             Some(root.to_path_buf())
         );
         assert_eq!(
-            resolve_portable_root_from_db_path(
-                &root
-                    .join("stores")
-                    .join("conversation")
-                    .join("v22")
-                    .join("conversations.sqlite3")
-            ),
-            Some(root.to_path_buf())
-        );
-        assert_eq!(
-            resolve_portable_root_from_db_path(
-                &root
-                    .join("client-state")
-                    .join("conversations")
-                    .join("conversations.sqlite3")
-            ),
-            Some(root.to_path_buf())
-        );
-        assert_eq!(
-            resolve_portable_root_from_db_path(&root.join("other").join("conversations.sqlite3")),
+            resolve_portable_root_from_db_path(&root.join("other").join("telostate.sqlite3")),
             None
         );
     }

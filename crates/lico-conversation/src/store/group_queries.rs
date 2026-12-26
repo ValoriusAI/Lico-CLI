@@ -256,7 +256,7 @@ fn prism_source(connection: &Connection) -> StoreResult<Option<String>> {
            e.kind IN ('message','conversation-reset') OR (e.kind='availability' AND EXISTS (
              SELECT 1 FROM event_parts p WHERE p.event_id=e.id AND p.kind='metadata'
                AND CASE WHEN json_valid(p.content) THEN json_extract(p.content,'$.kind') END GLOB 'dynamic-room.*'
-           )))) OR EXISTS(SELECT 1 FROM migration_provenance WHERE source_kind='prism-consolidation' AND conversation_id=?1)
+           )))) OR EXISTS(SELECT 1 FROM source_links WHERE source_kind='prism-consolidation' AND conversation_id=?1)
            OR EXISTS(SELECT 1 FROM room_blackboards WHERE conversation_id=?1 AND content<>'')
            OR EXISTS(SELECT 1 FROM room_blackboard_sections WHERE conversation_id=?1 AND content IS NOT NULL)",
         [DEFAULT_LOCAL_AGENT_GROUP_ID],|row|row.get(0))?;
@@ -286,7 +286,6 @@ fn move_group_rows(connection: &Connection, source: &str) -> StoreResult<()> {
         "subagent_dispatch_claims",
         "subagent_mcp_inbound",
         "subagent_dispatch_deliveries",
-        "migration_provenance",
         "event_admission_keys",
         "event_search",
         "room_blackboards",
@@ -477,9 +476,10 @@ fn consolidate_prism(connection: &Connection, source: &str) -> StoreResult<()> {
     }
     move_group_rows(connection, source)?;
     connection.execute(
-        "INSERT INTO migration_provenance(source_kind,source_identity,conversation_id)
-        VALUES('prism-consolidation',?1,?2)",
-        params![source, target],
+        "INSERT INTO source_links(id, conversation_id, source_kind, native_identity)
+         VALUES (?1, ?2, 'prism-consolidation', ?3)
+         ON CONFLICT(source_kind, native_identity) DO NOTHING",
+        params![new_id("source"), target, source],
     )?;
     Ok(())
 }
@@ -487,8 +487,12 @@ fn consolidate_prism(connection: &Connection, source: &str) -> StoreResult<()> {
 impl ConversationStore {
     pub fn consolidated_room_sources(&self) -> StoreResult<Vec<String>> {
         self.with_connection(|connection| {
-            let mut statement=connection.prepare("SELECT source_identity FROM migration_provenance WHERE source_kind='prism-consolidation' AND conversation_id=?1")?;
-            Ok(statement.query_map([DEFAULT_LOCAL_AGENT_GROUP_ID],|row|row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
+            let mut statement = connection.prepare(
+                "SELECT native_identity FROM source_links WHERE source_kind='prism-consolidation' AND conversation_id=?1",
+            )?;
+            Ok(statement
+                .query_map([DEFAULT_LOCAL_AGENT_GROUP_ID], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
         })
     }
 }
@@ -622,8 +626,6 @@ pub(super) fn reserved_group_conversation_id(
     connection: &Connection,
 ) -> StoreResult<Option<String>> {
     for query in [
-        "SELECT conversation_id FROM migration_provenance
-         WHERE source_kind='group' AND source_identity=?1",
         "SELECT conversation_id FROM source_links
          WHERE source_kind='group' AND native_identity=?1",
         "SELECT id FROM conversations WHERE id=?1",

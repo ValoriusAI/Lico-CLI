@@ -8,6 +8,7 @@ pub mod client_conversation;
 pub mod continuity;
 pub mod governance;
 pub mod projection;
+pub mod room_verbs;
 pub mod state_machine;
 pub mod store;
 

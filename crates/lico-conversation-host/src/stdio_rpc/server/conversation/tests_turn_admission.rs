@@ -38,6 +38,8 @@ fn persistent_runtime_drain_admitted_turns_waits_for_completion() {
         turn_id: Mutex::new("turn-drain".into()),
         state: Mutex::new(PersistentTurnState::default()),
         cancel_requested: AtomicBool::new(false),
+        last_activity_unix_ms: AtomicI64::new(unix_now_ms()),
+        stall_notified_activity_ms: AtomicI64::new(0),
         changed: Condvar::new(),
         store: runtime.inner.store.clone(),
         cache_budget: 1024,

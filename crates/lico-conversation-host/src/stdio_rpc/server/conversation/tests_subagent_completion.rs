@@ -257,6 +257,121 @@ fn subagent_watchdog_fires_current_state_callback_after_deadline() {
     );
 }
 
+/// P0 Law 1 regression: a running Subagent past 10+ simulated minutes with live
+/// progress is NEVER killed and emits zero false stall notices; on prolonged
+/// silence it emits a non-destructive `stalled / waiting_for_intervention`
+/// observation notice while keeping the turn & claim `Running` (zero auto-kill).
+#[test]
+fn subagent_never_auto_kills_past_ten_minutes_and_emits_non_destructive_stall_notice() {
+    crate::test_ports::ensure_installed();
+    let store = ConversationStore::open_in_memory().unwrap();
+    let fixture = subagent_fixture(&store);
+    let runtime =
+        PersistentConversationRuntime::with_cache_budget(store.clone(), DEFAULT_TURN_CACHE_BYTES);
+    let turn = runtime
+        .begin(&json!({
+            "agent": "target-agent",
+            "text": "long-running 15 minute build & audit",
+            "stallObservationMs": 300_000,
+            "conversationId": fixture.conversation_id.as_str(),
+            "membershipId": fixture.target_membership.as_str(),
+            "causationId": "subagent-mcp",
+            "dispatchId": fixture.claim_id.as_str(),
+        }))
+        .unwrap();
+
+    // Case A: Subagent is actively emitting chunks past 10+ minutes.
+    // Even if the liveness observer ticks repeatedly, active progress resets
+    // the silence timer — ZERO stall notice and ZERO auto-kill!
+    PersistentConversationRuntime::record_event(
+        &turn,
+        json!({
+            "event": "agent.message.chunk",
+            "sessionId": "native-session-long",
+            "turnId": "turn-long",
+            "payload": {"text": "still compiling step 12/20..."}
+        }),
+    )
+    .unwrap();
+    PersistentConversationRuntime::observe_liveness_window(
+        &runtime.inner,
+        &fixture.claim_id,
+        Duration::from_secs(300),
+    );
+    assert!(
+        !turn.cancel_requested.load(Ordering::Acquire),
+        "live subagent must NEVER be auto-cancelled"
+    );
+    assert!(
+        turn.state.lock().unwrap().terminal.is_none(),
+        "live subagent must remain running without terminal auto-kill"
+    );
+    assert_eq!(
+        store
+            .subagent_claim(&fixture.claim_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        SubagentDispatchClaimState::Running
+    );
+    assert!(callback_events(&store, &fixture.conversation_id).is_empty());
+
+    // Case B: Simulate 12 minutes (720_000 ms) of total silence.
+    // The observer MUST emit a non-destructive `stalled / waiting_for_intervention`
+    // notice ONCE without cancelling, aborting, or killing the running turn!
+    turn.last_activity_unix_ms
+        .store(unix_now_ms() - 720_000, Ordering::Release);
+    PersistentConversationRuntime::observe_liveness_window(
+        &runtime.inner,
+        &fixture.claim_id,
+        Duration::from_secs(300),
+    );
+    assert!(
+        !turn.cancel_requested.load(Ordering::Acquire),
+        "prolonged silence must NEVER auto-cancel or kill a subagent"
+    );
+    assert!(
+        turn.state.lock().unwrap().terminal.is_none(),
+        "prolonged silence must leave the turn running for human/parent decision"
+    );
+    assert_eq!(
+        store
+            .subagent_claim(&fixture.claim_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        SubagentDispatchClaimState::Running
+    );
+    let callbacks = wait_for_callback_events(&store, &fixture.conversation_id, 1);
+    assert_eq!(callbacks.len(), 1);
+
+    // Repeating observation in the same silence window does NOT spam duplicate notices.
+    PersistentConversationRuntime::observe_liveness_window(
+        &runtime.inner,
+        &fixture.claim_id,
+        Duration::from_secs(300),
+    );
+    assert_eq!(callback_events(&store, &fixture.conversation_id).len(), 1);
+
+    // Eventually the long-running subagent completes naturally!
+    PersistentConversationRuntime::finish(
+        &turn,
+        PersistentTerminal {
+            ok: true,
+            payload: json!({"ok": true, "output": "finished after 15 minutes"}),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .subagent_claim(&fixture.claim_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        SubagentDispatchClaimState::Completed
+    );
+}
+
 /// Without a durable claim row a dispatch never registers a watchdog and
 /// its terminal finish stays silent: callback turns themselves can never
 /// recurse into further callbacks.

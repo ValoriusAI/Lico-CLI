@@ -29,7 +29,6 @@ members = [
     "crates/lico-runtime-adapters",
     "crates/lico-conversation",
     "crates/lico-conversation-host",
-    "crates/lico-migrator",
     "crates/lico-public-gateway",
     "crates/lico-public-gateway/entry",
     "crates/lico",
@@ -62,7 +61,6 @@ lico-application = { path = "crates/lico-application", version = "=0.6.1" }
 lico-client-state = { path = "crates/lico-client-state", version = "=0.6.1" }
 lico-conversation = { path = "crates/lico-conversation", version = "=0.6.1" }
 lico-conversation-host = { path = "crates/lico-conversation-host", version = "=0.6.1" }
-lico-migrator = { path = "crates/lico-migrator", version = "=0.6.1" }
 lico-extension-contracts = { path = "crates/lico-extension-contracts", version = "=0.6.1" }
 lico-extensions-host = { path = "crates/lico-extensions-host", version = "=0.6.1" }
 lico-foundation = { path = "crates/lico-foundation", version = "=0.6.1" }
@@ -101,7 +99,7 @@ a4aa-opencode = "=0.6.0"
 a4aa-pi = "=0.6.0"
 agents-with-profiles = { version = "=0.3.0", default-features = false, features = ["dialects", "presets"] }
 virtual-agent = "=0.2.0"
-telostate = "=0.1.0"
+telostate = { path = "../../Silverboom/Telostate/crates/telostate" }
 aor = "=0.3.0"
 aor-close = "=0.3.0"
 aor-decision = "=0.3.0"

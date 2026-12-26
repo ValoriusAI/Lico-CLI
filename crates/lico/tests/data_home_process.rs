@@ -355,11 +355,7 @@ fn dedicated_relocation_stops_an_existing_conversation_host_before_copy() {
     wait_for_conversation_host(&source, &mut host.0);
     wait_for_conversation_store(&source, &mut host.0);
     verify_conversation_host_accepts_a_read_only_list(&home);
-    assert!(
-        source
-            .join("stores/conversation/current/conversations.sqlite3")
-            .is_file()
-    );
+    assert!(source.join("stores/telostate/telostate.sqlite3").is_file());
 
     let result = invoke_data_home_rpc(
         &home,
@@ -383,7 +379,7 @@ fn dedicated_relocation_stops_an_existing_conversation_host_before_copy() {
     assert!(source.is_dir());
     assert!(
         destination
-            .join("stores/conversation/current/conversations.sqlite3")
+            .join("stores/telostate/telostate.sqlite3")
             .is_file()
     );
     assert!(host.0.wait().unwrap().success());
@@ -547,7 +543,7 @@ fn wait_for_conversation_host(root: &Path, child: &mut Child) {
 }
 
 fn wait_for_conversation_store(root: &Path, child: &mut Child) {
-    let database = root.join("stores/conversation/current/conversations.sqlite3");
+    let database = root.join("stores/telostate/telostate.sqlite3");
     let deadline = Instant::now() + Duration::from_secs(8);
     while !database.is_file() {
         if let Some(status) = child.try_wait().unwrap() {

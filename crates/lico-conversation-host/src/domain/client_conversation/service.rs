@@ -600,6 +600,77 @@ impl ConversationService {
                 }
                 Ok(listed)
             }
+            "decision.request" => {
+                let conversation_id = required_string(object, "conversationId")?;
+                let author = object.get("authorMembershipId").and_then(Value::as_str);
+                let request: lico_conversation::store::DecisionRequest = serde_json::from_value(
+                    object
+                        .get("request")
+                        .cloned()
+                        .ok_or_else(|| anyhow!("invalid_request"))?,
+                )
+                .map_err(|_| anyhow!("invalid_request"))?;
+                let (event, task) =
+                    self.store
+                        .request_decision(conversation_id, author, &request)?;
+                Ok(json!({
+                    "event": event,
+                    "task": task,
+                }))
+            }
+            "decision.resolve" => {
+                let conversation_id = required_string(object, "conversationId")?;
+                let author = object.get("authorMembershipId").and_then(Value::as_str);
+                let task_id = required_string(object, "taskId")?;
+                let choice = required_string(object, "choice")?;
+                let note = object.get("note").and_then(Value::as_str);
+                let (event, task) =
+                    self.store
+                        .resolve_decision(conversation_id, author, task_id, choice, note)?;
+                Ok(json!({
+                    "event": event,
+                    "task": task,
+                }))
+            }
+            "blob.get" => {
+                let handle = required_string(object, "blob")?;
+                let result = lico_conversation::room_verbs::room_tail(
+                    &self.store,
+                    &lico_conversation::room_verbs::TailParams {
+                        room: object
+                            .get("conversationId")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        blob: Some(handle.to_owned()),
+                        ..Default::default()
+                    },
+                )?;
+                Ok(serde_json::to_value(result)?)
+            }
+            "room.tail" => {
+                let params: lico_conversation::room_verbs::TailParams =
+                    serde_json::from_value(Value::Object(object.clone()))
+                        .map_err(|_| anyhow!("invalid_request"))?;
+                Ok(serde_json::to_value(
+                    lico_conversation::room_verbs::room_tail(&self.store, &params)?,
+                )?)
+            }
+            "room.say" => {
+                let params: lico_conversation::room_verbs::SayParams =
+                    serde_json::from_value(Value::Object(object.clone()))
+                        .map_err(|_| anyhow!("invalid_request"))?;
+                Ok(serde_json::to_value(
+                    lico_conversation::room_verbs::room_say(&self.store, &params)?,
+                )?)
+            }
+            "room.board" => {
+                let params: lico_conversation::room_verbs::BoardParams =
+                    serde_json::from_value(Value::Object(object.clone()))
+                        .map_err(|_| anyhow!("invalid_request"))?;
+                Ok(serde_json::to_value(
+                    lico_conversation::room_verbs::room_board(&self.store, &params)?,
+                )?)
+            }
             "conversation.get" => {
                 let conversation_id = required_string(object, "conversationId")?;
                 let _ = self.store.ensure_prism_assistant_inherited(conversation_id);
@@ -2325,6 +2396,43 @@ fn ensure_allowed_fields(action: &str, object: &serde_json::Map<String, Value>) 
         "timeout.policy.get" => &["action"],
         "timeout.policy.set" => &["action", "policy"],
         "conversation.list" => &["action", "includeArchived"],
+        "decision.request" => &["action", "conversationId", "authorMembershipId", "request"],
+        "decision.resolve" => &[
+            "action",
+            "conversationId",
+            "authorMembershipId",
+            "taskId",
+            "choice",
+            "note",
+        ],
+        "blob.get" => &["action", "conversationId", "blob"],
+        "room.tail" => &["action", "room", "after", "limit", "blob"],
+        "room.say" => &[
+            "action",
+            "room",
+            "message",
+            "authorMembershipId",
+            "handoff",
+            "blockOnCollision",
+            "artifactText",
+            "artifactMediaType",
+            "decisionRequest",
+            "resolveTaskId",
+            "resolveChoice",
+            "resolveNote",
+        ],
+        "room.board" => &[
+            "action",
+            "room",
+            "set",
+            "section",
+            "content",
+            "remove",
+            "expectedRevision",
+            "authorMembershipId",
+            "telosId",
+            "releaseScopeTaskId",
+        ],
         "conversation.get" => &["action", "conversationId", "includeNativeSessionReferences"],
         "conversation.events.page" => &[
             "action",

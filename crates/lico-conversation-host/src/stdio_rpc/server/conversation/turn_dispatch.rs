@@ -135,6 +135,7 @@ impl PersistentConversationRuntime {
             );
             return Err(stdio_rpc_client_error("conversation_persistence_failed"));
         }
+        let now_ms = unix_now_ms();
         let turn = Arc::new(PersistentTurn {
             scope: scope.clone(),
             agent_id: agent_id.to_owned(),
@@ -142,6 +143,8 @@ impl PersistentConversationRuntime {
             turn_id: Mutex::new(String::new()),
             state: Mutex::new(PersistentTurnState::default()),
             cancel_requested: AtomicBool::new(false),
+            last_activity_unix_ms: AtomicI64::new(now_ms),
+            stall_notified_activity_ms: AtomicI64::new(0),
             changed: Condvar::new(),
             store: self.inner.store.clone(),
             cache_budget: self.inner.cache_budget,
@@ -151,25 +154,42 @@ impl PersistentConversationRuntime {
         });
         turns.insert(scope.dispatch_id.clone(), Arc::clone(&turn));
         self.inner.turns_changed.notify_all();
-        // Only a claimed dispatch with a finite resolved timeout gets a
-        // settlement watchdog. A zero resolved timeout is unbounded, and an
-        // ordinary unclaimed dispatch never registers one.
-        let timeout_ms =
-            crate::domain::dispatch_timeout_policy::resolve_dispatch_timeout(&params).unwrap_or(0);
-        if timeout_ms > 0
-            && matches!(
-                self.inner.store.subagent_claim(&scope.dispatch_id),
-                Ok(Some(_))
-            )
-        {
-            let deadline_unix_ms = unix_now_ms().saturating_add(timeout_ms as i64);
+        // Non-destructive liveness observation ONLY (NEVER a wall-clock kill!).
+        // A claimed subagent dispatch with an explicit observation window (via
+        // `stallObservationMs` or `timeoutMs`) registers a liveness stall check
+        // that re-arms automatically whenever progress arrives and emits a
+        // non-destructive `stalled / waiting_for_intervention` notice on
+        // prolonged silence without ever terminating the running process.
+        let explicit_observation_ms = params
+            .get("stallObservationMs")
+            .and_then(Value::as_u64)
+            .filter(|ms| *ms > 0)
+            .unwrap_or_else(|| {
+                crate::domain::dispatch_timeout_policy::resolve_dispatch_timeout(&params)
+                    .unwrap_or(0)
+            });
+        let is_subagent_claim = matches!(
+            self.inner.store.subagent_claim(&scope.dispatch_id),
+            Ok(Some(_))
+        );
+        if is_subagent_claim && explicit_observation_ms > 0 {
+            let deadline_unix_ms = now_ms.saturating_add(explicit_observation_ms as i64);
             let _ = self
                 .inner
                 .store
                 .set_subagent_watchdog_deadline(&scope.dispatch_id, deadline_unix_ms);
             self.register_subagent_watchdog(
                 scope.dispatch_id.clone(),
-                Duration::from_millis(timeout_ms),
+                Duration::from_millis(explicit_observation_ms),
+            );
+        } else if params
+            .get("stallObservationMs")
+            .and_then(Value::as_u64)
+            .is_some_and(|ms| ms > 0)
+        {
+            self.register_subagent_watchdog(
+                scope.dispatch_id.clone(),
+                Duration::from_millis(explicit_observation_ms),
             );
         }
         Ok(turn)
@@ -814,6 +834,8 @@ impl PersistentConversationRuntime {
             if state.terminal.is_some() {
                 return Ok(());
             }
+            turn.last_activity_unix_ms
+                .store(unix_now_ms(), Ordering::Release);
             turn.store.append_runtime_local_raw_frame(
                 &turn.scope,
                 &format!("protocol.{source}.{}", direction.as_str()),

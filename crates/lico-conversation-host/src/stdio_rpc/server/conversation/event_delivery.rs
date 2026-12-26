@@ -16,6 +16,8 @@ impl PersistentConversationRuntime {
         turn: &Arc<PersistentTurn>,
         mut event: Value,
     ) -> crate::domain::client_conversation::StoreResult<Value> {
+        turn.last_activity_unix_ms
+            .store(unix_now_ms(), Ordering::Release);
         Self::record_native_provenance(turn, &event, false)?;
         if let Some(session_id) = event.get("sessionId").and_then(Value::as_str)
             && !session_id.trim().is_empty()
@@ -371,18 +373,21 @@ impl PersistentConversationRuntime {
         }
     }
 
-    /// Register one watchdog deadline for a claimed subagent dispatch and
-    /// start the single watcher thread on first use. The watcher is lazily
-    /// spawned so a runtime that never hosts a claimed dispatch never carries
-    /// the thread; it parks on the condvar between deadlines.
-    pub(super) fn register_subagent_watchdog(&self, dispatch_id: String, timeout: Duration) {
+    /// Register a non-destructive liveness stall observer for an active turn
+    /// or subagent dispatch. NEVER kills, cancels, or fails a running process.
+    pub(super) fn register_subagent_watchdog(&self, dispatch_id: String, window: Duration) {
+        let effective_window = if window.is_zero() {
+            Duration::from_millis(DEFAULT_STALL_OBSERVATION_MS)
+        } else {
+            window
+        };
         {
             let mut registry = self
                 .inner
                 .subagent_watchdog
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            registry.insert(dispatch_id, Instant::now() + timeout);
+            registry.insert(dispatch_id, (Instant::now() + window, effective_window));
         }
         self.inner.subagent_watchdog_changed.notify_all();
         if !self
@@ -392,7 +397,7 @@ impl PersistentConversationRuntime {
         {
             let inner = Arc::clone(&self.inner);
             if std::thread::Builder::new()
-                .name("subagent-watchdog".to_owned())
+                .name("subagent-liveness-observer".to_owned())
                 .spawn(move || Self::subagent_watchdog_main(inner))
                 .is_err()
             {
@@ -411,19 +416,19 @@ impl PersistentConversationRuntime {
             .unwrap_or_else(|poison| poison.into_inner());
         loop {
             let now = Instant::now();
-            let earliest = registry.values().min().copied();
+            let earliest = registry.values().map(|(at, _)| *at).min();
             if earliest.is_some_and(|deadline| deadline <= now) {
-                let expired: Vec<String> = registry
+                let expired: Vec<(String, Duration)> = registry
                     .iter()
-                    .filter(|(_, deadline)| **deadline <= now)
-                    .map(|(id, _)| id.clone())
+                    .filter(|(_, (deadline, _))| *deadline <= now)
+                    .map(|(id, (_, window))| (id.clone(), *window))
                     .collect();
-                for id in &expired {
+                for (id, _) in &expired {
                     registry.remove(id);
                 }
                 drop(registry);
-                for id in expired {
-                    Self::fire_subagent_timeout(&inner, &id);
+                for (id, window) in expired {
+                    Self::observe_liveness_window(&inner, &id, window);
                 }
                 registry = inner
                     .subagent_watchdog
@@ -443,14 +448,71 @@ impl PersistentConversationRuntime {
         }
     }
 
-    /// Timeout fallback: the deadline elapsed and the claim is still
-    /// non-terminal, so the caller receives the same callback carrying the
-    /// current claim state. A claim that already settled is left to the
-    /// terminal-settlement callback.
-    pub(super) fn fire_subagent_timeout(
+    /// Non-destructive liveness observation:
+    /// - If the turn is already terminal, retire silently.
+    /// - If the turn had recent activity (`elapsed < window`), re-arm without
+    ///   emitting any stall notice.
+    /// - If zero activity occurred for the entire silence window, emit ONE
+    ///   non-destructive `"stalled"` (`"waiting_for_intervention"`) notice
+    ///   without EVER cancelling, failing, or killing the running process.
+    pub(super) fn observe_liveness_window(
         inner: &Arc<PersistentConversationRuntimeInner>,
         dispatch_id: &str,
+        window: Duration,
     ) {
+        let now_ms = unix_now_ms();
+        let window_ms = i64::try_from(window.as_millis()).unwrap_or(i64::MAX);
+        let live_turn = inner
+            .turns
+            .lock()
+            .ok()
+            .and_then(|turns| turns.get(dispatch_id).cloned());
+        if let Some(turn) = &live_turn {
+            if turn
+                .state
+                .lock()
+                .ok()
+                .is_some_and(|state| state.terminal.is_some())
+            {
+                return;
+            }
+            let last_activity = turn.last_activity_unix_ms.load(Ordering::Acquire);
+            let silent_ms = now_ms.saturating_sub(last_activity);
+            // Allow 25ms scheduling jitter for exact-window checks.
+            if silent_ms + 25 < window_ms {
+                let remaining = Duration::from_millis(
+                    u64::try_from(window_ms.saturating_sub(silent_ms)).unwrap_or(50),
+                );
+                let runtime = PersistentConversationRuntime {
+                    inner: Arc::clone(inner),
+                };
+                runtime.register_subagent_watchdog(dispatch_id.to_owned(), remaining);
+                return;
+            }
+            let already_notified = turn
+                .stall_notified_activity_ms
+                .swap(last_activity, Ordering::AcqRel);
+            if already_notified == last_activity {
+                return;
+            }
+            let notice = json!({
+                "kind": "liveness.stalled",
+                "status": "stalled",
+                "reason": "waiting_for_intervention",
+                "dispatchId": dispatch_id,
+                "agentId": turn.agent_id,
+                "silentMs": silent_ms,
+                "autoKilled": false,
+            });
+            let _ = turn.store.append_runtime_local_frame(
+                &turn.scope,
+                &json!({
+                    "event": "agent.liveness.stalled",
+                    "payload": notice,
+                }),
+            );
+        }
+
         let claim = match inner.store.subagent_claim(dispatch_id) {
             Ok(Some(claim)) => claim,
             _ => return,

@@ -129,7 +129,8 @@ pub const MAX_PROMPT_BYTES: usize = 48 * 1024;
 pub const MAX_ID_BYTES: usize = 256;
 pub const MAX_WORKING_DIRECTORY_BYTES: usize = 4096;
 pub const MIN_SUBAGENT_TIMEOUT_MS: u64 = 1_000;
-pub const MAX_SUBAGENT_TIMEOUT_MS: u64 = 30 * 60 * 1_000;
+/// `0` denotes unbounded execution with no upper wall-clock cap (Law 1).
+pub const MAX_SUBAGENT_TIMEOUT_MS: u64 = 0;
 pub const MIN_SUBAGENT_STDOUT_BYTES: u64 = 64 * 1024;
 pub const MAX_SUBAGENT_STDOUT_BYTES: u64 = 64 * 1024 * 1024;
 pub const MIN_SUBAGENT_STDERR_BYTES: u64 = 16 * 1024;
@@ -145,6 +146,9 @@ const NATIVE_NAMES: &[&str] = &[
     "lico_subagent_delegate",
     "lico_subagent_continue",
     "lico_subagent_cancel",
+    "lico_tail",
+    "lico_say",
+    "lico_board",
 ];
 
 pub const TOOL_NAMES: &[&str] = &lico_application::room::with_room_names::<
@@ -290,6 +294,15 @@ pub trait ConversationHostPort: Send + Sync {
         tool: &str,
         outcome: &str,
     ) -> Result<(), SubagentError>;
+    fn room_verb(
+        &self,
+        caller: &CallerContext,
+        verb: &str,
+        arguments: &Map<String, Value>,
+    ) -> Result<Value, SubagentError> {
+        let _ = (caller, verb, arguments);
+        Err(permanent("room_verb_unavailable", "tool/execute"))
+    }
 }
 
 /// Read-only target inventory. Implementations must not launch a provider,
@@ -762,6 +775,15 @@ impl SubagentApplication {
                     (Err(error), _) => Err(error),
                 }
             }
+            "lico_tail" => self
+                .conversation
+                .room_verb(context.caller, "tail", arguments),
+            "lico_say" => self
+                .conversation
+                .room_verb(context.caller, "say", arguments),
+            "lico_board" => self
+                .conversation
+                .room_verb(context.caller, "board", arguments),
             _ => Err(permanent("tool_not_found", "tool/select")),
         }
     }
@@ -999,6 +1021,51 @@ pub fn tool_catalog() -> Vec<Value> {
             ],
             &[],
         ),
+        tool(
+            "lico_tail",
+            &[
+                ("room", bounded_string(MAX_ID_BYTES)),
+                ("after", json!({"type": "integer", "minimum": 0})),
+                (
+                    "limit",
+                    json!({"type": "integer", "minimum": 1, "maximum": 200}),
+                ),
+                ("blob", bounded_string(MAX_ID_BYTES)),
+            ],
+            &[],
+        ),
+        tool(
+            "lico_say",
+            &[
+                ("room", bounded_string(MAX_ID_BYTES)),
+                ("message", bounded_string(MAX_PROMPT_BYTES)),
+                ("authorMembershipId", bounded_string(MAX_ID_BYTES)),
+                ("handoff", json!({"type": "object"})),
+                ("blockOnCollision", json!({"type": "boolean"})),
+                ("artifactText", json!({"type": "string", "minLength": 1})),
+                ("artifactMediaType", bounded_string(128)),
+                ("decisionRequest", json!({"type": "object"})),
+                ("resolveTaskId", bounded_string(MAX_ID_BYTES)),
+                ("resolveChoice", bounded_string(MAX_ID_BYTES)),
+                ("resolveNote", bounded_string(MAX_PROMPT_BYTES)),
+            ],
+            &[],
+        ),
+        tool(
+            "lico_board",
+            &[
+                ("room", bounded_string(MAX_ID_BYTES)),
+                ("set", json!({"type": "string", "minLength": 1})),
+                ("section", bounded_string(128)),
+                ("content", json!({"type": "string", "minLength": 1})),
+                ("remove", json!({"type": "boolean"})),
+                ("expectedRevision", json!({"type": "integer", "minimum": 0})),
+                ("authorMembershipId", bounded_string(MAX_ID_BYTES)),
+                ("telosId", bounded_string(MAX_ID_BYTES)),
+                ("releaseScopeTaskId", bounded_string(MAX_ID_BYTES)),
+            ],
+            &[],
+        ),
     ];
     tools.extend(
         lico_application::room::CAPABILITIES
@@ -1034,7 +1101,6 @@ fn dispatch_tool(name: &'static str) -> Value {
                 json!({
                     "type":"integer",
                     "minimum":0,
-                    "maximum":MAX_SUBAGENT_TIMEOUT_MS,
                     "x-zeroMeansPolicyDefault":true,
                     "x-minFiniteTimeoutMs": MIN_SUBAGENT_TIMEOUT_MS
                 }),

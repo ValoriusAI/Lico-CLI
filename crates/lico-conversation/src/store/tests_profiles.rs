@@ -141,52 +141,6 @@ fn assistant_designation_and_profile_intent_are_persistent_and_idempotent() {
 }
 
 #[test]
-fn retains_published_profile_state_without_assigning_assistants() {
-    let root = std::env::temp_dir().join(format!("lico-conv-assistant-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(fixture_database(&root).parent().unwrap()).unwrap();
-    let fixture = open_fixture_connection(&root);
-    fixture
-        .execute_batch(&released_source::supported_conversation_schema(12))
-        .unwrap();
-    fixture
-            .execute_batch(
-                "INSERT INTO schema_meta(key, value) VALUES ('version', '12');
-                 INSERT INTO principals(id, kind, display_name, agent_id, created_at)
-                   VALUES ('agent:one', 'agent', 'One', 'one', 1),
-                          ('human:local', 'human', 'You', NULL, 1);
-                 INSERT INTO conversations(id, title, archived, pinned, is_group, revision, created_at, updated_at)
-                   VALUES ('legacy-group', 'Legacy', 0, 0, 1, 0, 1, 1);
-                 INSERT INTO memberships(id, conversation_id, principal_id, access, status, joined_at)
-                   VALUES ('m-human', 'legacy-group', 'human:local', 'owner', 'active', 1),
-                          ('m-agent', 'legacy-group', 'agent:one', 'member', 'active', 1);
-                 INSERT INTO membership_profiles(
-                     membership_id, revision, responsibility, required_capabilities,
-                     preferred_capabilities, skill_references, updated_at
-                 ) VALUES ('m-agent', 0, 'member', '[]', '[]', '[]', 1);",
-            )
-            .unwrap();
-    fixture.close().unwrap();
-
-    let store = ConversationStore::open_for_migration(&root).unwrap();
-    assert_eq!(schema_version(&root), CURRENT_SCHEMA_VERSION);
-    let conversation = store.get("legacy-group").unwrap();
-    assert!(conversation.assistant_membership_id.is_none());
-    let profiles = store.membership_profiles("legacy-group").unwrap();
-    assert_eq!(profiles.len(), 1);
-    assert_eq!(profiles[0].1.revision, 0);
-    assert_eq!(profiles[0].1.required_capabilities.len(), 0);
-
-    drop(store);
-    let reopened = ConversationStore::open_for_migration(&root).unwrap();
-    assert_eq!(schema_version(&root), CURRENT_SCHEMA_VERSION);
-    assert_eq!(
-        reopened.membership_profiles("legacy-group").unwrap().len(),
-        1
-    );
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
 fn completed_runtime_replay_recovers_missing_final_reply_parts() {
     let store = ConversationStore::open_in_memory().unwrap();
     let group = store

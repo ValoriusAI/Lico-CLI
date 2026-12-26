@@ -16,7 +16,6 @@ use lico::domain::client_conversation::{ConversationService, PersistentRuntimePo
 use lico::platform::runtime_adapters::RuntimeAdapterError;
 use lico_conversation::ConversationStore;
 use lico_conversation::ProfileIntentUpdate;
-use lico_conversation::continuity::migrate::CONTINUITY_SCHEMA_VERSION;
 use lico_conversation::continuity::{
     ContinuityCandidateIdentity, ContinuityDatasetSplit, ContinuityEffectStatus,
     ContinuityFailureCode, ContinuityGoalControl, ContinuityGoalLifecycle,
@@ -588,7 +587,6 @@ fn ac_05_002_migration_is_idempotent_and_preserves_facts() {
     emit(
         "migration",
         json!({
-            "schemaVersion": CONTINUITY_SCHEMA_VERSION,
             "idempotent": first == second,
             "unknownPreserved": true,
             "noHistoricalExecutionCreated": host.unknown_effect_ids().len() == 1,

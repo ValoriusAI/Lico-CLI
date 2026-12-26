@@ -20,12 +20,6 @@ impl ConversationStore {
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             native_sessions::record_native_session(&transaction, &scope.conversation_id, &scope.membership_id, session_id)?;
             transaction.execute(
-                "INSERT INTO migration_provenance(source_kind, source_identity, conversation_id)
-                 VALUES ('projection', ?1, ?2)
-                 ON CONFLICT(source_kind, source_identity) DO NOTHING",
-                params![source_identity, scope.conversation_id],
-            )?;
-            transaction.execute(
                 "INSERT INTO source_links(id, conversation_id, source_kind, native_identity)
                  VALUES (?1, ?2, 'agent-runtime', ?3)
                  ON CONFLICT(source_kind, native_identity) DO NOTHING",
@@ -52,7 +46,10 @@ impl ConversationStore {
             )?;
             transaction.commit()?;
             Ok(())
-        })
+        })?;
+        self.sync_telostate_bind_task_session(&scope.dispatch_id, session_id);
+        self.sync_telostate_runtime_binding(&scope.conversation_id);
+        Ok(())
     }
 
     /// Read the exact private native binding for one active Membership. No
@@ -204,8 +201,11 @@ impl ConversationStore {
                 bump_revision(&transaction, &id, now)?;
             }
             transaction.commit()?;
-            self.get(&id)
-        })
+            Ok(())
+        })?;
+        let conversation = self.get(&id)?;
+        self.sync_telostate_conversation(&conversation);
+        Ok(conversation)
     }
 
     /// Create a Conversation with a caller-supplied stable identity. This is
@@ -264,8 +264,11 @@ impl ConversationStore {
                 prism::ensure_room_session_in(&transaction, id, now)?;
             }
             transaction.commit()?;
-            self.get(id)
-        })
+            Ok(())
+        })?;
+        let conversation = self.get(id)?;
+        self.sync_telostate_conversation(&conversation);
+        Ok(conversation)
     }
 
     pub fn rename_conversation(&self, id: &str, title: &str) -> StoreResult<()> {
@@ -280,7 +283,11 @@ impl ConversationStore {
                 return Err(anyhow!("conversation_not_found"));
             }
             Ok(())
-        })
+        })?;
+        if let Ok(conversation) = self.get(id) {
+            self.sync_telostate_conversation(&conversation);
+        }
+        Ok(())
     }
 
     pub fn archive_conversation(&self, id: &str, archived: bool) -> StoreResult<()> {

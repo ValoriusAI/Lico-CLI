@@ -759,7 +759,9 @@ impl GovernanceHub {
         let artifacts_dir = gov_dir.join("artifacts");
         ensure_private_dir(&artifacts_dir)?;
 
-        let telos_store = telostate::store::Store::open(gov_dir.join("telostate.sqlite3"))
+        let telos_root = crate::store::conversation_store_root(portable_root);
+        ensure_private_dir(&telos_root)?;
+        let telos_store = telostate::store::Store::open_root(&telos_root)
             .map_err(|e| anyhow!("telostate_open_failed: {e}"))?;
         let aor_store = Arc::new(SqliteAorStore::open(&gov_dir.join("agentops.sqlite3"))?);
         let aor_artifacts: Arc<dyn ArtifactSink> =
@@ -1584,8 +1586,17 @@ pub fn map_telostate_error(err: TelostateError) -> anyhow::Error {
         TelostateError::TerminalState { id, status } => {
             anyhow!("telostate_terminal_state:{id}:{status}")
         }
+        TelostateError::RevisionConflict {
+            resource,
+            expected,
+            actual,
+        } => anyhow!("telostate_revision_conflict:{resource}:{expected}:{actual}"),
+        TelostateError::InvalidStateTransition { resource, from, to } => {
+            anyhow!("telostate_invalid_state_transition:{resource}:{from}:{to}")
+        }
         TelostateError::InvalidArgument(msg) => anyhow!("telostate_invalid_argument:{msg}"),
         TelostateError::Storage(e) => anyhow!("telostate_sqlite_error:{e}"),
+        TelostateError::Io(e) => anyhow!("telostate_io_error:{e}"),
         TelostateError::Serialization(e) => anyhow!("telostate_json_error:{e}"),
     }
 }

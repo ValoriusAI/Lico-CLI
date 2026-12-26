@@ -93,7 +93,6 @@ lico-workflow-store.workspace = true
 lico-workflow-runtime.workspace = true
 lico-conversation.workspace = true
 lico-conversation-host.workspace = true
-lico-migrator.workspace = true
 lico-private-gateway.workspace = true
 lico-public-gateway.workspace = true
 credential-lease = { workspace = true }

@@ -1,8 +1,8 @@
 //! Zero-polling cross-process SQLite WAL watcher (`conversation.observe`) for
 //! instant CLI <-> Desktop reactivity (`#88` C.2 + `A5` `money-saver`).
 //!
-//! Uses macOS `kqueue` (`EVFILT_VNODE`) on the conversation store directory,
-//! `conversations.sqlite3`, and `conversations.sqlite3-wal` plus a self-pipe
+//! Uses macOS `kqueue` (`EVFILT_VNODE`) on the Telostate store directory,
+//! `telostate.sqlite3`, and `telostate.sqlite3-wal` plus a self-pipe
 //! for instant cancellation and in-process write wakeups — consuming 0% CPU
 //! while idle and delivering `licoup.stream.event` (`topic: "conversation.store_changed"`)
 //! within milliseconds whenever an external `lico` CLI process commits!

@@ -1,9 +1,9 @@
-//! Writable per-agent (and optional task) dispatch timeout policy.
+//! Writable per-agent (and optional task) dispatch observation policy.
 //!
-//! `timeoutMs` 0 or a missing value means "use this policy". The default
-//! policy has no execution deadline (0 ms). Observation windows are not kill
-//! timers; turns run unbounded unless an explicit deadline or policy is configured.
-//! Finite non-zero values stay inside the 1s–30min clamp.
+//! `timeoutMs` 0 or a missing value means "unbounded execution (no wall-clock
+//! auto-kill)". Turns and subagents NEVER get hard-killed by a wall-clock cap;
+//! non-zero values configure an optional non-destructive liveness stall
+//! observation window (minimum 1s, no 30-minute ceiling).
 
 use crate::platform::client_state::ClientStateStore;
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,8 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 pub const MIN_DISPATCH_TIMEOUT_MS: u64 = 1_000;
-pub const MAX_DISPATCH_TIMEOUT_MS: u64 = 30 * 60 * 1_000;
+/// `0` denotes unbounded execution with no upper wall-clock cap.
+pub const MAX_DISPATCH_TIMEOUT_MS: u64 = 0;
 pub const SETTINGS_KEY: &str = "dispatchTimeoutPolicy";
 const SETTINGS_COLLECTION: &str = "settings";
 
@@ -48,7 +49,7 @@ pub fn clamp_timeout_ms(value: u64) -> u64 {
     if value == 0 {
         0
     } else {
-        value.clamp(MIN_DISPATCH_TIMEOUT_MS, MAX_DISPATCH_TIMEOUT_MS)
+        value.max(MIN_DISPATCH_TIMEOUT_MS)
     }
 }
 
@@ -79,9 +80,7 @@ pub fn resolve_dispatch_timeout(params: &Value) -> Result<u64, ()> {
                 .unwrap_or_else(load_or_default)
                 .resolve(&agent, task.as_deref()))
         }
-        Some(value) if (MIN_DISPATCH_TIMEOUT_MS..=MAX_DISPATCH_TIMEOUT_MS).contains(&value) => {
-            Ok(value)
-        }
+        Some(value) if value >= MIN_DISPATCH_TIMEOUT_MS => Ok(value),
         Some(_) => Err(()),
     }
 }
@@ -291,7 +290,8 @@ mod tests {
         assert_eq!(DispatchTimeoutPolicy::default().default_timeout_ms, 0);
         assert_eq!(clamp_timeout_ms(0), 0);
         assert_eq!(clamp_timeout_ms(500), MIN_DISPATCH_TIMEOUT_MS);
-        assert_eq!(clamp_timeout_ms(50_000_000), MAX_DISPATCH_TIMEOUT_MS);
+        // No 30-minute hard wall-clock ceiling: large observation windows pass through unchanged.
+        assert_eq!(clamp_timeout_ms(50_000_000), 50_000_000);
 
         // Without policy in params or store, resolution returns 0 (unbounded)
         let resolved = resolve_dispatch_timeout(&json!({

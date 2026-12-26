@@ -43,10 +43,9 @@ pub use prism::*;
 mod recovery;
 mod schema;
 mod specialists;
+mod telostate_bridge;
 
-#[cfg(test)]
-use schema::CONVERSATION_SCHEMA_TABLES;
-use schema::{configure_connection, initialize_schema, preflight_schema};
+use schema::{configure_connection, initialize_schema};
 
 pub use admission::{
     LocalWorkBlocker, LocalWorkKind, MAX_UNFINISHED_LOCAL_WORK, UnfinishedLocalWork,
@@ -63,7 +62,11 @@ pub use execution::{
 };
 pub use native_sessions::NativeSessionReference;
 pub use recovery::{ColdRecoverableConversationStore, ColdRecoveryReport};
-pub use schema::validate_migration_source;
+pub use telostate_bridge::{
+    AgentWakeContext, ConciseTimelineEntry, DOC_BLACKBOARD, DOC_BLIND_ROOM_BINDING,
+    DOC_MESHRIX_PLAN_LINKS, DOC_ROSTER, DOC_RUNTIME_BINDINGS, DOC_WRITE_SCOPES, DecisionOption,
+    DecisionRequest, HandoffCard, ScopeCollision, WriteScopeClaim, strip_blob_handle,
+};
 
 pub const DEFAULT_EVENT_PAGE_SIZE: usize = 20;
 pub const MAX_EVENT_PAGE_SIZE: usize = 100;
@@ -75,118 +78,45 @@ pub type StoreError = anyhow::Error;
 pub type StoreResult<T> = Result<T, StoreError>;
 
 pub const STORES_DIR: &str = "stores";
-pub const CONVERSATION_STORE_DIR: &str = "conversation";
-pub const QUARANTINED_DIR: &str = "quarantined";
-pub const DATABASE_FILE: &str = "conversations.sqlite3";
-include!(concat!(env!("OUT_DIR"), "/store_format.rs"));
-
-pub fn published_directory(version: &str) -> Option<&'static str> {
-    PUBLISHED_IMPORTS
-        .iter()
-        .find_map(|&(schema, directory)| (version == schema).then_some(directory))
-}
+pub const TELOSTATE_STORE_DIR: &str = "telostate";
+pub const DATABASE_FILE: &str = "telostate.sqlite3";
 
 pub fn conversation_store_root(portable_root: &Path) -> PathBuf {
-    portable_root.join(STORES_DIR).join(CONVERSATION_STORE_DIR)
+    portable_root.join(STORES_DIR).join(TELOSTATE_STORE_DIR)
 }
 
 pub fn canonical_database_path(portable_root: &Path) -> PathBuf {
-    let root = conversation_store_root(portable_root);
-    let current = root.join(CURRENT_DIRECTORY).join(DATABASE_FILE);
-    let alias = root.join(CURRENT_ALIAS);
-    if !current.exists()
-        && std::fs::symlink_metadata(&alias).is_ok_and(|meta| meta.is_dir())
-        && std::fs::symlink_metadata(alias.join(DATABASE_FILE)).is_ok_and(|meta| meta.is_file())
-    {
-        return alias.join(DATABASE_FILE);
-    }
-    current
+    conversation_store_root(portable_root).join(DATABASE_FILE)
 }
 
-fn adopt_current_alias(root: &Path) -> StoreResult<bool> {
-    let alias = root.join(CURRENT_ALIAS);
-    match std::fs::symlink_metadata(&alias) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
-        Ok(meta) => anyhow::ensure!(meta.is_dir(), "conversation_alias_not_directory"),
-    }
-    if std::fs::read_dir(&alias)?.next().is_none() {
-        return Ok(false);
-    }
-    let current = root.join(CURRENT_DIRECTORY);
-    if let Ok(meta) = std::fs::symlink_metadata(&current) {
-        anyhow::ensure!(
-            meta.is_dir() && std::fs::read_dir(&current)?.next().is_none(),
-            "conversation_store_path_conflict"
-        );
-    }
-    let database = alias.join(DATABASE_FILE);
-    anyhow::ensure!(
-        path_security::validate_existing_private_file(&database)?,
-        "conversation_alias_missing_database"
-    );
-    for suffix in ["-wal", "-shm", "-journal"] {
-        path_security::validate_existing_private_file(&sidecar_path(&database, suffix))?;
-    }
-    {
-        let connection =
-            Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        // Never relocate a database while another owner holds a SQLite lock.
-        connection.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;")?;
-        anyhow::ensure!(
-            preflight_schema(&connection)?.as_deref() == Some(CURRENT_SCHEMA_VERSION),
-            "conversation_alias_schema_mismatch"
-        );
-        connection.execute_batch("ROLLBACK;")?;
-    }
-    // The directory is the atomic unit: WAL, shared memory and retained files
-    // must never be separated from the database by a partial move.
-    std::fs::rename(&alias, &current)?;
-    Ok(true)
-}
-
-pub fn legacy_database_path(portable_root: &Path) -> PathBuf {
-    portable_root
-        .join("client-state")
-        .join("conversations")
-        .join(DATABASE_FILE)
-}
-
-pub fn quarantine_root(portable_root: &Path) -> PathBuf {
-    conversation_store_root(portable_root).join(QUARANTINED_DIR)
-}
-
-/// Resolve the portable data root from a conversation database path.
-///
-/// Root resolution does not grant import permission for a historical path.
+/// Resolve the portable data root from a canonical Telostate database path
+/// (`<portable_root>/stores/telostate/telostate.sqlite3`).
 pub fn resolve_portable_root_from_db_path(db_path: &Path) -> Option<PathBuf> {
     let parent = db_path.parent()?;
     let grand = parent.parent()?;
-    let dir_name = parent.file_name()?.to_str()?;
-    if grand.file_name().and_then(|s| s.to_str()) == Some(CONVERSATION_STORE_DIR)
-        && (dir_name == CURRENT_DIRECTORY
-            || dir_name
-                .strip_prefix('v')
-                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())))
-    {
-        let great_grand = grand.parent()?;
-        if great_grand.file_name().and_then(|s| s.to_str()) == Some(STORES_DIR) {
-            return great_grand.parent().map(Path::to_path_buf);
-        }
-    }
-    if dir_name == "conversations"
-        && grand.file_name().and_then(|s| s.to_str()) == Some("client-state")
+    if parent.file_name().and_then(|s| s.to_str()) == Some(TELOSTATE_STORE_DIR)
+        && grand.file_name().and_then(|s| s.to_str()) == Some(STORES_DIR)
     {
         return grand.parent().map(Path::to_path_buf);
     }
     None
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ConversationStore {
     data_root: Option<PathBuf>,
     pool: Arc<ConversationPool>,
+    telostate: Arc<Mutex<telostate::store::Store>>,
     governance: Arc<OnceLock<Arc<crate::governance::GovernanceHub>>>,
+}
+
+impl std::fmt::Debug for ConversationStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConversationStore")
+            .field("data_root", &self.data_root)
+            .field("pool", &self.pool)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Owned bounded SQLite state for one long-running Conversation authority.
@@ -359,7 +289,6 @@ fn open_pooled_connection(db_path: &Path) -> StoreResult<Connection> {
     path_security::validate_existing_private_file(db_path)?;
     let connection = Connection::open(db_path)
         .map_err(|error| anyhow!("conversation_database_open_failed: {error}"))?;
-    preflight_schema(&connection)?;
     configure_connection(&connection)?;
     path_security::harden_private_path(db_path)?;
     for suffix in ["-wal", "-shm"] {
@@ -370,73 +299,6 @@ fn open_pooled_connection(db_path: &Path) -> StoreResult<Connection> {
     Ok(connection)
 }
 
-fn has_regular_db_or_sidecar(db_path: &Path) -> bool {
-    let mut found_regular = false;
-    for suffix in ["", "-wal", "-shm"] {
-        let candidate = sidecar_path(db_path, suffix);
-        match std::fs::symlink_metadata(&candidate) {
-            Ok(meta) if meta.file_type().is_symlink() => return false,
-            Ok(meta) if meta.file_type().is_file() => found_regular = true,
-            Ok(_) => return false,
-            Err(_) => {}
-        }
-    }
-    found_regular
-}
-
-fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
-    if suffix.is_empty() {
-        return db_path.to_path_buf();
-    }
-    let mut os = db_path.as_os_str().to_os_string();
-    os.push(suffix);
-    PathBuf::from(os)
-}
-
-fn quarantine_corrupt_generation(
-    portable_root: &Path,
-    db_path: &Path,
-    reason: &str,
-) -> StoreResult<PathBuf> {
-    let q_root = quarantine_root(portable_root);
-    path_security::ensure_private_dir(&q_root)?;
-    let ts_ms = now_ms();
-    let base_name = format!("{CURRENT_DIRECTORY}-{ts_ms}");
-    let mut target_dir = q_root.join(&base_name);
-    let mut attempt: u32 = 1;
-    while target_dir.exists() {
-        target_dir = q_root.join(format!("{base_name}-{attempt}"));
-        attempt += 1;
-    }
-    path_security::ensure_private_dir(&target_dir)?;
-
-    let mut moved_files = Vec::new();
-    for suffix in ["", "-wal", "-shm"] {
-        let src = sidecar_path(db_path, suffix);
-        let Ok(meta) = std::fs::symlink_metadata(&src) else {
-            continue;
-        };
-        if !meta.file_type().is_file() || meta.file_type().is_symlink() {
-            continue;
-        }
-        let file_name = format!("{DATABASE_FILE}{suffix}");
-        let dst = target_dir.join(&file_name);
-        std::fs::rename(&src, &dst)?;
-        path_security::harden_private_path(&dst)?;
-        moved_files.push(file_name);
-    }
-
-    let metadata = serde_json::json!({
-        "schemaVersion": CURRENT_SCHEMA_VERSION,
-        "quarantinedAtUnixMs": ts_ms,
-        "reason": reason,
-        "movedFiles": moved_files,
-    });
-    let metadata_json = serde_json::to_string_pretty(&metadata)?;
-    path_security::atomic_write_private_text(&target_dir.join("quarantine.json"), &metadata_json)?;
-    Ok(target_dir)
-}
-
 fn preflight_database_path(db_path: &Path) -> StoreResult<()> {
     let exists = path_security::validate_existing_private_file(db_path)?;
     let mut sidecars_exist = false;
@@ -445,19 +307,9 @@ fn preflight_database_path(db_path: &Path) -> StoreResult<()> {
         sidecar.push(suffix);
         sidecars_exist |= path_security::validate_existing_private_file(Path::new(&sidecar))?;
     }
-    if !exists {
-        if sidecars_exist {
-            return Err(anyhow!("conversation_database_sidecar_without_database"));
-        }
-        return Ok(());
+    if !exists && sidecars_exist {
+        return Err(anyhow!("conversation_database_sidecar_without_database"));
     }
-
-    let connection =
-        Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|_| anyhow!("conversation_database_preflight_failed"))?;
-    // Every recorded schema version opens in place: initialization is
-    // idempotent and never rewrites a version it does not recognize.
-    preflight_schema(&connection)?;
     Ok(())
 }
 
@@ -712,33 +564,21 @@ impl ConversationStore {
 
     pub fn open(portable_root: &Path) -> StoreResult<Self> {
         let stores_dir = portable_root.join(STORES_DIR);
-        let conversation_root = conversation_store_root(portable_root);
-        let generation_dir = conversation_root.join(CURRENT_DIRECTORY);
-        let db_path = generation_dir.join(DATABASE_FILE);
+        let store_root = conversation_store_root(portable_root);
+        let db_path = store_root.join(DATABASE_FILE);
         path_security::ensure_private_dir(&stores_dir)?;
-        path_security::ensure_private_dir(&conversation_root)?;
+        path_security::ensure_private_dir(&store_root)?;
         let lock = lico_foundation::platform::file_security::open_private_lock_file(
-            &conversation_root.join("open.lock"),
+            &store_root.join("open.lock"),
         )?;
         lock.lock()?;
-        let adopted = adopt_current_alias(&conversation_root)?;
-        path_security::ensure_private_dir(&generation_dir)?;
-
-        match Self::try_open_generation(portable_root, &db_path) {
-            Ok(store) => Ok(store),
-            Err(error) if !adopted && has_regular_db_or_sidecar(&db_path) => {
-                quarantine_corrupt_generation(portable_root, &db_path, &error.to_string())?;
-                Self::try_open_generation(portable_root, &db_path)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    fn try_open_generation(portable_root: &Path, db_path: &Path) -> StoreResult<Self> {
-        preflight_database_path(db_path)?;
+        preflight_database_path(&db_path)?;
+        let telostate_store = telostate::store::Store::open_root(&store_root)
+            .map_err(|error| anyhow!("telostate_open_root_failed: {error}"))?;
         let store = Self {
             data_root: Some(portable_root.to_path_buf()),
-            pool: ConversationPool::new(db_path.to_path_buf()),
+            pool: ConversationPool::new(db_path),
+            telostate: Arc::new(Mutex::new(telostate_store)),
             governance: Arc::new(OnceLock::new()),
         };
         store.with_connection(|connection| initialize_schema(connection))?;
@@ -746,39 +586,19 @@ impl ConversationStore {
         Ok(store)
     }
 
-    /// Open a canonical Conversation store at an exact SQLite file path without
-    /// quarantine or generation redirection. Intended for explicit migration
-    /// tooling and isolated store tests.
+    /// Open a canonical Conversation store at an exact SQLite file path for
+    /// isolated store tests and direct storage access.
     pub fn open_at_exact_path(db_path: &Path) -> StoreResult<Self> {
         if let Some(parent) = db_path.parent() {
             path_security::ensure_private_dir(parent)?;
         }
         preflight_database_path(db_path)?;
+        let telostate_store = telostate::store::Store::open(db_path)
+            .map_err(|error| anyhow!("telostate_open_failed: {error}"))?;
         let store = Self {
             data_root: None,
             pool: ConversationPool::new(db_path.to_path_buf()),
-            governance: Arc::new(OnceLock::new()),
-        };
-        store.with_connection(|connection| initialize_schema(connection))?;
-        store.cold_recover()?;
-        Ok(store)
-    }
-
-    /// Upgrade a published canonical store at the legacy path to the current
-    /// format. Ordinary readers use [`Self::open`], which opens only the
-    /// generation-isolated store and never touches prior generations.
-    #[doc(hidden)]
-    pub fn open_for_migration(portable_root: &Path) -> StoreResult<Self> {
-        let db_path = legacy_database_path(portable_root);
-        let root = db_path
-            .parent()
-            .ok_or_else(|| anyhow!("conversation_database_parent_missing"))?;
-        preflight_database_path(&db_path)?;
-        path_security::ensure_private_dir(&portable_root.join("client-state"))?;
-        path_security::ensure_private_dir(root)?;
-        let store = Self {
-            data_root: Some(portable_root.to_path_buf()),
-            pool: ConversationPool::new(db_path),
+            telostate: Arc::new(Mutex::new(telostate_store)),
             governance: Arc::new(OnceLock::new()),
         };
         store.with_connection(|connection| initialize_schema(connection))?;
@@ -788,11 +608,15 @@ impl ConversationStore {
 
     /// Open an isolated in-memory store for deterministic domain tests.
     pub fn open_in_memory() -> StoreResult<Self> {
-        let path =
-            std::env::temp_dir().join(format!("lico-conversation-{}.sqlite3", Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("lico-telostate-{}", Uuid::new_v4()));
+        path_security::ensure_private_dir(&dir)?;
+        let telostate_store = telostate::store::Store::open_in_memory()
+            .map_err(|error| anyhow!("telostate_open_in_memory_failed: {error}"))?;
+        let path = dir.join(DATABASE_FILE);
         let store = Self {
             data_root: None,
             pool: ConversationPool::new(path),
+            telostate: Arc::new(Mutex::new(telostate_store)),
             governance: Arc::new(OnceLock::new()),
         };
         store.with_connection(|connection| initialize_schema(connection))?;
@@ -845,7 +669,9 @@ impl ConversationStore {
     /// instead of creating a second group or reopening the retired JSON store.
     #[doc(hidden)]
     pub fn ensure_default_local_group(&self) -> StoreResult<Conversation> {
-        self.with_connection(ensure_default_local_group_inner)
+        let conversation = self.with_connection(ensure_default_local_group_inner)?;
+        self.sync_telostate_conversation(&conversation);
+        Ok(conversation)
     }
 
     pub fn db_path(&self) -> &Path {
