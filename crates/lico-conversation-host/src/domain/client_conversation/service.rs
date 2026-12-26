@@ -909,10 +909,33 @@ impl ConversationService {
                 super::dynamic_room::execute_room_telos(&self.store, action, object)
             }
             a if a.starts_with("conversation.room.orditela.") => {
-                super::orditela_blind_room::execute_room_orditela(&self.store, a, object)
+                super::orditela_blind_room::execute_room_orditela(
+                    &self.store,
+                    a,
+                    object,
+                    self.host.prism.as_ref().and_then(|rt| rt.event_hub()),
+                )
+            }
+            "conversation.room.promote_blind" => {
+                super::orditela_blind_room::promote_room_to_blind(&self.store, object)
+            }
+            "conversation.room.blind_binding" => {
+                super::orditela_blind_room::get_room_blind_binding(&self.store, object)
+            }
+            "conversation.room.sync_blind" => {
+                super::orditela_blind_room::sync_room_blind(&self.store, object)
+            }
+            "conversation.room.invite_peer" => {
+                super::orditela_blind_room::invite_room_peer(&self.store, object)
+            }
+            "conversation.room.join_peer" => {
+                super::orditela_blind_room::join_room_peer(&self.store, object)
             }
             a if a.starts_with("conversation.room.blind.") => {
                 super::orditela_blind_room::execute_room_blind(&self.store, a, object)
+            }
+            a if a.starts_with("conversation.room.meshrix.") => {
+                super::orditela_blind_room::execute_room_meshrix(&self.store, a, object)
             }
             "apply-interpretation"
             | "correct-association"
@@ -2495,8 +2518,14 @@ fn ensure_allowed_fields(action: &str, object: &serde_json::Map<String, Value>) 
         "revise-agreement" => &["action", "conversationId", "agreement"],
         "accept-evidence" => &["action", "conversationId", "goalId", "evidence"],
         "replace-assistant" => &["action", "conversationId", "membershipId"],
+        "conversation.room.promote_blind"
+        | "conversation.room.blind_binding"
+        | "conversation.room.sync_blind"
+        | "conversation.room.invite_peer"
+        | "conversation.room.join_peer" => return Ok(()),
         a if a.starts_with("conversation.room.orditela.")
-            || a.starts_with("conversation.room.blind.") =>
+            || a.starts_with("conversation.room.blind.")
+            || a.starts_with("conversation.room.meshrix.") =>
         {
             return Ok(());
         }

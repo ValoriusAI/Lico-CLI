@@ -324,6 +324,21 @@ pub(super) fn wait_runs(
             } else {
                 Vec::new()
             };
+            let max_progress = object
+                .get("maxProgressEvents")
+                .and_then(Value::as_u64)
+                .map(|v| (v as usize).clamp(1, 256))
+                .unwrap_or(64);
+            let total_progress_events = progress_events.len();
+            let truncated_progress_events = total_progress_events > max_progress;
+            let bounded_progress_events: Vec<_> = if truncated_progress_events {
+                progress_events
+                    .into_iter()
+                    .skip(total_progress_events - max_progress)
+                    .collect()
+            } else {
+                progress_events
+            };
             return Ok(json!({
                 "ok": true,
                 "wakeReason": reason,
@@ -332,7 +347,9 @@ pub(super) fn wait_runs(
                 "activeCount": active_count,
                 "stalledRunIds": stalled_run_ids,
                 "runs": watched_runs,
-                "progressEvents": progress_events,
+                "progressEvents": bounded_progress_events,
+                "totalProgressEvents": total_progress_events,
+                "truncatedProgressEvents": truncated_progress_events,
                 "roomEvents": room_events,
             }));
         }
@@ -383,7 +400,34 @@ pub(super) fn cancel_run(
         }
         let _ = crate::agent_port::cancel(&cancel_params);
     }
-    let result = store.cancel_prism_run(room, run_id, actor, reason)?;
+    let partial_from_hub = hub
+        .and_then(|h| h.live_run(run_id))
+        .map(|snap| snap.partial_output)
+        .filter(|s| !s.trim().is_empty());
+    if native_session.is_some() || native_turn.is_some() {
+        let _ = store.update_prism_run_native_identity(
+            run_id,
+            native_session.as_deref(),
+            native_turn.as_deref(),
+        );
+    }
+    let effective_reason = match (
+        reason.map(str::trim).filter(|s| !s.is_empty()),
+        partial_from_hub.as_deref(),
+    ) {
+        (Some(r), Some(partial)) => Some(format!(
+            "{r}\n\n[Partial output preserved before cancel]\n{partial}"
+        )),
+        (None, Some(partial)) => Some(format!(
+            "[Partial output preserved before cancel]\n{partial}"
+        )),
+        (Some(r), None) => Some(r.to_owned()),
+        (None, None) => None,
+    };
+    let mut result = store.cancel_prism_run(room, run_id, actor, effective_reason.as_deref())?;
+    if let Some(partial) = partial_from_hub {
+        result["partialOutput"] = json!(partial);
+    }
     if let Some(h) = hub {
         h.transition_run(
             room,
@@ -586,7 +630,37 @@ pub(super) fn read(
     scope.unredacted = matches!(actor, PrismActor::Owner);
     if operation == RoomOperation::RunStatus {
         if object.get("includeTree") == Some(&Value::Bool(true)) {
-            run.status["nativeTree"] = prism::native_tree(&scope, optional_str(object, "cursor"))?;
+            match prism::native_tree(&scope, optional_str(object, "cursor")) {
+                Ok(tree) => {
+                    run.status["nativeTree"] = tree;
+                }
+                Err(err) if err.to_string() == "prism_context_budget" => {
+                    run.status["nativeTree"] = json!({
+                        "coverage": "truncated",
+                        "truncated": true,
+                        "budgetExceeded": true,
+                        "nodes": [],
+                    });
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if let Some(hub) = runtime.and_then(|rt| rt.event_hub()) {
+            let max_progress = object
+                .get("maxProgressEvents")
+                .and_then(Value::as_u64)
+                .map(|v| (v as usize).clamp(1, 256))
+                .unwrap_or(64);
+            let (total_progress, truncated_progress, progress_window) =
+                hub.progress_events_for_run(room, id, max_progress);
+            run.status["progressEvents"] = json!(progress_window);
+            run.status["totalProgressEvents"] = json!(total_progress);
+            run.status["truncatedProgressEvents"] = json!(truncated_progress);
+        }
+        if let Some(live) = &live_snapshot
+            && !live.partial_output.is_empty()
+        {
+            run.status["partialOutputBytes"] = json!(live.partial_output.len());
         }
         if run.can_read_private {
             let pending = approvals_for(actor, room, &run.receipt.seat_id, id);
@@ -1281,6 +1355,32 @@ fn drive(
     } else {
         None
     };
+    let hub_live = hub.as_ref().and_then(|h| h.live_run(summon_id));
+    let preserved_partial = hub_live
+        .as_ref()
+        .map(|s| s.partial_output.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let output_text = if output_text.trim().is_empty()
+        && !ok
+        && let Some(ref partial) = preserved_partial
+    {
+        partial.clone()
+    } else {
+        output_text
+    };
+    let native_turn = native_turn.or_else(|| {
+        hub_live
+            .as_ref()
+            .and_then(|s| s.native_turn_id.clone())
+            .filter(|s| !s.trim().is_empty())
+    });
+    let returned_session_id = returned_session_id.or_else(|| {
+        hub_live
+            .as_ref()
+            .and_then(|s| s.native_session_id.clone())
+            .filter(|s| !s.trim().is_empty())
+    });
     let settled_session = returned_session_id
         .as_deref()
         .or(prior_session_id.as_deref());
@@ -1331,6 +1431,10 @@ fn drive(
     if let Some(mode) = read_only_mode {
         turn_meta["readOnlyMode"] = json!(mode);
     }
+    if !ok && let Some(ref partial) = preserved_partial {
+        turn_meta["partialOutput"] = json!(partial);
+        turn_meta["partialOutputPreserved"] = json!(true);
+    }
     let mut parts = vec![part(EventPartKind::Metadata, turn_meta.to_string())];
     if posture != SummonPosture::Backstage {
         let visible_text = if output_text.trim().is_empty() {
@@ -1339,12 +1443,22 @@ fn drive(
             } else {
                 format!("{display_label} could not complete the task.")
             }
+        } else if !ok && preserved_partial.is_some() {
+            format!(
+                "{output_text}\n\n[Run stopped before completion; partial streamed output preserved.]"
+            )
         } else {
             output_text.clone()
         };
         parts.push(part(EventPartKind::Text, visible_text));
         if let Some(failure) = failure.as_ref() {
-            parts.push(part(EventPartKind::Diagnostic, failure.to_string()));
+            let mut diag = failure.clone();
+            if let Some(ref partial) = preserved_partial
+                && let Some(obj) = diag.as_object_mut()
+            {
+                obj.insert("partialOutputBytes".to_owned(), json!(partial.len()));
+            }
+            parts.push(part(EventPartKind::Diagnostic, diag.to_string()));
         }
     }
 
@@ -2337,5 +2451,148 @@ mod tests {
             .unwrap();
         let def_prism_2 = after_reset["prismSessionId"].as_str().unwrap();
         assert!(def_prism_2.starts_with("prism-") && def_prism_2 != def_prism_1);
+    }
+
+    struct HubOnlyRuntime(Arc<super::super::events::PrismEventHub>);
+    impl PrismRuntime for HubOnlyRuntime {
+        fn submit(&self, _job: PrismJob) -> Result<()> {
+            Ok(())
+        }
+        fn kick(&self, _room: &str, _assistant: &str) {}
+        fn event_hub(&self) -> Option<&Arc<super::super::events::PrismEventHub>> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn p0_default_summon_is_unbounded_persists_session_early_and_preserves_partial_output() {
+        let (service, room, _) = fixture();
+        let store = service.store().clone();
+        let hub = Arc::new(super::super::events::PrismEventHub::new());
+        let rt: Arc<dyn PrismRuntime> = Arc::new(HubOnlyRuntime(Arc::clone(&hub)));
+        let seen_timeout = Arc::new(Mutex::new(None::<(u64, bool)>));
+        let seen_timeout_cb = Arc::clone(&seen_timeout);
+        let hub_cb = Arc::clone(&hub);
+        let store_cb = store.clone();
+
+        let args = json!({
+            "conversationId": room,
+            "agentId": "codex",
+            "posture": "workcard",
+            "prompt": "Long streaming task"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let outcome = summon(&store, &args, &PrismActor::Owner, Some(&rt), move |params| {
+            *seen_timeout_cb.lock().unwrap() = Some((
+                params["timeoutMs"].as_u64().unwrap_or(999),
+                params["timeoutUnbounded"].as_bool().unwrap_or(false),
+            ));
+            let run_id = params["prismRunId"].as_str().unwrap().to_owned();
+            let conv_id = params["conversationId"].as_str().unwrap().to_owned();
+            // Simulate early session start + streamed chunks, then a mid-stream failure.
+            if let Some((sid, tid)) = hub_cb.record_stream_frame(
+                &conv_id,
+                &run_id,
+                "codex",
+                None,
+                &json!({"event": "session.started", "sessionId": "codex-live-sess-99", "turnId": "turn-77"}),
+            ) {
+                store_cb
+                    .update_prism_run_native_identity(&run_id, sid.as_deref(), tid.as_deref())
+                    .unwrap();
+            }
+            hub_cb.record_stream_frame(
+                &conv_id,
+                &run_id,
+                "codex",
+                None,
+                &json!({"event": "agent.message.chunk", "payload": {"text": "First half of paid audit output."}}),
+            );
+            Ok(json!({
+                "ok": false,
+                "error": {"code": "upstream_interrupted", "message": "Stream dropped mid-turn"}
+            }))
+        })
+        .unwrap();
+
+        assert_eq!(*seen_timeout.lock().unwrap(), Some((0, true)));
+        assert_eq!(outcome["ok"], false);
+        assert_eq!(outcome["sessionId"], "codex-live-sess-99");
+        assert!(
+            outcome["output"]
+                .as_str()
+                .unwrap()
+                .contains("First half of paid audit output.")
+        );
+
+        let run_id = outcome["runId"].as_str().unwrap();
+        let stored_run = store
+            .prism_run(&room, run_id, &PrismActor::Owner)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored_run.native_session.as_deref(),
+            Some("codex-live-sess-99")
+        );
+        assert_eq!(stored_run.native_turn.as_deref(), Some("turn-77"));
+    }
+
+    #[test]
+    fn p1_run_status_and_wait_bound_progress_events_over_300_without_budget_error() {
+        let (service, room, _) = fixture();
+        let store = service.store().clone();
+        let hub = Arc::new(super::super::events::PrismEventHub::new());
+        let rt: Arc<dyn PrismRuntime> = Arc::new(HubOnlyRuntime(Arc::clone(&hub)));
+        let args = json!({
+            "conversationId": room,
+            "agentId": "codex",
+            "posture": "workcard",
+            "prompt": "Emit many progress events",
+            "dryRun": true
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let res = summon(&store, &args, &PrismActor::Owner, Some(&rt), |_| {
+            unreachable!("dry run does not invoke send")
+        })
+        .unwrap();
+        let run_id = res["runId"].as_str().unwrap();
+        for i in 0..350 {
+            hub.record_room_event(
+                &room,
+                run_id,
+                "codex",
+                None,
+                "status",
+                "running",
+                &format!("step {i}"),
+            );
+        }
+
+        let status_args = json!({
+            "conversationId": room,
+            "runId": run_id,
+            "includeTree": true,
+            "maxProgressEvents": 32
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let status = read(
+            &store,
+            RoomOperation::RunStatus,
+            &status_args,
+            &PrismActor::Owner,
+            Some(&rt),
+        )
+        .unwrap();
+        assert_eq!(status["progressEvents"].as_array().unwrap().len(), 32);
+        assert!(status["totalProgressEvents"].as_u64().unwrap() >= 350);
+        assert_eq!(status["truncatedProgressEvents"], true);
+        assert!(status["nativeTree"].is_object());
     }
 }

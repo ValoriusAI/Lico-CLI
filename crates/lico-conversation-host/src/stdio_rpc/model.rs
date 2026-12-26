@@ -84,6 +84,15 @@ pub enum StdioRpcMethod {
         params: Value,
         portable_data_dir: Option<PathBuf>,
     },
+    MeshrixPlugin {
+        operation: String,
+        params: Value,
+        portable_data_dir: Option<PathBuf>,
+    },
+    ConversationObserve {
+        params: Value,
+        portable_data_dir: Option<PathBuf>,
+    },
 }
 
 /// A parsed JSON-RPC 2.0 request. `id` is the string form of the JSON-RPC id

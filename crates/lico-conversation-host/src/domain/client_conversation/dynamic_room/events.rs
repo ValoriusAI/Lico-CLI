@@ -10,6 +10,7 @@ const MAX_SETTLED_RUNS_PER_ROOM: usize = 256;
 const CHUNK_THROTTLE_MS: i64 = 250;
 const MAX_SUMMARY_BYTES: usize = 160;
 const MAX_RUN_DECISIONS: usize = 16;
+const MAX_PARTIAL_OUTPUT_BYTES: usize = 64 * 1024;
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -121,6 +122,7 @@ pub struct LivePrismRun {
     pub last_summary: String,
     pub native_session_id: Option<String>,
     pub native_turn_id: Option<String>,
+    pub partial_output: String,
     pub cancel_requested: Arc<AtomicBool>,
     /// The newest settled permission requests, oldest first.
     pub decisions: VecDeque<Value>,
@@ -142,6 +144,7 @@ pub struct LiveRunSnapshot {
     pub last_summary: String,
     pub native_session_id: Option<String>,
     pub native_turn_id: Option<String>,
+    pub partial_output: String,
     pub cancel_requested: bool,
     pub decisions: Vec<Value>,
 }
@@ -162,6 +165,7 @@ impl From<&LivePrismRun> for LiveRunSnapshot {
             last_summary: run.last_summary.clone(),
             native_session_id: run.native_session_id.clone(),
             native_turn_id: run.native_turn_id.clone(),
+            partial_output: run.partial_output.clone(),
             cancel_requested: run.cancel_requested.load(Ordering::Acquire),
             decisions: run.decisions.iter().cloned().collect(),
         }
@@ -244,6 +248,7 @@ impl HubState {
                 last_summary: String::new(),
                 native_session_id: None,
                 native_turn_id: None,
+                partial_output: String::new(),
                 cancel_requested: Arc::new(AtomicBool::new(false)),
                 decisions: VecDeque::new(),
                 last_chunk_emit_ms: 0,
@@ -387,7 +392,7 @@ impl PrismEventHub {
         agent_id: &str,
         model: Option<&str>,
         frame: &Value,
-    ) {
+    ) -> Option<(Option<String>, Option<String>)> {
         let now = now_ms();
         let kind = frame
             .get("event")
@@ -404,11 +409,22 @@ impl PrismEventHub {
             || lower_kind.contains("reasoning");
         let session_id = extract_str(frame, &["sessionId", "nativeSessionId"]);
         let turn_id = extract_str(frame, &["turnId"]);
+        let chunk_text =
+            if is_chunk && !lower_kind.contains("reasoning") && !lower_kind.contains("thinking") {
+                frame
+                    .get("payload")
+                    .and_then(|p| p.get("text").or_else(|| p.get("delta")))
+                    .or_else(|| frame.get("text").or_else(|| frame.get("delta")))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
         let summary = stream_frame_summary(kind, frame);
         let sanitized_kind = sanitize_summary(kind);
 
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let (should_emit, state_owned, model_owned) = {
+        let (should_emit, state_owned, model_owned, captured) = {
             let run = guard.ensure_run(
                 conversation_id,
                 run_id,
@@ -420,6 +436,13 @@ impl PrismEventHub {
             );
             run.last_activity_at_ms = now;
             run.event_count += 1;
+            if let Some(delta) = chunk_text {
+                let remaining = MAX_PARTIAL_OUTPUT_BYTES.saturating_sub(run.partial_output.len());
+                if remaining > 0 {
+                    let take = delta.floor_char_boundary(delta.len().min(remaining));
+                    run.partial_output.push_str(&delta[..take]);
+                }
+            }
             let mut captured_identity = false;
             if let Some(sid) = session_id
                 && run.native_session_id.as_deref() != Some(sid)
@@ -454,7 +477,9 @@ impl PrismEventHub {
                 run.last_kind = sanitized_kind;
                 run.last_summary = summary.clone();
             }
-            (emit, run.state.clone(), run.model.clone())
+            let captured = captured_identity
+                .then(|| (run.native_session_id.clone(), run.native_turn_id.clone()));
+            (emit, run.state.clone(), run.model.clone(), captured)
         };
         if should_emit {
             guard.push_event(
@@ -470,6 +495,7 @@ impl PrismEventHub {
             drop(guard);
             self.changed.notify_all();
         }
+        captured
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -595,6 +621,33 @@ impl PrismEventHub {
     pub fn latest_progress_seq(&self, conversation_id: &str) -> u64 {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         guard.room_seq.get(conversation_id).copied().unwrap_or(0)
+    }
+
+    pub fn progress_events_for_run(
+        &self,
+        conversation_id: &str,
+        run_id: &str,
+        max_events: usize,
+    ) -> (usize, bool, Vec<PrismProgressEvent>) {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let all: Vec<PrismProgressEvent> = guard
+            .room_events
+            .get(conversation_id)
+            .into_iter()
+            .flatten()
+            .filter(|ev| ev.run_id == run_id)
+            .cloned()
+            .collect();
+        let total = guard
+            .runs
+            .get(run_id)
+            .map(|r| (r.event_count as usize).max(all.len()))
+            .unwrap_or(all.len());
+        let cap = max_events.clamp(1, MAX_ROOM_EVENTS);
+        let skip = all.len().saturating_sub(cap);
+        let window: Vec<PrismProgressEvent> = all.into_iter().skip(skip).collect();
+        let truncated = total > window.len();
+        (total, truncated, window)
     }
 
     pub fn progress_events_since(

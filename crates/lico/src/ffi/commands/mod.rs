@@ -23,6 +23,7 @@ mod gateway;
 mod llm_gateway;
 mod marketplace;
 mod mcp;
+mod meshrix_and_room_blind;
 mod model_registry;
 pub mod native_rpc;
 mod opencode_serve;
@@ -3217,6 +3218,266 @@ fn build_command_table() -> CommandTable {
             help,
         });
     }
+    // A1/A2: Local-first in-place blind-room promotion & peer Lico-CLI onboarding.
+    let opt_text = |name: &'static str| OptionSpec {
+        name,
+        arity: OptionArity::Value,
+        repeatable: false,
+        value_kind: RequiredArgumentKind::Text,
+        required: false,
+    };
+    let opt_flag = |name: &'static str| OptionSpec {
+        name,
+        arity: OptionArity::Boolean,
+        repeatable: false,
+        value_kind: RequiredArgumentKind::Text,
+        required: false,
+    };
+    let opt_stdin_json = OptionSpec {
+        name: "stdin-json",
+        arity: OptionArity::Value,
+        repeatable: false,
+        value_kind: RequiredArgumentKind::Json,
+        required: false,
+    };
+    let opt_json_flag = opt_flag("json");
+
+    table.register_command(CommandSpec {
+        source_module: "meshrix_and_room_blind.rs",
+        handler_name: "handle_room_promote_blind",
+        path: &["conversation", "room", "promote-blind"],
+        required_positionals: &[],
+        options: Box::leak(Box::new([
+            opt_text("conversation-id"),
+            opt_text("station"),
+            opt_text("station-url"),
+            opt_text("bearer-token"),
+            opt_text("ca-cert-path"),
+            opt_flag("offline"),
+            opt_flag("allow-insecure-loopback"),
+            opt_stdin_json,
+            opt_json_flag,
+        ])),
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: meshrix_and_room_blind::handle_room_promote_blind,
+        help: "Promote an existing local conversation in place to a bound Cordinary blind room.",
+    });
+    table.register_command(CommandSpec {
+        source_module: "meshrix_and_room_blind.rs",
+        handler_name: "handle_room_blind_binding",
+        path: &["conversation", "room", "blind-binding"],
+        required_positionals: &[],
+        options: Box::leak(Box::new([
+            opt_text("conversation-id"),
+            opt_stdin_json,
+            opt_json_flag,
+        ])),
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: meshrix_and_room_blind::handle_room_blind_binding,
+        help: "Inspect a conversation's in-place blind-room binding without network calls.",
+    });
+    table.register_command(CommandSpec {
+        source_module: "meshrix_and_room_blind.rs",
+        handler_name: "handle_room_sync_blind",
+        path: &["conversation", "room", "sync-blind"],
+        required_positionals: &[],
+        options: Box::leak(Box::new([
+            opt_text("conversation-id"),
+            opt_text("station"),
+            opt_text("bearer-token"),
+            opt_text("ca-cert-path"),
+            opt_text("limit"),
+            opt_flag("allow-insecure-loopback"),
+            opt_stdin_json,
+            opt_json_flag,
+        ])),
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: meshrix_and_room_blind::handle_room_sync_blind,
+        help: "Bidirectionally sync a bound conversation with its BadTower blind room.",
+    });
+    table.register_command(CommandSpec {
+        source_module: "meshrix_and_room_blind.rs",
+        handler_name: "handle_room_invite_peer",
+        path: &["conversation", "room", "invite-peer"],
+        required_positionals: &[],
+        options: Box::leak(Box::new([
+            opt_text("conversation-id"),
+            opt_text("station"),
+            opt_text("station-invitation"),
+            opt_text("principal"),
+            opt_text("recipient-json"),
+            opt_stdin_json,
+            opt_json_flag,
+        ])),
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: meshrix_and_room_blind::handle_room_invite_peer,
+        help: "Export a self-contained E2EE peer invite token for a blind-room conversation.",
+    });
+    table.register_command(CommandSpec {
+        source_module: "meshrix_and_room_blind.rs",
+        handler_name: "handle_room_join_peer",
+        path: &["conversation", "room", "join-peer"],
+        required_positionals: &[],
+        options: Box::leak(Box::new([
+            opt_text("invite"),
+            opt_text("principal"),
+            opt_text("display-name"),
+            opt_text("title"),
+            opt_flag("offline"),
+            opt_flag("online"),
+            opt_flag("allow-insecure-loopback"),
+            opt_stdin_json,
+            opt_json_flag,
+        ])),
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: meshrix_and_room_blind::handle_room_join_peer,
+        help: "Join a blind-room conversation directly as a peer Lico-CLI endpoint.",
+    });
+
+    // A4: Lico <-> Meshrix Account-Bound Plugin (`lico plugin meshrix ...`).
+    table.register_command(CommandSpec {
+        source_module: "meshrix_and_room_blind.rs",
+        handler_name: "handle_meshrix_bind",
+        path: &["plugin", "meshrix", "bind"],
+        required_positionals: &[],
+        options: Box::leak(Box::new([
+            opt_text("origin"),
+            opt_text("token"),
+            opt_text("bearer-token"),
+            opt_text("label"),
+            opt_text("account-label"),
+            opt_text("trusted-signers-json"),
+            opt_stdin_json,
+            opt_json_flag,
+        ])),
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: meshrix_and_room_blind::handle_meshrix_bind,
+        help: "Bind a user-owned Meshrix account origin and scoped token in 0600 custody.",
+    });
+    table.register_command(CommandSpec {
+        source_module: "meshrix_and_room_blind.rs",
+        handler_name: "handle_meshrix_status",
+        path: &["plugin", "meshrix", "status"],
+        required_positionals: &[],
+        options: Box::leak(Box::new([
+            opt_text("conversation-id"),
+            opt_stdin_json,
+            opt_json_flag,
+        ])),
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: meshrix_and_room_blind::handle_meshrix_status,
+        help: "Inspect Meshrix account plugin status without revealing credentials.",
+    });
+    table.register_command(CommandSpec {
+        source_module: "meshrix_and_room_blind.rs",
+        handler_name: "handle_meshrix_unbind",
+        path: &["plugin", "meshrix", "unbind"],
+        required_positionals: &[],
+        options: Box::leak(Box::new([opt_json_flag])),
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: meshrix_and_room_blind::handle_meshrix_unbind,
+        help: "Remove local Meshrix account credential custody.",
+    });
+    table.register_command(CommandSpec {
+        source_module: "meshrix_and_room_blind.rs",
+        handler_name: "handle_meshrix_plans",
+        path: &["plugin", "meshrix", "plans"],
+        required_positionals: &[],
+        options: Box::leak(Box::new([opt_stdin_json, opt_json_flag])),
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: meshrix_and_room_blind::handle_meshrix_plans,
+        help: "List only the Meshrix plans exposed under the bound account's authorization.",
+    });
+    table.register_command(CommandSpec {
+        source_module: "meshrix_and_room_blind.rs",
+        handler_name: "handle_meshrix_plan_get",
+        path: &["plugin", "meshrix", "plan-get"],
+        required_positionals: &[],
+        options: Box::leak(Box::new([
+            opt_text("plan-id"),
+            opt_stdin_json,
+            opt_json_flag,
+        ])),
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: meshrix_and_room_blind::handle_meshrix_plan_get,
+        help: "Fetch one authorized Meshrix plan and verify its single authoritative Pactium ledger head.",
+    });
+    table.register_command(CommandSpec {
+        source_module: "meshrix_and_room_blind.rs",
+        handler_name: "handle_meshrix_room_attach",
+        path: &["plugin", "meshrix", "room-attach"],
+        required_positionals: &[],
+        options: Box::leak(Box::new([
+            opt_text("conversation-id"),
+            opt_text("plan-id"),
+            opt_text("title"),
+            opt_stdin_json,
+            opt_json_flag,
+        ])),
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: meshrix_and_room_blind::handle_meshrix_room_attach,
+        help: "Attach one or more authorized Meshrix plans to a Prism conversation room.",
+    });
+    table.register_command(CommandSpec {
+        source_module: "meshrix_and_room_blind.rs",
+        handler_name: "handle_meshrix_room_detach",
+        path: &["plugin", "meshrix", "room-detach"],
+        required_positionals: &[],
+        options: Box::leak(Box::new([
+            opt_text("conversation-id"),
+            opt_text("plan-id"),
+            opt_stdin_json,
+            opt_json_flag,
+        ])),
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: meshrix_and_room_blind::handle_meshrix_room_detach,
+        help: "Detach a Meshrix plan link from a Prism conversation room.",
+    });
+    table.register_command(CommandSpec {
+        source_module: "meshrix_and_room_blind.rs",
+        handler_name: "handle_meshrix_room_links",
+        path: &["plugin", "meshrix", "room-links"],
+        required_positionals: &[],
+        options: Box::leak(Box::new([
+            opt_text("conversation-id"),
+            opt_stdin_json,
+            opt_json_flag,
+        ])),
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: meshrix_and_room_blind::handle_meshrix_room_links,
+        help: "List Meshrix plans attached to a Prism conversation room.",
+    });
+    table.register_command(CommandSpec {
+        source_module: "meshrix_and_room_blind.rs",
+        handler_name: "handle_meshrix_room_sync",
+        path: &["plugin", "meshrix", "room-sync"],
+        required_positionals: &[],
+        options: Box::leak(Box::new([
+            opt_text("conversation-id"),
+            opt_text("plan-id"),
+            opt_flag("no-blackboard"),
+            opt_stdin_json,
+            opt_json_flag,
+        ])),
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: meshrix_and_room_blind::handle_meshrix_room_sync,
+        help: "Sync and Pactium-verify attached Meshrix plans into a Prism room projection.",
+    });
+
     // Local Orditela supervision (`lico conversation orditela ...`).
     table.register_command(CommandSpec {
         source_module: "orditela.rs",

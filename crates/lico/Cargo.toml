@@ -100,6 +100,7 @@ credential-lease = { workspace = true }
 # The Cordinary endpoint client: the mailbox carrier, the receive loop, the
 # pairing drives and the caller-owned port contracts the `devices` command
 # group composes.
+cordinary = { workspace = true }
 cordinary-client = { workspace = true }
 # The runtime the mailbox carrier and the receive loop run on.
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }

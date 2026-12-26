@@ -1083,6 +1083,31 @@ impl ConversationStore {
 }
 
 impl ConversationStore {
+    pub fn update_prism_run_native_identity(
+        &self,
+        run_id: &str,
+        session_id: Option<&str>,
+        turn_id: Option<&str>,
+    ) -> StoreResult<bool> {
+        let session = session_id.map(str::trim).filter(|s| !s.is_empty());
+        let turn = turn_id.map(str::trim).filter(|s| !s.is_empty());
+        if session.is_none() && turn.is_none() {
+            return Ok(false);
+        }
+        let now = now_ms();
+        self.with_connection(|db| {
+            let changed = db.execute(
+                "UPDATE prism_runs
+                 SET native_session_id=COALESCE(?2, native_session_id),
+                     native_turn_id=COALESCE(?3, native_turn_id),
+                     updated_at=?4
+                 WHERE id=?1 AND settled_at IS NULL",
+                params![run_id, session, turn, now],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
     pub fn fail_prism_run(&self, id: &str, code: &str) -> StoreResult<()> {
         self.with_connection(|db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1135,7 +1160,9 @@ fn settle(tx: &Connection, end: &PrismTerminal<'_>) -> StoreResult<Option<String
     let now = now_ms();
     let event = new_id("event");
     let id = end.run_id;
-    if tx.execute("UPDATE prism_runs SET state=?2,failure_code=?3,private_result=?4,native_session_id=?5,native_turn_id=?6,context_window=COALESCE(?9,context_window),result_event_id=?7,updated_at=?8,settled_at=?8,lineage_digest=NULL WHERE id=?1 AND settled_at IS NULL",params![id,end.state,end.failure_code,end.private_result,end.session,end.turn,event,now,end.context_window])?==0{return Ok(None)}
+    let session = end.session.map(str::trim).filter(|s| !s.is_empty());
+    let turn = end.turn.map(str::trim).filter(|s| !s.is_empty());
+    if tx.execute("UPDATE prism_runs SET state=?2,failure_code=?3,private_result=?4,native_session_id=COALESCE(?5,native_session_id),native_turn_id=COALESCE(?6,native_turn_id),context_window=COALESCE(?9,context_window),result_event_id=?7,updated_at=?8,settled_at=?8,lineage_digest=NULL WHERE id=?1 AND settled_at IS NULL",params![id,end.state,end.failure_code,end.private_result,session,turn,event,now,end.context_window])?==0{return Ok(None)}
     let (room, seat, posture): (String, String, String) = tx.query_row(
         "SELECT conversation_id,seat_id,posture FROM prism_runs WHERE id=?1",
         [id],

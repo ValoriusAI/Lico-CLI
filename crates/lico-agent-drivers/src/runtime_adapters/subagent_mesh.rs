@@ -136,25 +136,18 @@ pub fn production_subagent_registry(
 }
 
 fn production_caller_integrations() -> Vec<Arc<dyn McpCallerIntegration>> {
-    let connector = super::port::caller_config().and_then(|config| (config.default_connector)());
     vec![
         Arc::new(ManagedCallerIntegration::new(
             "codex",
             CallerManagerKind::CodexUserConfig,
-            lico_agent_targets::domain::targets::agent_cli_executable("codex"),
-            connector.clone(),
         )),
         Arc::new(ManagedCallerIntegration::new(
             "antigravity",
             CallerManagerKind::AntigravityUserConfig,
-            lico_agent_targets::domain::targets::agent_cli_executable("antigravity"),
-            connector.clone(),
         )),
         Arc::new(ManagedCallerIntegration::new(
             "claude-code",
             CallerManagerKind::ClaudeCodeUserConfig,
-            lico_agent_targets::domain::targets::agent_cli_executable("claude-code"),
-            connector,
         )),
     ]
 }
@@ -174,34 +167,44 @@ pub enum CallerManagerKind {
 struct ManagedCallerIntegration {
     provider: ProviderId,
     kind: CallerManagerKind,
-    provider_binary: Option<std::path::PathBuf>,
-    connector: Option<std::path::PathBuf>,
+    provider_binary: std::sync::OnceLock<Option<std::path::PathBuf>>,
+    connector: std::sync::OnceLock<Option<std::path::PathBuf>>,
 }
 
 impl ManagedCallerIntegration {
-    fn new(
-        provider: &'static str,
-        kind: CallerManagerKind,
-        provider_binary: Option<std::path::PathBuf>,
-        connector: Option<std::path::PathBuf>,
-    ) -> Self {
+    fn new(provider: &'static str, kind: CallerManagerKind) -> Self {
         Self {
             provider: ProviderId::parse(provider).expect("static provider identity"),
             kind,
-            provider_binary,
-            connector,
+            provider_binary: std::sync::OnceLock::new(),
+            connector: std::sync::OnceLock::new(),
         }
     }
 
+    fn provider_binary(&self) -> Option<&std::path::Path> {
+        self.provider_binary
+            .get_or_init(|| {
+                lico_agent_targets::domain::targets::agent_cli_executable(self.provider.as_str())
+            })
+            .as_deref()
+    }
+
+    fn connector(&self) -> Option<&std::path::Path> {
+        self.connector
+            .get_or_init(|| {
+                super::port::caller_config().and_then(|config| (config.default_connector)())
+            })
+            .as_deref()
+    }
+
     fn require_connector(&self, stage: &'static str) -> Result<&std::path::Path, AdapterFailure> {
-        if self.provider_binary.is_none() {
+        if self.provider_binary().is_none() {
             return Err(AdapterFailure::permanent(
                 "provider_binary_unavailable",
                 stage,
             ));
         }
-        self.connector
-            .as_deref()
+        self.connector()
             .ok_or_else(|| AdapterFailure::permanent("mcp_connector_unavailable", stage))
     }
 
@@ -212,8 +215,8 @@ impl ManagedCallerIntegration {
     }
 
     fn ready(&self) -> bool {
-        self.provider_binary.is_some()
-            && self.connector.as_deref().is_some_and(|connector| {
+        self.provider_binary().is_some()
+            && self.connector().is_some_and(|connector| {
                 super::port::caller_config()
                     .is_some_and(|config| (config.ready)(self.kind, connector))
             })

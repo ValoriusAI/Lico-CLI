@@ -2876,6 +2876,7 @@ dependencies = [
  "block2",
  "chacha20poly1305 0.10.1",
  "command-group",
+ "cordinary",
  "cordinary-client",
  "core-foundation",
  "core-foundation-sys",
@@ -3428,6 +3429,7 @@ dependencies = [
  "base64 0.22.1",
  "cordinary",
  "cordinary-client",
+ "fs2",
  "libc",
  "lico-contracts",
  "lico-custody",
@@ -3445,6 +3447,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "ureq",
  "url",
  "uuid",
  "zeroize",
@@ -4021,6 +4024,7 @@ version = "0.1.0"
 dependencies = [
  "orditela-policy-eval",
  "orditela-policy-ir",
+ "serde",
  "sha2 0.10.9",
  "wasmi",
 ]

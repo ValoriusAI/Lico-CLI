@@ -743,6 +743,32 @@ pub(crate) fn native_tree(scope: &RunReadScope<'_>, cursor: Option<&str>) -> Res
         result["nextCursor"] = json!(next.encode(scope, &filter)?);
     }
     let max_tree_bytes = if scope.unredacted { 262_144 } else { 32_768 };
+    while serde_json::to_vec(&result)?.len() > max_tree_bytes {
+        if let Some(nodes) = result.get_mut("nodes").and_then(Value::as_array_mut)
+            && nodes.len() > 1
+        {
+            nodes.pop();
+            let next_index = start + nodes.len();
+            let next = Position {
+                start: 0,
+                end: acop_nodes.len(),
+                index: next_index,
+                offset: 0,
+            };
+            result["nextCursor"] = json!(next.encode(scope, &filter)?);
+            result["truncated"] = json!(true);
+            continue;
+        }
+        if result
+            .as_object_mut()
+            .and_then(|m| m.remove("records"))
+            .is_some()
+        {
+            result["truncated"] = json!(true);
+            continue;
+        }
+        break;
+    }
     ensure!(serde_json::to_vec(&result)?.len() <= max_tree_bytes, BUDGET);
     Ok(result)
 }

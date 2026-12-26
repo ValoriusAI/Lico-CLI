@@ -753,7 +753,7 @@ fn part(kind: EventPartKind, content: String) -> NewEventPart {
         content,
     }
 }
-const SUMMON_TIMEOUT_MS: u64 = 600_000;
+const SUMMON_TIMEOUT_MS: u64 = 0;
 const READ_ONLY_BOUNDARY: &str = "[READ-ONLY SPECIALIST TURN: Inspect and report only. Do not create, modify, or delete any files or run mutating commands.]";
 
 fn apply_turn_policy(
@@ -1272,7 +1272,11 @@ mod tests {
         };
         assert_eq!(
             policy("codex", json!({})),
-            json!({"allowAll":true,"approvalScope":"turn","approvalPolicy":"never","sandbox":"workspace-write","timeoutMs":600000})
+            json!({"allowAll":true,"approvalScope":"turn","approvalPolicy":"never","sandbox":"workspace-write","timeoutMs":0,"timeoutUnbounded":true})
+        );
+        assert_eq!(
+            policy("codex", json!({"timeoutMs": 30_000}))["timeoutMs"],
+            json!(30_000)
         );
         for mode in ["ask", "plan", "normal"] {
             let request = policy("devin", json!({"permissionMode":mode,"timeoutMs":0}));

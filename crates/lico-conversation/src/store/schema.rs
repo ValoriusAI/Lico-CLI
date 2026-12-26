@@ -197,6 +197,8 @@ pub(super) fn validate_current_schema(connection: &mut Connection) -> StoreResul
     // current version gains them without a migration and without touching a row.
     connection.execute_batch(admission_keys::TABLE)?;
     connection.execute_batch(blackboards::TABLE)?;
+    connection.execute_batch(blind_room_bindings::TABLE)?;
+    connection.execute_batch(meshrix_plan_links::TABLE)?;
     connection.execute_batch(prism::TABLES)?;
     ensure_column(
         connection,
@@ -423,6 +425,8 @@ fn validate_owner_contract(connection: &Connection) -> StoreResult<()> {
             "schema_meta"
                 | "room_blackboards"
                 | "room_blackboard_sections"
+                | "conversation_blind_room_bindings"
+                | "conversation_meshrix_plan_links"
                 | "prism_runs"
                 | "prism_wakes"
                 | "prism_room_sessions"
@@ -516,6 +520,8 @@ fn upgrade_published_schema(connection: &mut Connection) -> StoreResult<()> {
 fn ensure_current_layout(connection: &Connection) -> StoreResult<()> {
     connection.execute_batch(CONVERSATION_SCHEMA_TABLES)?;
     connection.execute_batch(blackboards::TABLE)?;
+    connection.execute_batch(blind_room_bindings::TABLE)?;
+    connection.execute_batch(meshrix_plan_links::TABLE)?;
     connection.execute_batch(prism::TABLES)?;
     connection.execute_batch(native_sessions::TABLE)?;
     connection.execute_batch(admission_keys::TABLE)?;

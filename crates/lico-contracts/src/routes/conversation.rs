@@ -73,6 +73,31 @@ pub const ROUTES: &[RouteSpec] = &[
         "Delete a conversation room",
     ),
     route(
+        &["conversation", "room", "promote-blind"],
+        &["conversation", "room", "promote-blind"],
+        "Promote an existing local conversation in place to a Cordinary blind room",
+    ),
+    route(
+        &["conversation", "room", "blind-binding"],
+        &["conversation", "room", "blind-binding"],
+        "Inspect a conversation's in-place blind-room binding without network calls",
+    ),
+    route(
+        &["conversation", "room", "sync-blind"],
+        &["conversation", "room", "sync-blind"],
+        "Sync an in-place blind-room-bound conversation with its BadTower station",
+    ),
+    route(
+        &["conversation", "room", "invite-peer"],
+        &["conversation", "room", "invite-peer"],
+        "Export a self-contained E2EE peer Lico-CLI invite token for a blind-room conversation",
+    ),
+    route(
+        &["conversation", "room", "join-peer"],
+        &["conversation", "room", "join-peer"],
+        "Join a blind-room conversation directly as a peer Lico-CLI endpoint",
+    ),
+    route(
         &["conversation", "execute"],
         &["conversation", "execute"],
         "Execute canonical conversation action",

@@ -70,6 +70,8 @@ mod blocking_commands;
 mod data_home_tests;
 #[path = "server/state.rs"]
 mod state;
+#[path = "server/store_watch.rs"]
+mod store_watch;
 #[cfg(test)]
 #[path = "server/work_control_routing_tests.rs"]
 mod work_control_routing_tests;
@@ -418,6 +420,7 @@ where
                                 .unwrap_or_else(|poison| poison.into_inner());
                             entry.notice.1.notify_all();
                         }
+                        store_watch::notify_conversation_store_changed();
                         if let Some(handle) = entry
                             .turn_handle
                             .lock()
@@ -1010,6 +1013,65 @@ where
                             "command_panicked",
                         )?,
                     }
+                }
+                StdioRpcMethod::MeshrixPlugin {
+                    operation,
+                    params,
+                    portable_data_dir,
+                } => {
+                    let execution = catch_unwind(AssertUnwindSafe(|| {
+                        let _guard = PortableDataDirOverrideGuard::set(portable_data_dir);
+                        crate::domain::client_conversation::orditela_blind_room::execute_meshrix_plugin_rpc(
+                            None,
+                            &operation,
+                            &params,
+                        )
+                    }));
+                    match execution {
+                        Ok(Ok(value)) => {
+                            store_watch::notify_conversation_store_changed();
+                            write_json_success(&writer, request.lane, &json_id, value)?
+                        }
+                        Ok(Err(error)) => write_json_client_error(
+                            &writer,
+                            request.lane,
+                            &json_id,
+                            &stdio_rpc_command_error(&error),
+                        )?,
+                        Err(_) => write_stdio_rpc_error_shared(
+                            writer.lane_target(request.lane),
+                            Some(&request.id),
+                            Some(&request.workflow_id),
+                            "command_panicked",
+                        )?,
+                    }
+                }
+                StdioRpcMethod::ConversationObserve {
+                    params: _,
+                    portable_data_dir,
+                } => {
+                    let entry = Arc::new(CancellationEntry::new());
+                    cancellations
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .insert(request.id.clone(), Arc::clone(&entry));
+                    match store_watch::spawn_conversation_store_observation(
+                        Arc::clone(&writer),
+                        request.id.clone(),
+                        request.workflow_id.clone(),
+                        portable_data_dir,
+                        entry,
+                        Arc::clone(&cancellations),
+                    ) {
+                        Ok(worker) => conversation_workers.push(worker),
+                        Err(error) => write_json_client_error(
+                            &writer,
+                            request.lane,
+                            &json_id,
+                            &stdio_rpc_command_error(&error),
+                        )?,
+                    }
+                    return Ok(false);
                 }
                 StdioRpcMethod::Catalog {
                     operation,
@@ -1666,14 +1728,24 @@ impl crate::domain::client_conversation::PrismRuntime for PrismHost {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let hub = Arc::clone(&self.hub);
+        let persist_root = self.root.clone();
         crate::platform::install_stream_sink(Box::new(move |frame| {
-            if !conversation_id.is_empty() && !run_id.is_empty() {
-                hub.record_stream_frame(
+            if !conversation_id.is_empty()
+                && !run_id.is_empty()
+                && let Some((captured_sid, captured_tid)) = hub.record_stream_frame(
                     &conversation_id,
                     &run_id,
                     &agent_id,
                     model.as_deref(),
                     &frame,
+                )
+                && let Ok(store) =
+                    crate::domain::client_conversation::ConversationStore::open(&persist_root)
+            {
+                let _ = store.update_prism_run_native_identity(
+                    &run_id,
+                    captured_sid.as_deref(),
+                    captured_tid.as_deref(),
                 );
             }
         }));

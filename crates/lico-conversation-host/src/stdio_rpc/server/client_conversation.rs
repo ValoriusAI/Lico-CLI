@@ -5,6 +5,7 @@ pub(super) fn requires_worker(params: &Value) -> bool {
     params["action"].as_str().is_some_and(|action| {
         action == "conversation.dispatch.after-post"
             || action == "conversation.room.mcp"
+            || action.starts_with("conversation.room.orditela.")
             || lico_application::room::RoomCapability::by_action(action).is_some()
     })
 }
@@ -35,7 +36,7 @@ where
         })
 }
 
-pub(super) fn execute<W: Write>(
+pub(super) fn execute<W: Write + 'static>(
     writer: &Arc<StdioRpcWriter<W>>,
     lane: StdioRpcFrameLane,
     request_id: &str,
@@ -52,18 +53,46 @@ pub(super) fn execute<W: Write>(
                 action.starts_with("conversation.subagent.")
                     || action.starts_with("conversation.room.")
             });
+    let is_orditela_room = params
+        .get("action")
+        .and_then(Value::as_str)
+        .is_some_and(|action| action.starts_with("conversation.room.orditela."));
+    let stream_writer = Arc::clone(writer);
+    let stream_id = typed_id_value(request_id, workflow_id);
     let execution = catch_unwind(AssertUnwindSafe(|| {
         let _guard = PortableDataDirOverrideGuard::set(portable_data_dir);
-        service.execute(params)
+        if is_orditela_room {
+            let mut seq = 0_u64;
+            crate::domain::client_conversation::orditela_blind_room::with_orditela_stream_sink(
+                move |ev| {
+                    seq = seq.saturating_add(1);
+                    if let Ok(ev_val) = serde_json::to_value(ev) {
+                        let _ = write_rpc_stream_event(
+                            stream_writer.lane_target(lane),
+                            &stream_id,
+                            "orditela",
+                            seq,
+                            ev_val,
+                        );
+                    }
+                },
+                || service.execute(params),
+            )
+        } else {
+            service.execute(params)
+        }
     }));
     let target = writer.lane_target(lane);
     match execution {
-        Ok(Ok(result)) => write_stdio_rpc_success_shared(
-            target,
-            request_id,
-            workflow_id,
-            json!({"ok": true, "result": result}),
-        )?,
+        Ok(Ok(result)) => {
+            super::store_watch::notify_conversation_store_changed();
+            write_stdio_rpc_success_shared(
+                target,
+                request_id,
+                workflow_id,
+                json!({"ok": true, "result": result}),
+            )?
+        }
         Ok(Err(error)) if subagent_host_operation => {
             let reason = subagent_host_error_code(&error);
             write_stdio_rpc_success_shared(

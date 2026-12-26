@@ -352,6 +352,14 @@ mod unix_impl {
             &self,
             request: OrditelaDispatchRequest,
         ) -> Result<OrditelaDispatchOutcome> {
+            self.dispatch_task_streaming(request, |_| {})
+        }
+
+        pub fn dispatch_task_streaming(
+            &self,
+            request: OrditelaDispatchRequest,
+            mut on_event: impl FnMut(&SupervisionEvent),
+        ) -> Result<OrditelaDispatchOutcome> {
             let await_completion = request.await_completion;
             let spec = request.into_task_spec();
 
@@ -362,7 +370,10 @@ mod unix_impl {
                 if await_completion {
                     let mut collected = Vec::new();
                     let (final_snap, next_cursor) = client
-                        .wait_task(&submitted.task_id, 0, |ev| collected.push(ev.clone()))
+                        .wait_task(&submitted.task_id, 0, |ev| {
+                            on_event(ev);
+                            collected.push(ev.clone());
+                        })
                         .map_err(|e| anyhow!("orditela_task_wait_failed: {e}"))?;
                     let (stdout, stderr) = collect_streams(&collected);
                     return Ok(OrditelaDispatchOutcome {
@@ -379,6 +390,9 @@ mod unix_impl {
                 let page = client
                     .poll_events(Some(&submitted.task_id), 0, 256)
                     .map_err(|e| anyhow!("orditela_task_events_failed: {e}"))?;
+                for ev in &page.events {
+                    on_event(ev);
+                }
                 let (stdout, stderr) = collect_streams(&page.events);
                 return Ok(OrditelaDispatchOutcome {
                     ok: true,
@@ -406,6 +420,9 @@ mod unix_impl {
             let events = kernel
                 .events_since(Some(&snap.task_id), 0, 1024)
                 .map_err(|e| anyhow!("orditela_events_read_failed: {e}"))?;
+            for ev in &events {
+                on_event(ev);
+            }
             let next_cursor = events.last().map(|e| e.seq).unwrap_or(snap.last_seq);
             let (stdout, stderr) = collect_streams(&events);
             Ok(OrditelaDispatchOutcome {
