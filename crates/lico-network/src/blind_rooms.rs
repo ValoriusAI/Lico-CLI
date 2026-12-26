@@ -280,6 +280,8 @@ struct PersistedRoom {
     bearer_token: Option<String>,
     #[serde(default)]
     allow_insecure_loopback: bool,
+    #[serde(default)]
+    extra_roots: Vec<PathBuf>,
     #[serde(default = "default_quorum_threshold")]
     quorum_threshold: usize,
     members: Vec<MemberDescriptor>,
@@ -413,6 +415,29 @@ fn reconstruct_compactor(
     Ok(compactor)
 }
 
+fn parse_extra_roots(input: &Value) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(path) = input
+        .get("caCertPath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        roots.push(PathBuf::from(path));
+    }
+    if let Some(Value::Array(arr)) = input.get("extraRoots") {
+        for entry in arr {
+            if let Some(path) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let pb = PathBuf::from(path);
+                if !roots.contains(&pb) {
+                    roots.push(pb);
+                }
+            }
+        }
+    }
+    roots
+}
+
 fn transport_config_for(
     room: &PersistedRoom,
     input: &Value,
@@ -439,7 +464,14 @@ fn transport_config_for(
         .get("allowInsecureLoopback")
         .and_then(Value::as_bool)
         .unwrap_or(room.allow_insecure_loopback);
+    let mut extra_roots = room.extra_roots.clone();
+    for root in parse_extra_roots(input) {
+        if !extra_roots.contains(&root) {
+            extra_roots.push(root);
+        }
+    }
     let mut cfg = RoomTransportConfig::new(station_url, bearer_token);
+    cfg.extra_roots = extra_roots;
     cfg.allow_insecure_loopback = allow_insecure_loopback;
     cfg.keepalive = Duration::from_secs(15);
     Ok(Some(cfg))
@@ -560,6 +592,7 @@ pub fn create_room_in(data_home: &Path, input: &Value) -> Result<Value> {
         .get("allowInsecureLoopback")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let extra_roots = parse_extra_roots(input);
     let quorum_threshold = input
         .get("quorumThreshold")
         .and_then(Value::as_u64)
@@ -619,6 +652,7 @@ pub fn create_room_in(data_home: &Path, input: &Value) -> Result<Value> {
         station_url,
         bearer_token,
         allow_insecure_loopback,
+        extra_roots,
         quorum_threshold,
         members: members.clone(),
         self_wrapped_epoch_key: self_wrapped,
@@ -719,6 +753,7 @@ pub fn join_room_in(data_home: &Path, input: &Value) -> Result<Value> {
             .get("allowInsecureLoopback")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        extra_roots: parse_extra_roots(input),
         quorum_threshold: input
             .get("quorumThreshold")
             .and_then(Value::as_u64)
@@ -1759,6 +1794,42 @@ mod tests {
             )
             .is_err(),
             "tampered snapshot proof MUST be rejected fail-closed"
+        );
+    }
+
+    #[test]
+    fn transport_config_wires_private_ca_extra_roots_from_persisted_and_call_overrides() {
+        let home = tempfile::tempdir().expect("home");
+        let created = create_room_in(
+            home.path(),
+            &json!({
+                "stationUrl": "https://127.0.0.1:8443",
+                "bearerToken": "test-tok",
+                "caCertPath": "/tmp/ca-primary.pem",
+                "extraRoots": ["/tmp/ca-secondary.pem"],
+            }),
+        )
+        .expect("create room with caCertPath");
+        let room_id = created["roomId"].as_str().unwrap();
+        let room = load_room(home.path(), room_id).expect("load room");
+        let cfg = transport_config_for(
+            &room,
+            &json!({
+                "caCertPath": "/tmp/ca-override.pem",
+                "extraRoots": ["/tmp/ca-primary.pem", "/tmp/ca-extra.pem"],
+            }),
+        )
+        .expect("transport config")
+        .expect("some config");
+        assert!(!cfg.allow_insecure_loopback);
+        assert_eq!(
+            cfg.extra_roots,
+            vec![
+                PathBuf::from("/tmp/ca-primary.pem"),
+                PathBuf::from("/tmp/ca-secondary.pem"),
+                PathBuf::from("/tmp/ca-override.pem"),
+                PathBuf::from("/tmp/ca-extra.pem"),
+            ]
         );
     }
 }
