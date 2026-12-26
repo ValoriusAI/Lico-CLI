@@ -5,6 +5,7 @@
 //! closures, and the stable FFI-facing re-export.
 
 mod dynamic_room;
+pub mod orditela_blind_room;
 pub use dynamic_room::diagnostic_summary;
 pub use dynamic_room::events::{LiveRunSnapshot, PrismEventHub, PrismProgressEvent};
 pub use dynamic_room::runs::{PrismJob, PrismRuntime};

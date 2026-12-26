@@ -26,7 +26,7 @@ const MAX_CLI_ARGUMENT_BYTES: usize = 2 * 1024 * 1024;
 // re-derived from `build_command_table` whenever a route lands. The
 // cross-device entry's five routes and the project family's routes are part of
 // the registry and were missing from this authority before them.
-const AUTHORITATIVE_ROUTE_COUNT: usize = 203;
+const AUTHORITATIVE_ROUTE_COUNT: usize = 226;
 /// The  catalog also carries the three process-mode lanes the binary
 /// serves before command admission (, ,
 /// ).
@@ -2556,6 +2556,43 @@ fn route_authorities() -> Vec<RouteAuthority> {
     );
     add_authority_routes(
         &mut routes,
+        "blind_rooms.rs",
+        "handle_identity",
+        &["room identity"],
+        Exact,
+    );
+    for (handler, path) in [
+        ("handle_status", "room status"),
+        ("handle_create", "room create"),
+        ("handle_join", "room join"),
+        ("handle_append", "room append"),
+        ("handle_sync", "room sync"),
+        ("handle_compact", "room compact"),
+        ("handle_disclose", "room disclose"),
+        ("handle_quorum_sign", "room quorum sign"),
+        ("handle_quorum_verify", "room quorum verify"),
+        ("handle_verify_event", "room verify-event"),
+        ("handle_verify_snapshot", "room verify-snapshot"),
+    ] {
+        add_authority_routes(&mut routes, "blind_rooms.rs", handler, &[path], Options);
+    }
+    for (handler, path) in [
+        ("handle_status", "orditela status"),
+        ("handle_dispatch", "orditela dispatch"),
+        ("handle_task_status", "orditela task status"),
+        ("handle_task_list", "orditela task list"),
+        ("handle_task_events", "orditela task events"),
+        ("handle_task_wait", "orditela task wait"),
+        ("handle_task_yield", "orditela task yield"),
+        ("handle_task_resume", "orditela task resume"),
+        ("handle_task_cancel", "orditela task cancel"),
+        ("handle_policy_evaluate", "orditela policy evaluate"),
+        ("handle_drain", "orditela drain"),
+    ] {
+        add_authority_routes(&mut routes, "orditela.rs", handler, &[path], Options);
+    }
+    add_authority_routes(
+        &mut routes,
         "llm_gateway.rs",
         "handle_status",
         &["llm-gateway credentials status"],
@@ -3650,6 +3687,42 @@ fn options_for_route(path: &str) -> Vec<OptionAuthority> {
             value_option("peer-id", Text, false),
             value_option("since", Text, false),
         ],
+        "room identity" => &[],
+        "room status" => &[value_option("room-id", Text, false)],
+        "room create"
+        | "room join"
+        | "room append"
+        | "room sync"
+        | "room compact"
+        | "room disclose"
+        | "room quorum sign"
+        | "room quorum verify"
+        | "room verify-event"
+        | "room verify-snapshot" => &[value_option("stdin-json", Json, true)],
+        "orditela status" | "orditela task list" => &[value_option("home", Text, false)],
+        "orditela dispatch"
+        | "orditela task yield"
+        | "orditela task resume"
+        | "orditela policy evaluate" => &[
+            value_option("stdin-json", Json, true),
+            value_option("home", Text, false),
+        ],
+        "orditela task status" | "orditela task cancel" => &[
+            value_option("task-id", Text, true),
+            value_option("home", Text, false),
+        ],
+        "orditela task events" => &[
+            value_option("task-id", Text, false),
+            value_option("after-seq", Text, false),
+            value_option("limit", Text, false),
+            value_option("home", Text, false),
+        ],
+        "orditela task wait" => &[
+            value_option("task-id", Text, true),
+            value_option("after-seq", Text, false),
+            value_option("home", Text, false),
+        ],
+        "orditela drain" => &[boolean_option("force"), value_option("home", Text, false)],
         "collaboration runner-trust import" => &[
             value_option("request-origin", Text, true),
             value_option("runner-trust-key-id", Text, true),

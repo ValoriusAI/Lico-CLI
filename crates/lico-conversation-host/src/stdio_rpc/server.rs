@@ -935,6 +935,82 @@ where
                         )?,
                     }
                 }
+                StdioRpcMethod::Orditela {
+                    operation,
+                    params,
+                    portable_data_dir,
+                } => {
+                    let stream_writer = Arc::clone(&writer);
+                    let stream_id = json_id.clone().unwrap_or(Value::Null);
+                    let lane = request.lane;
+                    let mut seq = 0_u64;
+                    let execution = catch_unwind(AssertUnwindSafe(|| {
+                        let _guard = PortableDataDirOverrideGuard::set(portable_data_dir);
+                        crate::domain::client_conversation::orditela_blind_room::execute_orditela_rpc(
+                            &operation,
+                            &params,
+                            |ev| {
+                                seq = seq.saturating_add(1);
+                                if let Ok(ev_val) = serde_json::to_value(ev) {
+                                    let _ = write_rpc_stream_event(
+                                        stream_writer.lane_target(lane),
+                                        &stream_id,
+                                        "orditela",
+                                        seq,
+                                        ev_val,
+                                    );
+                                }
+                            },
+                        )
+                    }));
+                    match execution {
+                        Ok(Ok(value)) => {
+                            write_json_success(&writer, request.lane, &json_id, value)?
+                        }
+                        Ok(Err(error)) => write_json_client_error(
+                            &writer,
+                            request.lane,
+                            &json_id,
+                            &stdio_rpc_command_error(&error),
+                        )?,
+                        Err(_) => write_stdio_rpc_error_shared(
+                            writer.lane_target(request.lane),
+                            Some(&request.id),
+                            Some(&request.workflow_id),
+                            "command_panicked",
+                        )?,
+                    }
+                }
+                StdioRpcMethod::BlindRoom {
+                    operation,
+                    params,
+                    portable_data_dir,
+                } => {
+                    let execution = catch_unwind(AssertUnwindSafe(|| {
+                        let _guard = PortableDataDirOverrideGuard::set(portable_data_dir);
+                        crate::domain::client_conversation::orditela_blind_room::execute_blind_room_rpc(
+                            &operation,
+                            &params,
+                        )
+                    }));
+                    match execution {
+                        Ok(Ok(value)) => {
+                            write_json_success(&writer, request.lane, &json_id, value)?
+                        }
+                        Ok(Err(error)) => write_json_client_error(
+                            &writer,
+                            request.lane,
+                            &json_id,
+                            &stdio_rpc_command_error(&error),
+                        )?,
+                        Err(_) => write_stdio_rpc_error_shared(
+                            writer.lane_target(request.lane),
+                            Some(&request.id),
+                            Some(&request.workflow_id),
+                            "command_panicked",
+                        )?,
+                    }
+                }
                 StdioRpcMethod::Catalog {
                     operation,
                     params,

@@ -16,6 +16,7 @@
 //! composing host.
 
 pub mod adapter_registry;
+pub mod orditela;
 pub mod work_context;
 
 pub use adapter_registry::{AdapterId, AdapterRegistry};

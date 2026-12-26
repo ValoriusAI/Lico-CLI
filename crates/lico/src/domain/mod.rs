@@ -26,6 +26,8 @@ pub use lico_conversation_host::domain::conversation_semantic;
 pub use lico_conversation_host::domain::conversation_snapshots;
 pub use lico_conversation_host::domain::conversations;
 pub use lico_conversation_host::domain::history_backup;
+pub use lico_custody::domain::blind_room_crypto;
+pub use lico_network::blind_rooms;
 pub use lico_network::devices;
 pub use lico_runtime_adapters::domain::dispatch_timeout_policy;
 pub mod integration_state;

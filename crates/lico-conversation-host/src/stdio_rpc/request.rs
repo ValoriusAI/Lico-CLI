@@ -227,6 +227,22 @@ pub fn parse_stdio_rpc_request(
         "data.home.relocate" => StdioRpcMethod::DataHomeRelocate { params },
         "data.home.recover" => StdioRpcMethod::DataHomeRecover { params },
         "data.home.cleanup" => StdioRpcMethod::DataHomeCleanup { params },
+        m if m.starts_with("orditela.") => {
+            let operation = m.strip_prefix("orditela.").unwrap_or(m).to_string();
+            StdioRpcMethod::Orditela {
+                operation,
+                params,
+                portable_data_dir: None,
+            }
+        }
+        m if m.starts_with("blind_room.") => {
+            let operation = m.strip_prefix("blind_room.").unwrap_or(m).to_string();
+            StdioRpcMethod::BlindRoom {
+                operation,
+                params,
+                portable_data_dir: None,
+            }
+        }
         _ => return Err(err_with_id(&id, METHOD_NOT_FOUND, "Method not found")),
     };
 

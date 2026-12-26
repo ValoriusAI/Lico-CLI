@@ -9,6 +9,7 @@ pub mod core {
 }
 
 pub mod domain {
+    pub mod blind_room_crypto;
     pub mod protocol_input_admission;
     pub mod release_receipts;
 }

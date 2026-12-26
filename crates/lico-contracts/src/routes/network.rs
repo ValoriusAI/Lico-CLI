@@ -69,6 +69,66 @@ pub const ROUTES: &[RouteSpec] = &[
         &[],
         "Run the isolated Cordinary station receive loop (`--stdio`)",
     ),
+    route(
+        &["network", "room", "identity"],
+        &["room", "identity"],
+        "Show or initialize local post-quantum blind-room identity",
+    ),
+    route(
+        &["network", "room", "status"],
+        &["room", "status"],
+        "Inspect local Cordinary blind rooms",
+    ),
+    route(
+        &["network", "room", "create"],
+        &["room", "create"],
+        "Create a multi-party post-quantum Cordinary blind room",
+    ),
+    route(
+        &["network", "room", "join"],
+        &["room", "join"],
+        "Join an existing Cordinary blind room with a wrapped epoch key",
+    ),
+    route(
+        &["network", "room", "append"],
+        &["room", "append"],
+        "Encrypt and append an event to a Cordinary blind room",
+    ),
+    route(
+        &["network", "room", "sync"],
+        &["room", "sync"],
+        "Sync and verify blind-room events/snapshots from BadTower.js",
+    ),
+    route(
+        &["network", "room", "compact"],
+        &["room", "compact"],
+        "Compact decrypted room/workcard deltas into an encrypted snapshot + Pactium proof",
+    ),
+    route(
+        &["network", "room", "disclose"],
+        &["room", "disclose"],
+        "Create or open a selective single-event disclosure grant for a summoned agent",
+    ),
+    route(
+        &["network", "room", "quorum", "sign"],
+        &["room", "quorum", "sign"],
+        "Sign a t-of-n ML-DSA-87 HITL quorum receipt",
+    ),
+    route(
+        &["network", "room", "quorum", "verify"],
+        &["room", "quorum", "verify"],
+        "Verify a t-of-n ML-DSA-87 HITL quorum receipt",
+    ),
+    route(
+        &["network", "room", "verify-event"],
+        &["room", "verify-event"],
+        "Verify a remote blind-room event against the local Pactium Hash-DAG",
+    ),
+    route(
+        &["network", "room", "verify-snapshot"],
+        &["room", "verify-snapshot"],
+        "Verify a remote blind-room snapshot and Pactium consistency proof",
+    ),
 ];
 
 pub const fn descriptor() -> DomainDescriptor {

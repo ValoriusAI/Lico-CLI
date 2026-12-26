@@ -908,6 +908,12 @@ impl ConversationService {
             | "conversation.room.telos.project" => {
                 super::dynamic_room::execute_room_telos(&self.store, action, object)
             }
+            a if a.starts_with("conversation.room.orditela.") => {
+                super::orditela_blind_room::execute_room_orditela(&self.store, a, object)
+            }
+            a if a.starts_with("conversation.room.blind.") => {
+                super::orditela_blind_room::execute_room_blind(&self.store, a, object)
+            }
             "apply-interpretation"
             | "correct-association"
             | "revise-agreement"
@@ -2489,6 +2495,11 @@ fn ensure_allowed_fields(action: &str, object: &serde_json::Map<String, Value>) 
         "revise-agreement" => &["action", "conversationId", "agreement"],
         "accept-evidence" => &["action", "conversationId", "goalId", "evidence"],
         "replace-assistant" => &["action", "conversationId", "membershipId"],
+        a if a.starts_with("conversation.room.orditela.")
+            || a.starts_with("conversation.room.blind.") =>
+        {
+            return Ok(());
+        }
         _ => return Err(anyhow!("unsupported_action")),
     };
     if object.keys().any(|key| !allowed.contains(&key.as_str())) {

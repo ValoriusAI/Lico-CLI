@@ -12,4 +12,11 @@ description = "Host-neutral LicoUp Agent runtime boundary: provider identity, ca
 # protocol selector — live in the shared adapter core; this crate re-exports
 # them so every former `licoup_agent_runtime` path stays reachable.
 a4aa = { workspace = true }
+anyhow.workspace = true
+base64.workspace = true
+orditela-sdk.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

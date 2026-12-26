@@ -1,6 +1,7 @@
 //! L2 Cordinary device network, pairing, mailbox receive loop, gateway
 //! runtime facade, and Telegram channel lifecycle for Lico.
 
+pub mod blind_rooms;
 pub mod devices;
 pub mod gateway_runtime;
 pub mod telegram_channel_service;

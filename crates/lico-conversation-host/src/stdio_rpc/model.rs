@@ -74,6 +74,16 @@ pub enum StdioRpcMethod {
     GatewayCredentialsUpdate {
         params: Value,
     },
+    Orditela {
+        operation: String,
+        params: Value,
+        portable_data_dir: Option<PathBuf>,
+    },
+    BlindRoom {
+        operation: String,
+        params: Value,
+        portable_data_dir: Option<PathBuf>,
+    },
 }
 
 /// A parsed JSON-RPC 2.0 request. `id` is the string form of the JSON-RPC id

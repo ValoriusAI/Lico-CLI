@@ -11,6 +11,7 @@ mod agent_conversation;
 mod agent_hub;
 mod agent_usage;
 mod autostart;
+mod blind_rooms;
 mod client_conversation;
 mod client_update;
 mod collaboration;
@@ -25,6 +26,7 @@ mod mcp;
 mod model_registry;
 pub mod native_rpc;
 mod opencode_serve;
+mod orditela;
 mod package;
 mod project;
 mod provider_quota;
@@ -3106,6 +3108,354 @@ fn build_command_table() -> CommandTable {
         handler: devices::handle_message_results,
         help: "List the results paired devices returned.",
     });
+    // Cordinary multi-party blind rooms (`lico network room ...`).
+    table.register_command(CommandSpec {
+        source_module: "blind_rooms.rs",
+        handler_name: "handle_identity",
+        path: &["room", "identity"],
+        required_positionals: &[],
+        options: &[],
+        constraints: &[],
+        cardinality: CommandCardinality::Exact,
+        handler: blind_rooms::handle_identity,
+        help: "Show or initialize local post-quantum blind-room identity.",
+    });
+    table.register_command(CommandSpec {
+        source_module: "blind_rooms.rs",
+        handler_name: "handle_status",
+        path: &["room", "status"],
+        required_positionals: &[],
+        options: &[OptionSpec {
+            name: "room-id",
+            arity: OptionArity::Value,
+            repeatable: false,
+            value_kind: RequiredArgumentKind::Text,
+            required: false,
+        }],
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: blind_rooms::handle_status,
+        help: "Inspect local Cordinary blind rooms.",
+    });
+    for (handler_name, path, handler, help) in [
+        (
+            "handle_create",
+            &["room", "create"][..],
+            blind_rooms::handle_create as fn(AdmittedCommand) -> Result<CliExecution>,
+            "Create a multi-party post-quantum Cordinary blind room.",
+        ),
+        (
+            "handle_join",
+            &["room", "join"][..],
+            blind_rooms::handle_join as fn(AdmittedCommand) -> Result<CliExecution>,
+            "Join an existing Cordinary blind room.",
+        ),
+        (
+            "handle_append",
+            &["room", "append"][..],
+            blind_rooms::handle_append as fn(AdmittedCommand) -> Result<CliExecution>,
+            "Seal and append an event to a Cordinary blind room.",
+        ),
+        (
+            "handle_sync",
+            &["room", "sync"][..],
+            blind_rooms::handle_sync as fn(AdmittedCommand) -> Result<CliExecution>,
+            "Sync blind-room events and snapshots from BadTower.js.",
+        ),
+        (
+            "handle_compact",
+            &["room", "compact"][..],
+            blind_rooms::handle_compact as fn(AdmittedCommand) -> Result<CliExecution>,
+            "Compact room deltas into an encrypted snapshot and Pactium proof.",
+        ),
+        (
+            "handle_disclose",
+            &["room", "disclose"][..],
+            blind_rooms::handle_disclose as fn(AdmittedCommand) -> Result<CliExecution>,
+            "Create or open a single-event disclosure grant for a summoned agent.",
+        ),
+        (
+            "handle_quorum_sign",
+            &["room", "quorum", "sign"][..],
+            blind_rooms::handle_quorum_sign as fn(AdmittedCommand) -> Result<CliExecution>,
+            "Sign a t-of-n ML-DSA-87 HITL quorum receipt.",
+        ),
+        (
+            "handle_quorum_verify",
+            &["room", "quorum", "verify"][..],
+            blind_rooms::handle_quorum_verify as fn(AdmittedCommand) -> Result<CliExecution>,
+            "Verify a t-of-n ML-DSA-87 HITL quorum receipt.",
+        ),
+        (
+            "handle_verify_event",
+            &["room", "verify-event"][..],
+            blind_rooms::handle_verify_event as fn(AdmittedCommand) -> Result<CliExecution>,
+            "Verify a remote blind-room event against the local Pactium Hash-DAG.",
+        ),
+        (
+            "handle_verify_snapshot",
+            &["room", "verify-snapshot"][..],
+            blind_rooms::handle_verify_snapshot as fn(AdmittedCommand) -> Result<CliExecution>,
+            "Verify a remote blind-room snapshot and Pactium consistency proof.",
+        ),
+    ] {
+        table.register_command(CommandSpec {
+            source_module: "blind_rooms.rs",
+            handler_name,
+            path,
+            required_positionals: &[],
+            options: &[OptionSpec {
+                name: "stdin-json",
+                arity: OptionArity::Value,
+                repeatable: false,
+                value_kind: RequiredArgumentKind::Json,
+                required: true,
+            }],
+            constraints: &[],
+            cardinality: CommandCardinality::Options,
+            handler,
+            help,
+        });
+    }
+    // Local Orditela supervision (`lico conversation orditela ...`).
+    table.register_command(CommandSpec {
+        source_module: "orditela.rs",
+        handler_name: "handle_status",
+        path: &["orditela", "status"],
+        required_positionals: &[],
+        options: &[OptionSpec {
+            name: "home",
+            arity: OptionArity::Value,
+            repeatable: false,
+            value_kind: RequiredArgumentKind::Text,
+            required: false,
+        }],
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: orditela::handle_status,
+        help: "Inspect local Orditela runtime and persistent shim status.",
+    });
+    table.register_command(CommandSpec {
+        source_module: "orditela.rs",
+        handler_name: "handle_task_list",
+        path: &["orditela", "task", "list"],
+        required_positionals: &[],
+        options: &[OptionSpec {
+            name: "home",
+            arity: OptionArity::Value,
+            repeatable: false,
+            value_kind: RequiredArgumentKind::Text,
+            required: false,
+        }],
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: orditela::handle_task_list,
+        help: "List local Orditela tasks.",
+    });
+    table.register_command(CommandSpec {
+        source_module: "orditela.rs",
+        handler_name: "handle_task_status",
+        path: &["orditela", "task", "status"],
+        required_positionals: &[],
+        options: &[
+            OptionSpec {
+                name: "task-id",
+                arity: OptionArity::Value,
+                repeatable: false,
+                value_kind: RequiredArgumentKind::Text,
+                required: true,
+            },
+            OptionSpec {
+                name: "home",
+                arity: OptionArity::Value,
+                repeatable: false,
+                value_kind: RequiredArgumentKind::Text,
+                required: false,
+            },
+        ],
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: orditela::handle_task_status,
+        help: "Read local Orditela task snapshot.",
+    });
+    table.register_command(CommandSpec {
+        source_module: "orditela.rs",
+        handler_name: "handle_task_events",
+        path: &["orditela", "task", "events"],
+        required_positionals: &[],
+        options: &[
+            OptionSpec {
+                name: "task-id",
+                arity: OptionArity::Value,
+                repeatable: false,
+                value_kind: RequiredArgumentKind::Text,
+                required: false,
+            },
+            OptionSpec {
+                name: "after-seq",
+                arity: OptionArity::Value,
+                repeatable: false,
+                value_kind: RequiredArgumentKind::Text,
+                required: false,
+            },
+            OptionSpec {
+                name: "limit",
+                arity: OptionArity::Value,
+                repeatable: false,
+                value_kind: RequiredArgumentKind::Text,
+                required: false,
+            },
+            OptionSpec {
+                name: "home",
+                arity: OptionArity::Value,
+                repeatable: false,
+                value_kind: RequiredArgumentKind::Text,
+                required: false,
+            },
+        ],
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: orditela::handle_task_events,
+        help: "Poll bounded supervision events for a local Orditela task.",
+    });
+    table.register_command(CommandSpec {
+        source_module: "orditela.rs",
+        handler_name: "handle_task_wait",
+        path: &["orditela", "task", "wait"],
+        required_positionals: &[],
+        options: &[
+            OptionSpec {
+                name: "task-id",
+                arity: OptionArity::Value,
+                repeatable: false,
+                value_kind: RequiredArgumentKind::Text,
+                required: true,
+            },
+            OptionSpec {
+                name: "after-seq",
+                arity: OptionArity::Value,
+                repeatable: false,
+                value_kind: RequiredArgumentKind::Text,
+                required: false,
+            },
+            OptionSpec {
+                name: "home",
+                arity: OptionArity::Value,
+                repeatable: false,
+                value_kind: RequiredArgumentKind::Text,
+                required: false,
+            },
+        ],
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: orditela::handle_task_wait,
+        help: "Wait for a local Orditela task to complete or yield.",
+    });
+    table.register_command(CommandSpec {
+        source_module: "orditela.rs",
+        handler_name: "handle_task_cancel",
+        path: &["orditela", "task", "cancel"],
+        required_positionals: &[],
+        options: &[
+            OptionSpec {
+                name: "task-id",
+                arity: OptionArity::Value,
+                repeatable: false,
+                value_kind: RequiredArgumentKind::Text,
+                required: true,
+            },
+            OptionSpec {
+                name: "home",
+                arity: OptionArity::Value,
+                repeatable: false,
+                value_kind: RequiredArgumentKind::Text,
+                required: false,
+            },
+        ],
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: orditela::handle_task_cancel,
+        help: "Cancel a local Orditela task.",
+    });
+    table.register_command(CommandSpec {
+        source_module: "orditela.rs",
+        handler_name: "handle_drain",
+        path: &["orditela", "drain"],
+        required_positionals: &[],
+        options: &[
+            OptionSpec {
+                name: "force",
+                arity: OptionArity::Boolean,
+                repeatable: false,
+                value_kind: RequiredArgumentKind::Text,
+                required: false,
+            },
+            OptionSpec {
+                name: "home",
+                arity: OptionArity::Value,
+                repeatable: false,
+                value_kind: RequiredArgumentKind::Text,
+                required: false,
+            },
+        ],
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: orditela::handle_drain,
+        help: "Gracefully drain the local persistent Orditela shim.",
+    });
+    for (handler_name, path, handler, help) in [
+        (
+            "handle_dispatch",
+            &["orditela", "dispatch"][..],
+            orditela::handle_dispatch as fn(AdmittedCommand) -> Result<CliExecution>,
+            "Dispatch a supervised local task to Orditela.",
+        ),
+        (
+            "handle_task_yield",
+            &["orditela", "task", "yield"][..],
+            orditela::handle_task_yield as fn(AdmittedCommand) -> Result<CliExecution>,
+            "Persist a durable yield checkpoint for a local Orditela task.",
+        ),
+        (
+            "handle_task_resume",
+            &["orditela", "task", "resume"][..],
+            orditela::handle_task_resume as fn(AdmittedCommand) -> Result<CliExecution>,
+            "Resume a yielded local Orditela task.",
+        ),
+        (
+            "handle_policy_evaluate",
+            &["orditela", "policy", "evaluate"][..],
+            orditela::handle_policy_evaluate as fn(AdmittedCommand) -> Result<CliExecution>,
+            "Evaluate a bounded GraphPolicy or WasmPolicy on local Orditela.",
+        ),
+    ] {
+        table.register_command(CommandSpec {
+            source_module: "orditela.rs",
+            handler_name,
+            path,
+            required_positionals: &[],
+            options: &[
+                OptionSpec {
+                    name: "stdin-json",
+                    arity: OptionArity::Value,
+                    repeatable: false,
+                    value_kind: RequiredArgumentKind::Json,
+                    required: true,
+                },
+                OptionSpec {
+                    name: "home",
+                    arity: OptionArity::Value,
+                    repeatable: false,
+                    value_kind: RequiredArgumentKind::Text,
+                    required: false,
+                },
+            ],
+            constraints: &[],
+            cardinality: CommandCardinality::Options,
+            handler,
+            help,
+        });
+    }
     table.register_command(CommandSpec {
         source_module: "provider_quota.rs",
         handler_name: "handle_provider_quota_snapshot",

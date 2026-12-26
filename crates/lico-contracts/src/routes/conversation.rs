@@ -172,6 +172,61 @@ pub const ROUTES: &[RouteSpec] = &[
         &[],
         "Serve dedicated conversation/Prism/catalog JSON-RPC 2.0 stream (`--stdio`)",
     ),
+    route(
+        &["conversation", "orditela", "status"],
+        &["orditela", "status"],
+        "Inspect local Orditela runtime and persistent shim status",
+    ),
+    route(
+        &["conversation", "orditela", "dispatch"],
+        &["orditela", "dispatch"],
+        "Dispatch a supervised local task to Orditela",
+    ),
+    route(
+        &["conversation", "orditela", "task", "status"],
+        &["orditela", "task", "status"],
+        "Read local Orditela task snapshot",
+    ),
+    route(
+        &["conversation", "orditela", "task", "list"],
+        &["orditela", "task", "list"],
+        "List local Orditela tasks",
+    ),
+    route(
+        &["conversation", "orditela", "task", "events"],
+        &["orditela", "task", "events"],
+        "Poll bounded supervision events for a local Orditela task",
+    ),
+    route(
+        &["conversation", "orditela", "task", "wait"],
+        &["orditela", "task", "wait"],
+        "Wait for a local Orditela task to finish or yield",
+    ),
+    route(
+        &["conversation", "orditela", "task", "yield"],
+        &["orditela", "task", "yield"],
+        "Persist a durable yield checkpoint for a local Orditela task",
+    ),
+    route(
+        &["conversation", "orditela", "task", "resume"],
+        &["orditela", "task", "resume"],
+        "Resume a yielded local Orditela task",
+    ),
+    route(
+        &["conversation", "orditela", "task", "cancel"],
+        &["orditela", "task", "cancel"],
+        "Cancel a local Orditela task",
+    ),
+    route(
+        &["conversation", "orditela", "policy", "evaluate"],
+        &["orditela", "policy", "evaluate"],
+        "Evaluate a bounded GraphPolicy or WasmPolicy on local Orditela",
+    ),
+    route(
+        &["conversation", "orditela", "drain"],
+        &["orditela", "drain"],
+        "Gracefully drain the local persistent Orditela shim",
+    ),
 ];
 
 pub const fn descriptor() -> DomainDescriptor {
