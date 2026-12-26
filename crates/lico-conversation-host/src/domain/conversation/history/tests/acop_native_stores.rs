@@ -306,3 +306,232 @@ fn factory_retains_bounded_tail_with_distinct_structured_activity() {
     assert_ne!(msgs[397]["id"], msgs[398]["id"]);
     assert_ne!(msgs[398]["id"], msgs[399]["id"]);
 }
+
+#[test]
+fn devin_browse_keeps_agent_replies_and_recovers_text_behind_tool_activity() {
+    let home = temp_dir("devin-browse");
+    let cli = home.join(".local/share/devin/cli");
+    fs::create_dir_all(&cli).unwrap();
+    let (_, db) = devin_store(&cli);
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL; CREATE INDEX idx_sessions_hidden ON sessions(hidden);",
+    )
+    .unwrap();
+    for (id, head) in [("tool-tail", 10), ("reply-tail", 8)] {
+        session(&db, id, 1796726953, Some(head), false);
+        node(
+            &db,
+            id,
+            1,
+            None,
+            json!({"role":"user","content":"Original question"}),
+        );
+        for n in 2..=head {
+            let body = if n == 2 || id == "reply-tail" {
+                json!({"role":"assistant","content":"Progress"})
+            } else {
+                json!({"role":"tool","content":"Tool output"})
+            };
+            node(&db, id, n, Some(n - 1), body);
+        }
+    }
+    let params = json!({"agent":"devin","homeDir":home.as_ref(),"limit":2});
+    let listed = conversation_list(&params).unwrap();
+    let sessions = listed["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    for s in sessions {
+        assert_eq!(
+            OffsetDateTime::parse(s["updatedAt"].as_str().unwrap(), &Rfc3339)
+                .unwrap()
+                .unix_timestamp(),
+            1796726953
+        );
+        let messages = s["messages"].as_array().unwrap();
+        assert!(messages.len() <= 6);
+        assert!(messages.iter().any(|m| m["text"] == "Progress"));
+    }
+    let exact = conversation_list(
+        &json!({"agent":"devin","homeDir":home.as_ref(),"sessionId":"tool-tail"}),
+    )
+    .unwrap();
+    assert_eq!(exact["sessions"][0]["messageCount"], 10);
+}
+
+#[test]
+fn antigravity_browse_uses_both_stores_and_excludes_child_tasks() {
+    let home = temp_dir("antigravity-both");
+    let bridge = home.join(".gemini/antigravity");
+    let cli = home.join(".gemini/antigravity-cli");
+    for (root, id) in [
+        (&bridge, "parent-ag"),
+        (&bridge, "child-ag"),
+        (&cli, "session-cli"),
+    ] {
+        let dir = root.join("brain").join(id).join(".system_generated/logs");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("transcript.jsonl"), [
+            json!({"type":"USER_INPUT","step_index":0,"source":"USER_EXPLICIT","content":"Editor context\n<USER_REQUEST>Real prompt</USER_REQUEST>\nSession metadata","created_at":"2026-05-12T08:00:00Z"}),
+            json!({"type":"GENERIC","source":"MODEL","content":"unrelated command output"}),
+            json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"system only"}),
+            json!({"type":"PLANNER_RESPONSE","thinking":"not visible","tool_calls":[]}),
+            json!({"type":"PLANNER_RESPONSE","step_index":4,"source":"MODEL","content":"Visible answer","created_at":"2026-05-12T08:01:00Z"}),
+        ].map(|v|v.to_string()).join("\n")).unwrap();
+    }
+    let db = Connection::open(bridge.join("conversation_summaries.db")).unwrap();
+    db.execute_batch("CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY,title TEXT, preview TEXT, last_modified_time DATETIME, parent_conversation_id TEXT);
+        INSERT INTO conversation_summaries VALUES ('parent-ag','Transport audit','Preview','2026-05-12 08:03:00.217+00:00',NULL),
+          ('child-ag','','','2026-05-12 08:04:00+00:00','parent-ag');").unwrap();
+    let params = json!({"agent":"antigravity","homeDir":home.as_ref(),"limit":10,
+        "historyProjectionCacheRoot":home.join("projections")});
+    let listed = conversation_list(&params).unwrap();
+    let sessions = listed["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    for (id, title) in [
+        ("parent-ag", "Transport audit"),
+        ("session-cli", "Real prompt"),
+    ] {
+        let session = sessions
+            .iter()
+            .find(|s| s["nativeSessionId"] == id)
+            .unwrap();
+        assert_eq!(session["title"], title);
+        assert_eq!(session["createdAt"], "2026-05-12T08:00:00Z");
+        assert_eq!(
+            session["updatedAt"],
+            if id == "parent-ag" {
+                "2026-05-12T08:03:00Z"
+            } else {
+                "2026-05-12T08:01:00Z"
+            }
+        );
+        assert_eq!(session["messageCount"], 2);
+        assert_eq!(session["messages"][0]["text"], "Real prompt");
+        assert_eq!(session["messages"][1]["text"], "Visible answer");
+        let exact = conversation_list(
+            &json!({"agent":"antigravity","homeDir":home.as_ref(),"sessionId":id}),
+        )
+        .unwrap();
+        assert_eq!(exact["sources"]["filesSeen"], 1);
+        assert_eq!(exact["sessions"][0]["messages"], session["messages"]);
+    }
+    db.execute_batch(
+        "UPDATE conversation_summaries SET title='Second title',
+        last_modified_time='2026-05-12 09:00:00+00:00' WHERE conversation_id='parent-ag'",
+    )
+    .unwrap();
+    let (warm, counters) = catalog::conversation_list_from_catalog_inner(
+        HistoryAdapter::Antigravity,
+        "antigravity",
+        &params,
+        &HistoryScanConfig::from_params(&params),
+    );
+    assert_eq!(counters.cache_hits, 2);
+    let parent = warm["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["nativeSessionId"] == "parent-ag")
+        .unwrap();
+    assert_eq!(parent["title"], "Second title");
+    assert_eq!(parent["updatedAt"], "2026-05-12T09:00:00Z");
+    let roots = history_roots(HistoryAdapter::Antigravity, &params);
+    for id in ["gone", "../parent-ag"] {
+        let scan = HistoryScanConfig::from_params(&json!({"sessionId":id}));
+        let missing = discover_history_files(
+            HistoryAdapter::Antigravity,
+            &roots,
+            scan.discovery_options(),
+        );
+        assert!(missing.candidates.is_empty());
+        assert_eq!(missing.directory_entries_seen, 0);
+    }
+}
+
+#[test]
+fn copilot_opens_the_indexed_event_log_instead_of_an_empty_directory() {
+    let home = temp_dir("copilot-events");
+    let root = home.join(".copilot");
+    let state = root.join("session-state");
+    for id in ["missing", "available"] {
+        fs::create_dir_all(state.join(id)).unwrap();
+    }
+    let db = Connection::open(root.join("session-store.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE sessions(id TEXT PRIMARY KEY,summary TEXT,updated_at TEXT);
+        INSERT INTO sessions VALUES ('missing',NULL,'2026-06-14T02:00:00Z'),
+        ('available','Transport review','2026-06-13T02:00:00Z');",
+    )
+    .unwrap();
+    fs::write(
+        state.join("available/events.jsonl"),
+        [
+            json!({"type":"session.start","data":{"sessionId":"available"}}),
+            json!({"type":"user.message","data":{"content":"Hello"}}),
+            json!({"type":"assistant.message","data":{"content":"Ready"}}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n"),
+    )
+    .unwrap();
+    let listed =
+        conversation_list(&json!({"agent":"copilot","homeDir":home.as_ref(),"limit":1})).unwrap();
+    let s = &listed["sessions"][0];
+    assert_eq!(s["nativeSessionId"], "available");
+    assert_eq!(s["title"], "Transport review");
+    assert_eq!(s["messages"][1]["text"], "Ready");
+    let exact = conversation_list(
+        &json!({"agent":"copilot","homeDir":home.as_ref(),"sessionId":"available"}),
+    )
+    .unwrap();
+    assert_eq!(exact["sessions"][0]["messages"], s["messages"]);
+}
+
+#[test]
+fn oversized_native_logs_keep_bounded_head_and_tail_with_stable_message_ids() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    for (adapter, kind, relative, first, last) in [
+        (
+            HistoryAdapter::Antigravity,
+            "antigravity-cli",
+            "brain/large-session/.system_generated/logs/transcript.jsonl",
+            json!({"type":"USER_INPUT","content":"Opening question"}),
+            json!({"type":"PLANNER_RESPONSE","content":"Final reply"}),
+        ),
+        (
+            HistoryAdapter::Copilot,
+            "copilot-cli-session-store",
+            "session-state/large-session/events.jsonl",
+            json!({"type":"user.message","data":{"content":"Opening question"}}),
+            json!({"type":"assistant.message","data":{"content":"Final reply"}}),
+        ),
+    ] {
+        let home = temp_dir("sparse-native-log");
+        let path = home.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut log = fs::File::create(&path).unwrap();
+        writeln!(log, "{first}").unwrap();
+        log.seek(SeekFrom::Start(32 * 1024 * 1024)).unwrap();
+        writeln!(log, "\n{first}").unwrap();
+        log.seek(SeekFrom::Start(64 * 1024 * 1024)).unwrap();
+        write!(log, "\n{last}\n{{").unwrap();
+        drop(log);
+        let read = |params| {
+            parse_history_file(
+                adapter,
+                &path,
+                kind,
+                &fs::metadata(&path).unwrap(),
+                HistoryScanConfig::from_params(&params),
+            )
+            .remove(0)
+        };
+        let browse = read(json!({}));
+        let exact = read(json!({"sessionId":"large-session"}));
+        assert_eq!(browse["messages"], exact["messages"]);
+        assert_eq!(browse["messageCount"], 2);
+        assert_eq!(browse["title"], "Opening question");
+        assert_eq!(browse["messages"][1]["text"], "Final reply");
+        assert_eq!(browse["nativeSessionId"], "large-session");
+    }
+}

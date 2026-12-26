@@ -151,70 +151,127 @@ pub(super) fn push_delegated_transcript_units(
     }
 }
 
-/// Antigravity keeps one conversation per directory under
-/// `~/.gemini/antigravity/brain/<conversationId>/` and its readable transcript at
-/// `.system_generated/logs/transcript.jsonl`.
-///
-/// The same tree also holds the CLI's own rotating logs, crash reports, skill
-/// bundles, and knowledge files. Cataloguing files generically turned thousands
-/// of log lines into conversations and exhausted the discovery budget before any
-/// real conversation was reached, so the browse list held no Antigravity
-/// conversation at all and none of them had a project directory.
+// A brain directory can also belong to a delegated task. These have no
+// user prompt and must not displace parent conversations on the first page.
+const SUMMARY_SQL: &str = "SELECT substr(coalesce(nullif(trim(title), ''), preview), 1, 512),
+    last_modified_time, coalesce(parent_conversation_id, '') != ''
+    FROM conversation_summaries WHERE conversation_id = ?1";
+
+#[derive(Default)]
+struct BrainSummary {
+    title: Option<String>,
+    modified: Option<SystemTime>,
+    child: bool,
+}
+
+fn brain_summary(query: &mut rusqlite::Statement<'_>, id: &str) -> BrainSummary {
+    query
+        .query_row([id], |row| {
+            let title: Option<String> = row.get(0)?;
+            let modified: Option<String> = row.get(1)?;
+            Ok(BrainSummary {
+                title: title.as_deref().and_then(|s| {
+                    super::super::normalized_explicit_title(HistoryAdapter::Antigravity, s)
+                }),
+                modified: modified.and_then(|s| rfc3339_to_system_time(&s.replacen(' ', "T", 1))),
+                child: row.get(2)?,
+            })
+        })
+        .unwrap_or_default()
+}
+
+fn summary_db(root: &Path) -> Option<Connection> {
+    let path = root.join("conversation_summaries.db");
+    if !fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let db = open_read_only_connection(&path)?;
+    db.busy_timeout(std::time::Duration::ZERO).ok()?;
+    Some(db)
+}
+
 pub(super) fn antigravity_catalog(
     roots: &[HistoryRoot],
     cutoff: SystemTime,
     catalog: &mut SessionCatalog,
 ) {
     for root in roots {
-        if root.source_kind != "antigravity-bridge" {
-            // IDE state and CLI logs hold no conversation transcript.
+        if !matches!(
+            root.source_kind.as_str(),
+            "antigravity-bridge" | "antigravity-cli"
+        ) {
             continue;
         }
         let brain = root.path.join(ANTIGRAVITY_BRAIN_DIRECTORY);
         let Ok(entries) = fs::read_dir(&brain) else {
             continue;
         };
-        let trajectories = root.path.join(ANTIGRAVITY_TRAJECTORY_DIRECTORY);
-        let mut conversations = Vec::<PathBuf>::new();
+        let db = summary_db(&root.path);
+        let mut summaries = db.as_ref().and_then(|db| db.prepare(SUMMARY_SQL).ok());
         for entry in entries.flatten() {
             catalog.directory_entries_seen += 1;
-            let path = entry.path();
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                conversations.push(path);
-            }
-        }
-        conversations.sort();
-        for conversation in conversations {
-            let Some(conversation_id) = conversation
-                .file_name()
-                .and_then(|name| name.to_str())
-                .filter(|name| !name.is_empty())
-            else {
+            let Ok(id) = entry.file_name().into_string() else {
                 continue;
             };
-            let transcript = conversation.join(ANTIGRAVITY_TRANSCRIPT);
-            let Ok(metadata) = fs::metadata(&transcript) else {
+            let Some(transcript) = native_transcript_file(root, &id) else {
                 continue;
             };
             catalog.files_seen += 1;
-            let modified_at = metadata.modified().unwrap_or(UNIX_EPOCH);
-            if modified_at < cutoff {
+            let summary = summaries
+                .as_mut()
+                .map(|q| brain_summary(q, &id))
+                .unwrap_or_default();
+            if summary.child {
+                continue;
+            }
+            let updated = summary
+                .modified
+                .or_else(|| fs::metadata(&transcript).ok()?.modified().ok());
+            if updated.is_some_and(|time| time < cutoff) {
                 continue;
             }
             catalog.sessions.push(CatalogSession {
-                native_session_id: conversation_id.to_string(),
+                native_session_id: id,
                 source_path: transcript.clone(),
                 source_kind: root.source_kind.clone(),
-                title: None,
+                title: summary.title,
                 created_at: None,
-                updated_at: Some(modified_at),
-                working_directory: antigravity_trajectory_workspace(&trajectories, conversation_id),
+                updated_at: updated,
+                working_directory: None,
                 message_count: None,
                 model: None,
                 running: false,
                 hydrate: CatalogHydration::File(transcript),
             });
         }
+    }
+}
+
+/// Only a selected transcript needs its trajectory database. The summary
+/// index is optional, so an unindexed log retains its own title and times.
+pub(in crate::domain::conversation::history) fn antigravity_metadata(
+    transcript: &Path,
+    id: &str,
+    session: &mut Value,
+) {
+    let Some(root) = transcript.ancestors().nth(5) else {
+        return;
+    };
+    if let Some(db) = summary_db(root)
+        && let Ok(mut query) = db.prepare(SUMMARY_SQL)
+    {
+        let summary = brain_summary(&mut query, id);
+        if let Some(title) = summary.title {
+            session["title"] = json!(title);
+        }
+        if let Some(time) = summary.modified {
+            session["updatedAt"] = json!(system_time(time));
+        }
+    }
+    if let Some(workspace) =
+        antigravity_trajectory_workspace(&root.join(ANTIGRAVITY_TRAJECTORY_DIRECTORY), id)
+    {
+        session["workingDirectory"] = json!(workspace);
     }
 }
 
@@ -230,23 +287,23 @@ pub(super) fn antigravity_trajectory_workspace(
     conversation_id: &str,
 ) -> Option<String> {
     let database = trajectories.join(format!("{conversation_id}.db"));
-    if !database.is_file() {
+    if !fs::symlink_metadata(&database).ok()?.is_file() {
         return None;
     }
     let connection = open_read_only_connection(&database)?;
+    connection.busy_timeout(std::time::Duration::ZERO).ok()?;
     if !sqlite_table_exists(&connection, "trajectory_metadata_blob") {
         return None;
     }
     let mut statement = connection
-        .prepare("SELECT data FROM trajectory_metadata_blob LIMIT 4")
+        .prepare("SELECT substr(data, 1, ?1) FROM trajectory_metadata_blob LIMIT 4")
         .ok()?;
     let rows = statement
-        .query_map([], |row| row.get::<_, Vec<u8>>(0))
+        .query_map([MAX_ANTIGRAVITY_TRAJECTORY_METADATA_BYTES], |row| {
+            row.get::<_, Vec<u8>>(0)
+        })
         .ok()?;
     for record in rows.flatten() {
-        if record.len() > MAX_ANTIGRAVITY_TRAJECTORY_METADATA_BYTES {
-            continue;
-        }
         if let Some(workspace) = first_file_uri_workspace(&record) {
             return Some(workspace);
         }

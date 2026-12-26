@@ -1,5 +1,51 @@
 use super::*;
 
+// The native schema also indexes hidden. With a bare hidden = 0 SQLite
+// chooses that index and sorts every visible session before applying LIMIT.
+// Unary + disqualifies just that predicate as an index constraint, leaving
+// the activity index to serve the newest rows in order.
+const DEVIN_RECENT_SQL: &str =
+    "SELECT id, working_directory, model, created_at, last_activity_at, title
+     FROM sessions WHERE +hidden = 0 ORDER BY last_activity_at DESC LIMIT ?1";
+
+pub(in crate::domain::conversation::history) fn devin_recent(
+    path: &Path,
+    limit: usize,
+) -> rusqlite::Result<Vec<acop_devin::DevinSessionSummary>> {
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(std::time::Duration::from_millis(250))?;
+    db.prepare(DEVIN_RECENT_SQL)?
+        .query_map([limit], |row| {
+            Ok(acop_devin::DevinSessionSummary {
+                id: row.get(0)?,
+                working_directory: row.get(1)?,
+                model: row.get(2)?,
+                created_at: row.get(3)?,
+                last_activity_at: row.get(4)?,
+                title: row.get(5)?,
+            })
+        })?
+        .collect()
+}
+
+#[test]
+fn devin_recent_stops_in_activity_order_without_sorting_visible_rows() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE sessions(id TEXT PRIMARY KEY, working_directory, model, created_at, last_activity_at, title, hidden INTEGER);
+        CREATE INDEX idx_sessions_hidden ON sessions(hidden);
+        CREATE INDEX idx_sessions_activity ON sessions(last_activity_at DESC);").unwrap();
+    let mut plan = db
+        .prepare(&format!("EXPLAIN QUERY PLAN {DEVIN_RECENT_SQL}"))
+        .unwrap();
+    let details = plan
+        .query_map([100], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(details.len(), 1, "{details:?}");
+    assert!(details[0].contains("idx_sessions_activity"), "{details:?}");
+}
+
 /// Devin's catalog is one indexed metadata read over `sessions`: the store
 /// can reach tens of gigabytes, so listing never touches `message_nodes`.
 /// Rows arrive already ordered by `idx_sessions_activity`; message content is
@@ -10,7 +56,7 @@ pub(super) fn devin_catalog(roots: &[HistoryRoot], catalog: &mut SessionCatalog)
             continue;
         }
         let db_path = root.path.join("sessions.db");
-        match acop_devin::list_session_summaries(&db_path, Some(100)) {
+        match devin_recent(&db_path, 100) {
             Ok(summaries) => {
                 catalog.files_seen += 1;
                 catalog.sessions.extend(summaries.into_iter().map(|s| {
@@ -594,7 +640,7 @@ pub(super) fn copilot_sqlite_catalog(
     if !db_path.is_file() {
         return;
     }
-    match read_copilot_sessions(&db_path, session_state_dir, cutoff) {
+    match read_copilot_sessions(&db_path, root, cutoff) {
         Ok(entries) => {
             catalog.files_seen += 1;
             catalog.sessions.extend(entries);
@@ -605,7 +651,7 @@ pub(super) fn copilot_sqlite_catalog(
 
 pub(super) fn read_copilot_sessions(
     db_path: &Path,
-    session_state_dir: &Path,
+    root: &HistoryRoot,
     cutoff: SystemTime,
 ) -> std::result::Result<Vec<CatalogSession>, Value> {
     let fail = |reason: &str| json!({"path": db_path.to_string_lossy(), "reason": reason});
@@ -655,16 +701,15 @@ pub(super) fn read_copilot_sessions(
             row.map_err(|_| fail("copilot_state_read_failed"))?;
         // The store can hold sessions whose on-disk state is gone (for example
         // remote sessions); only locally resumable sessions are listed.
-        let state_dir = session_state_dir.join(&id);
-        if !state_dir.is_dir() {
+        let Some(events) = native_transcript_file(root, &id) else {
             continue;
-        }
+        };
         let title = summary
             .filter(|value| !value.trim().is_empty())
-            .or_else(|| workspace_yaml_title(&state_dir.join("workspace.yaml")));
+            .or_else(|| workspace_yaml_title(&events.with_file_name("workspace.yaml")));
         entries.push(CatalogSession {
             native_session_id: id,
-            source_path: state_dir,
+            source_path: events.clone(),
             source_kind: "copilot-cli-session-store".to_string(),
             title,
             created_at: created_at.as_deref().and_then(rfc3339_to_system_time),
@@ -673,7 +718,7 @@ pub(super) fn read_copilot_sessions(
             message_count: None,
             model: None,
             running: false,
-            hydrate: CatalogHydration::None,
+            hydrate: CatalogHydration::File(events),
         });
     }
     Ok(entries)

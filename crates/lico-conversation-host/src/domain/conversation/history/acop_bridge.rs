@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 
-const MAX_MATERIALIZED_MESSAGES: usize = 400;
+pub(super) const MAX_MATERIALIZED_MESSAGES: usize = 400;
 const DEVIN_BROWSE_PREVIEW_NODES: usize = 6;
 const DEVIN_RECENT_SESSIONS: usize = 10;
 
@@ -61,6 +61,11 @@ pub(crate) fn sessions_from_store(
     metadata: &fs::Metadata,
     scan_config: &HistoryScanConfig,
 ) -> Vec<Value> {
+    if let Some(sessions) =
+        super::native_transcript::read(adapter, path, source_kind, metadata, scan_config)
+    {
+        return sessions;
+    }
     let scope = scan_config.shared_store_session_scope();
     if adapter == HistoryAdapter::Hermes
         && path
@@ -82,7 +87,7 @@ pub(crate) fn sessions_from_store(
         // database just to find that row, nor walk the branch beyond the cap.
         let ids = match scope {
             Some(ids) => ids.into_iter().collect(),
-            None => acop_devin::list_session_summaries(path, Some(DEVIN_RECENT_SESSIONS))
+            None => super::catalog::devin_recent(path, DEVIN_RECENT_SESSIONS)
                 .unwrap_or_default()
                 .into_iter()
                 .map(|summary| summary.id)
@@ -96,7 +101,21 @@ pub(crate) fn sessions_from_store(
         return ids
             .into_iter()
             .filter_map(|id| {
-                let decoded = acop_devin::decode_session_bounded(path, &id, Some(cap)).ok()??;
+                let mut decoded =
+                    acop_devin::decode_session_bounded(path, &id, Some(cap)).ok()??;
+                // A run of tool nodes can hide the latest reply. Only widen
+                // this branch when the cheap preview has no conversation text.
+                if cap == DEVIN_BROWSE_PREVIEW_NODES
+                    && decoded.line_count > cap
+                    && !decoded
+                        .conversation
+                        .records
+                        .iter()
+                        .any(|r| matches!(r.body, Body::User { .. } | Body::Assistant { .. }))
+                    && let Ok(Some(wider)) = acop_devin::decode_session_bounded(path, &id, Some(32))
+                {
+                    decoded = wider;
+                }
                 project_session(
                     adapter,
                     path,
@@ -579,7 +598,13 @@ fn project_session(
                 }
             }
             if messages.len() > cap {
-                messages.pop_front();
+                // Keep the last thread message in a tool-heavy Devin
+                // preview. Exact pages retain chronological, contiguous tails.
+                let keep_first = adapter == HistoryAdapter::Devin
+                    && cap == DEVIN_BROWSE_PREVIEW_NODES
+                    && messages[0]["layer"] == "thread"
+                    && !messages.iter().skip(1).any(|m| m["layer"] == "thread");
+                messages.remove(usize::from(keep_first));
                 discarded += 1;
                 last_message = last_message.and_then(|i| i.checked_sub(1));
             }

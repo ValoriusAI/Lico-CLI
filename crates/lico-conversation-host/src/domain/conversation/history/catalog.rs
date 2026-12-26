@@ -53,7 +53,7 @@ fn archived_native_sessions(agent_id: &str) -> std::collections::BTreeSet<String
 use super::{CONVERSATION_SCHEMA_VERSION, HistoryScanConfig, finalize_history_sessions};
 use crate::domain::conversation::adapter_dispatch::parse_history_file;
 use crate::domain::conversation::history_discovery::{
-    HistoryDiscoveryOptions, HistoryFileCandidate, discover_history_files,
+    HistoryDiscoveryOptions, HistoryFileCandidate, discover_history_files, native_transcript_file,
 };
 use crate::domain::conversation::source_catalog::{HistoryAdapter, HistoryRoot, history_roots};
 
@@ -448,7 +448,6 @@ impl Default for DelegatedTranscriptUnit {
 
 const ANTIGRAVITY_BRAIN_DIRECTORY: &str = "brain";
 const ANTIGRAVITY_TRAJECTORY_DIRECTORY: &str = "conversations";
-const ANTIGRAVITY_TRANSCRIPT: &str = ".system_generated/logs/transcript.jsonl";
 /// The trajectory metadata record is a small protobuf; a conversation that grew
 /// a large one is not describing a project directory.
 const MAX_ANTIGRAVITY_TRAJECTORY_METADATA_BYTES: usize = 64 * 1024;
@@ -841,10 +840,12 @@ use codex_index::{
 #[path = "catalog_sqlite_indexes.rs"]
 mod sqlite_indexes;
 pub(crate) use sqlite_indexes::apply_openagent_parent_lineage;
+pub(super) use sqlite_indexes::devin_recent;
 use sqlite_indexes::{copilot_catalog, devin_catalog, hermes_catalog, read_openagent_sessions};
 
 #[path = "catalog_transcript_indexes.rs"]
 mod transcript_indexes;
+pub(super) use transcript_indexes::antigravity_metadata;
 use transcript_indexes::{antigravity_catalog, claude_catalog, kimi_code_catalog};
 
 #[cfg(test)]

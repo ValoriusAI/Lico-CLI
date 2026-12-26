@@ -141,7 +141,21 @@ pub(super) fn history_message_is_user_authored(message: &Value) -> bool {
 }
 
 pub(super) fn history_session_has_user_authored_message(session: &Value) -> bool {
-    if session.get("adapterId").and_then(Value::as_str) == Some("copilot") {
+    if session["adapterId"] == "antigravity"
+        && matches!(
+            session["sourceKind"].as_str(),
+            Some("antigravity-bridge" | "antigravity-cli")
+        )
+        && history_session_has_real_conversation(session)
+    {
+        return true;
+    }
+    // A visible Devin session is selected by its native database row.
+    // The bounded active branch can end hundreds of nodes after the user.
+    if matches!(
+        session.get("adapterId").and_then(Value::as_str),
+        Some("copilot" | "devin")
+    ) {
         return true;
     }
     session

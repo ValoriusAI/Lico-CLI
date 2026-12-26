@@ -35,12 +35,12 @@ pub(super) fn strip_system_messages(text: &str) -> String {
         .filter(|paragraph| !system_boilerplate_text(paragraph))
         .collect::<Vec<_>>()
         .join("\n\n");
-    let without_lines = without_paragraphs
+    // Keep USER_REQUEST boundaries until extract_user_request selects their contents.
+    without_paragraphs
         .lines()
         .filter(|line| !system_boilerplate_text(line))
         .collect::<Vec<_>>()
-        .join("\n");
-    strip_protocol_tags(&without_lines)
+        .join("\n")
 }
 
 pub(super) fn strip_protocol_tags(text: &str) -> String {

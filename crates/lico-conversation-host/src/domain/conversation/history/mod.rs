@@ -58,6 +58,7 @@ pub(crate) mod grok_command_code;
 mod kimi;
 mod lico_agent;
 mod message_projection;
+mod native_transcript;
 mod pi;
 pub(crate) mod prism;
 mod project_workspace;

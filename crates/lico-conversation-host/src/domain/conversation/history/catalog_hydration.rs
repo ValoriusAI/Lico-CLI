@@ -107,6 +107,11 @@ pub(super) fn hydrate_catalog_page(
                 continue;
             };
             let mut session = session.clone();
+            // Summary and workspace state change independently of the log.
+            // Overlay them after the transcript cache, including on warm reads.
+            if adapter == HistoryAdapter::Antigravity {
+                antigravity_metadata(unit_path, wanted, &mut session);
+            }
             if let Some(object) = session.as_object_mut() {
                 // Native catalog metadata wins over content-derived projection.
                 if let Some(title) = page[*index]

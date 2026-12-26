@@ -49,12 +49,80 @@ enum HistoryWalkItem {
     },
 }
 
+fn single_component(id: &str) -> bool {
+    !id.is_empty() && id != "." && id != ".." && !id.contains(['/', '\\', ':'])
+}
+
+/// Native directory identities come from an index or an RPC parameter.
+/// Admit one component only and never follow a symlink below the store.
+pub(super) fn native_transcript_file(root: &HistoryRoot, id: &str) -> Option<PathBuf> {
+    if !single_component(id) {
+        return None;
+    }
+    let parts: &[&str] = match root.source_kind.as_str() {
+        "antigravity-bridge" | "antigravity-cli" => {
+            &["brain", id, ".system_generated", "logs", "transcript.jsonl"]
+        }
+        "copilot-cli-session-store" => &[id, "events.jsonl"],
+        _ => return None,
+    };
+    let mut path = root.path.clone();
+    for component in parts {
+        if !fs::symlink_metadata(&path).ok()?.is_dir() {
+            return None;
+        }
+        path.push(component);
+    }
+    fs::symlink_metadata(&path).ok()?.is_file().then_some(path)
+}
+
 pub(crate) fn discover_history_files(
     adapter: HistoryAdapter,
     roots: &[HistoryRoot],
     options: HistoryDiscoveryOptions,
 ) -> HistoryDiscovery {
     let mut discovery = HistoryDiscovery::default();
+    // Opening a transcript should not enumerate every IDE workspace, log,
+    // trajectory database and sibling session. Let the normal file admission
+    // checks below process only the native locators if we have them.
+    let directed;
+    let roots = if matches!(
+        adapter,
+        HistoryAdapter::Antigravity | HistoryAdapter::Copilot
+    ) && let [id] = options.exact_session_ids.as_slice()
+        && !roots.iter().any(|root| root.explicitly_selected)
+    {
+        directed = roots
+            .iter()
+            .filter_map(|root| {
+                let path = native_transcript_file(root, id).or_else(|| {
+                    // CLI imports and older Copilot releases use a flat JSONL.
+                    if !matches!(
+                        root.source_kind.as_str(),
+                        "antigravity-cli" | "copilot-cli-session-store"
+                    ) || !single_component(id)
+                        || !fs::symlink_metadata(&root.path).ok()?.is_dir()
+                    {
+                        return None;
+                    }
+                    let flat = root.path.join(format!("{id}.jsonl"));
+                    fs::symlink_metadata(&flat).ok()?.is_file().then_some(flat)
+                })?;
+                Some(HistoryRoot {
+                    path,
+                    ..root.clone()
+                })
+            })
+            .collect::<Vec<_>>();
+        if directed.is_empty() && adapter == HistoryAdapter::Copilot {
+            // VS Code chat sessions can also be addressed by an embedded id.
+            roots
+        } else {
+            &directed
+        }
+    } else {
+        roots
+    };
     let mut pending = roots
         .iter()
         // Kilo's dedicated database and legacy session roots support exact
