@@ -29,7 +29,7 @@ fn packaged_cli_accepts_produced_manifest_and_rejects_tampering() -> Result<()> 
             .write_all(&STANDARD.decode(signers["keys"][id]["seedBase64"].as_str().unwrap())?)?;
         seeds.push(path);
     }
-    let cli = format!("licoup{}", std::env::consts::EXE_SUFFIX);
+    let cli = format!("lico{}", std::env::consts::EXE_SUFFIX);
     let packed = Command::new("node")
         .current_dir(&repo)
         .args(["tools/scripts/package-cli-release.mjs", "--binary"])
@@ -93,7 +93,7 @@ fn check_desktop_fixture(root: &Path, verifier: &Path, signers: &Value, track: &
     let run_root = root.join(track);
     let contents = run_root.join("Fixture.app/Contents");
     fs::create_dir_all(contents.join("MacOS"))?;
-    let cli = contents.join("MacOS/licoup");
+    let cli = contents.join("MacOS/lico");
     fs::copy(verifier, &cli)?;
     fs::write(
         contents.join("Info.plist"),
@@ -104,7 +104,7 @@ fn check_desktop_fixture(root: &Path, verifier: &Path, signers: &Value, track: &
     let path = run_root.join("manifest.json");
     let digest = |c: char| format!("sha256:{}", c.to_string().repeat(64));
     let mut doc = json!({
-        "schemaVersion": licoup::domain::client_update::CLIENT_UPDATE_MANIFEST_SCHEMA,
+        "schemaVersion": lico::domain::client_update::CLIENT_UPDATE_MANIFEST_SCHEMA,
         "releaseTrack":track,"releaseTrackPolicy":{"offlineRootKeyId":signers["offlineRootKeyId"],"onlineSigningKeyId":signers["onlineSigningKeyId"]},
         "releases":[{"version":if track=="stable" {"1.1.0"} else {"1.1.0-rc.1"},"minimumSupportedVersion":"1.0.0",
             "classification":"optional","releaseNotesUrl":"https://updates.invalid/notes","migrationNotes":[],"migrationFrontier":{"domains":[]},
