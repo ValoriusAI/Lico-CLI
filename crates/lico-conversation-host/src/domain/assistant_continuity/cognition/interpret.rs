@@ -216,9 +216,17 @@ pub(crate) fn proposal_from_turn_output(
     if let Some(value) = parsed {
         let candidate = value
             .get("interpretationProposal")
+            .or_else(|| value.get("intent"))
             .cloned()
             .unwrap_or(value);
-        if let Ok(proposal) = serde_json::from_value::<ContinuityInterpretationProposal>(candidate)
+        let decoded = serde_json::from_value::<ContinuityInterpretationProposal>(candidate.clone())
+            .ok()
+            .or_else(|| {
+                lico_conversation::continuity::turn_response::decode_compact_proposal_value(
+                    &candidate,
+                )
+            });
+        if let Some(proposal) = decoded
             && !proposal
                 .uncertainty_reasons
                 .iter()

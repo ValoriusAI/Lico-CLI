@@ -183,7 +183,11 @@ mod unix_impl {
     #[derive(Clone, Debug, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct OrditelaPolicyRequest {
-        #[serde(default)]
+        #[serde(
+            default,
+            alias = "graph",
+            deserialize_with = "deserialize_opt_string_or_json"
+        )]
         pub graph_json: Option<String>,
         #[serde(default)]
         pub wasm_b64: Option<String>,
@@ -193,6 +197,22 @@ mod unix_impl {
         pub max_fuel: Option<u64>,
         #[serde(default)]
         pub max_memory_bytes: Option<usize>,
+    }
+
+    fn deserialize_opt_string_or_json<'de, D>(
+        deserializer: D,
+    ) -> std::result::Result<Option<String>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+        match value {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::String(s)) => Ok(Some(s)),
+            Some(other) => serde_json::to_string(&other)
+                .map(Some)
+                .map_err(serde::de::Error::custom),
+        }
     }
 
     /// Result of deterministic bounded policy evaluation.

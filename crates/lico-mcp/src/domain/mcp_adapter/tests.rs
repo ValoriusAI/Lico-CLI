@@ -43,6 +43,22 @@ fn preview_binds_exact_scope_without_transferring() {
     assert_eq!(preview["requiresDirectUserConfirmation"], true);
     assert_eq!(preview["oneShot"], true);
     assert_eq!(preview["approvalDigest"].as_str().unwrap().len(), 64);
+
+    // P1-14: native JSON object `message` and omitted `protocolVersion` produce the same digest.
+    let compact = json!({
+        "direction": "request",
+        "destination": "https://example.invalid/mcp",
+        "purpose": "invoke an explicitly selected tool",
+        "message": {
+            "jsonrpc": "2.0",
+            "id": "req-1",
+            "method": "tools/call",
+            "params": {"name": "selected", "arguments": {}}
+        },
+        "requestOrigin": "direct-user"
+    });
+    let compact_preview = preview_http_transfer(&compact, &MemoryPlanStore::default()).unwrap();
+    assert_eq!(compact_preview["approvalDigest"], preview["approvalDigest"]);
 }
 
 #[test]

@@ -52,6 +52,7 @@ pub enum Operation {
     SubagentDelegate,
     SubagentContinue,
     SubagentCancel,
+    RoomVerb(RoomVerbKind),
     Room(crate::room::RoomOperation),
     ConversationList,
     ConversationGet,
@@ -81,6 +82,7 @@ impl Operation {
             Self::SubagentDelegate => "subagent.delegate",
             Self::SubagentContinue => "subagent.continue",
             Self::SubagentCancel => "subagent.cancel",
+            Self::RoomVerb(verb) => verb.action(),
             Self::Room(operation) => operation.capability().action,
             Self::ConversationList => "conversation.list",
             Self::ConversationGet => "conversation.get",
@@ -105,6 +107,9 @@ impl Operation {
     pub const fn produces_effect(self) -> bool {
         if let Self::Room(operation) = self {
             return operation.capability().effect;
+        }
+        if let Self::RoomVerb(verb) = self {
+            return verb.produces_effect();
         }
         matches!(
             self,
@@ -148,6 +153,31 @@ pub enum AssistantCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         decision: Option<CallbackDecision>,
     },
+    /// Compact callback control addressing an existing run by `run_id`.
+    /// When `decision` omits `state_id`/`state_visit`, the runtime resolves
+    /// the unambiguous waiting callback state from the stored run.
+    WorkflowControl {
+        run_id: String,
+        decision: CallbackDecision,
+    },
+    /// Compact workflow preset (`"single-worker"` or `"implement-verify"`)
+    /// expanded into a validated assistant-temporary workflow graph by the
+    /// runtime so agents do not have to hand-craft full DAG JSON.
+    WorkflowPreset {
+        conversation_id: String,
+        membership_id: String,
+        preset: String,
+        agent: String,
+        task: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verifier: Option<String>,
+        #[serde(default)]
+        filters: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
+    },
     WorkflowInspect {
         run_id: String,
     },
@@ -164,7 +194,9 @@ impl AssistantCommand {
     pub const fn operation(&self) -> Operation {
         match self {
             Self::Profiles { .. } => Operation::AssistantProfiles,
-            Self::WorkflowExecute { .. } => Operation::WorkflowExecute,
+            Self::WorkflowExecute { .. }
+            | Self::WorkflowControl { .. }
+            | Self::WorkflowPreset { .. } => Operation::WorkflowExecute,
             Self::WorkflowInspect { .. } => Operation::WorkflowInspect,
             Self::WorkflowCancel { .. } => Operation::WorkflowCancel,
         }
@@ -194,6 +226,35 @@ impl AssistantCommand {
                 }
                 Ok(())
             }
+            Self::WorkflowControl { run_id, decision } => {
+                stable_id("run_id", run_id)?;
+                decision.validate()
+            }
+            Self::WorkflowPreset {
+                conversation_id,
+                membership_id,
+                preset,
+                agent,
+                task,
+                verifier,
+                idempotency_key,
+                ..
+            } => {
+                stable_id("conversation_id", conversation_id)?;
+                stable_id("membership_id", membership_id)?;
+                if !matches!(preset.as_str(), "single-worker" | "implement-verify") {
+                    return Err(ApplicationFailure::invalid_request("preset"));
+                }
+                provider("agent", agent)?;
+                bounded_non_empty("task", task, MAX_PROMPT_BYTES)?;
+                if let Some(verifier) = verifier {
+                    provider("verifier", verifier)?;
+                }
+                if let Some(key) = idempotency_key {
+                    stable_id("idempotency_key", key)?;
+                }
+                Ok(())
+            }
             Self::WorkflowInspect { run_id } | Self::WorkflowCancel { run_id } => {
                 stable_id("run_id", run_id)
             }
@@ -206,9 +267,20 @@ impl AssistantCommand {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CallbackDecision {
-    Advance { state_id: String, state_visit: u64 },
-    Return { state_id: String, state_visit: u64 },
-    Terminate,
+    Advance {
+        state_id: String,
+        state_visit: u64,
+    },
+    Return {
+        state_id: String,
+        state_visit: u64,
+    },
+    Terminate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state_visit: Option<u64>,
+    },
 }
 
 impl CallbackDecision {
@@ -216,7 +288,7 @@ impl CallbackDecision {
         match self {
             Self::Advance { .. } => "advance",
             Self::Return { .. } => "return",
-            Self::Terminate => "terminate",
+            Self::Terminate { .. } => "terminate",
         }
     }
 
@@ -236,8 +308,53 @@ impl CallbackDecision {
                 }
                 Ok(())
             }
-            Self::Terminate => Ok(()),
+            Self::Terminate {
+                state_id: Some(state_id),
+                state_visit: Some(state_visit),
+            } => {
+                stable_id("callback_state_id", state_id)?;
+                if *state_visit == 0 {
+                    return Err(ApplicationFailure::invalid_request("callback_state_visit"));
+                }
+                Ok(())
+            }
+            Self::Terminate {
+                state_id: None,
+                state_visit: None,
+            } => Ok(()),
+            Self::Terminate { .. } => Err(ApplicationFailure::invalid_request("callback_state_id")),
         }
+    }
+}
+
+/// Caller-bound room verb operations advertised in the native subagent catalog.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RoomVerbKind {
+    Tail,
+    Say,
+    Board,
+}
+
+impl RoomVerbKind {
+    pub const fn action(self) -> &'static str {
+        match self {
+            Self::Tail => "room.tail",
+            Self::Say => "room.say",
+            Self::Board => "room.board",
+        }
+    }
+
+    pub const fn tool_name(self) -> &'static str {
+        match self {
+            Self::Tail => "lico_tail",
+            Self::Say => "lico_say",
+            Self::Board => "lico_board",
+        }
+    }
+
+    pub const fn produces_effect(self) -> bool {
+        matches!(self, Self::Say | Self::Board)
     }
 }
 
@@ -245,6 +362,10 @@ impl CallbackDecision {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "command", rename_all = "kebab-case")]
 pub enum SubagentCommand {
+    RoomVerb {
+        verb: RoomVerbKind,
+        arguments: serde_json::Map<String, Value>,
+    },
     Room {
         operation: crate::room::RoomOperation,
         arguments: serde_json::Map<String, Value>,
@@ -266,6 +387,7 @@ impl SubagentCommand {
     pub const fn operation(&self) -> Operation {
         match self {
             Self::List => Operation::SubagentsList,
+            Self::RoomVerb { verb, .. } => Operation::RoomVerb(*verb),
             Self::Room { operation, .. } => Operation::Room(*operation),
             Self::Probe { .. } => Operation::SubagentProbe,
             Self::Delegate(_) => Operation::SubagentDelegate,
@@ -277,6 +399,16 @@ impl SubagentCommand {
     pub fn validate(&self) -> Result<(), ApplicationFailure> {
         match self {
             Self::List => Ok(()),
+            Self::RoomVerb { arguments, .. } => {
+                if arguments
+                    .get("room")
+                    .and_then(Value::as_str)
+                    .is_some_and(|room| room.trim().is_empty() || room.contains('\0'))
+                {
+                    return Err(ApplicationFailure::invalid_request("room"));
+                }
+                Ok(())
+            }
             Self::Room {
                 operation,
                 arguments,
@@ -832,8 +964,12 @@ impl ApplicationCommand {
                 }
                 | AssistantCommand::WorkflowExecute {
                     conversation_id, ..
+                }
+                | AssistantCommand::WorkflowPreset {
+                    conversation_id, ..
                 } => Some(conversation_id.as_str()),
-                AssistantCommand::WorkflowInspect { .. }
+                AssistantCommand::WorkflowControl { .. }
+                | AssistantCommand::WorkflowInspect { .. }
                 | AssistantCommand::WorkflowCancel { .. } => None,
             },
             // A dispatch addresses a conversation: a membership claim supplies
@@ -841,6 +977,9 @@ impl ApplicationCommand {
             // names one. Either way the facade binds it before verification.
             Self::Subagent(command) => match command {
                 SubagentCommand::List | SubagentCommand::Probe { .. } => None,
+                SubagentCommand::RoomVerb { arguments, .. } => {
+                    arguments.get("room").and_then(Value::as_str)
+                }
                 SubagentCommand::Room { arguments, .. } => {
                     arguments.get("conversationId").and_then(Value::as_str)
                 }

@@ -277,15 +277,52 @@ impl ConversationHostPort for NativeConversationHost {
         request["action"] = json!(action);
         match action {
             "strategy.assistant.workflow.execute" => {
+                // Compact callback control resolves conversation/membership from the stored run.
+                if arguments.contains_key("runId") && !arguments.contains_key("workflow") {
+                    let inspect = crate::platform::conversation_host_client::execute_read_only(
+                        "strategy.execute",
+                        &json!({
+                            "action": "strategy.assistant.workflow.inspect",
+                            "runId": arguments["runId"],
+                        }),
+                    )
+                    .map_err(|_| retryable("assistant_workflow_unavailable", "workflow/inspect"))?;
+                    let conversation_id = inspect
+                        .get("conversationId")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            permanent("assistant_workflow_not_authorized", "workflow/execute")
+                        })?;
+                    let membership_id = inspect
+                        .get("assistantMembershipId")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            permanent("assistant_workflow_not_authorized", "workflow/execute")
+                        })?;
+                    self.verified_assistant(caller, conversation_id, Some(membership_id))?;
+                    request["selectionPolicyRevision"] = json!(
+                        crate::domain::client_conversation::selection_policy::current_binding()
+                            .revision_name()
+                    );
+                    return crate::platform::conversation_host_client::execute_existing(
+                        "strategy.execute",
+                        &request,
+                    )
+                    .map_err(|_| retryable("assistant_workflow_unavailable", "workflow/execute"));
+                }
                 let conversation_id = arguments
                     .get("conversationId")
                     .and_then(Value::as_str)
+                    .or(caller.conversation_id.as_deref())
                     .ok_or_else(|| permanent("invalid_request", "schema/validate"))?;
                 let membership_id = arguments
                     .get("membershipId")
                     .and_then(Value::as_str)
+                    .or(caller.membership_id.as_deref())
                     .ok_or_else(|| permanent("invalid_request", "schema/validate"))?;
                 self.verified_assistant(caller, conversation_id, Some(membership_id))?;
+                request["conversationId"] = json!(conversation_id);
+                request["membershipId"] = json!(membership_id);
                 // Capture the selection-policy revision here, at admission, the
                 // same way `route_receipt`/`route_receipt_under` in
                 // `domain::client_conversation::service` capture the binding the

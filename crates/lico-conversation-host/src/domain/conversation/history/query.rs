@@ -573,14 +573,56 @@ pub fn conversation_stream(params: &Value) -> Result<()> {
     crate::domain::conversation::streaming::conversation_stream(params)
 }
 
-pub fn conversation_append(_params: &Value) -> Result<Value> {
+pub fn conversation_append(params: &Value) -> Result<Value> {
+    let room = text_param(params, &["room", "conversationId", "sessionId"]);
+    let text = text_param(params, &["message", "text"]);
+    if let (Some(room), Some(message)) = (room, text) {
+        let mut payload = serde_json::json!({
+            "action": "room.say",
+            "room": room,
+            "message": message,
+        });
+        if let Some(author) = text_param(params, &["authorMembershipId"]) {
+            payload["authorMembershipId"] = Value::String(author.to_owned());
+        }
+        return crate::platform::conversation_host_client::execute_existing(
+            "conversation.execute",
+            &payload,
+        )
+        .map_err(|err| {
+            anyhow!(
+                "conversation_append_failed: {err}; for canonical rooms use `lico say --room {room} \"<text>\"` (native agent history is read-only)"
+            )
+        });
+    }
     Err(anyhow!(
-        "native agent history is read-only; LicoUp does not create synthetic history entries"
+        "native agent history is read-only; to post to a canonical Lico room use `lico say --room <conversationId> \"<text>\"` or pass `{{\"room\":\"<id>\",\"text\":\"<msg>\"}}`"
     ))
 }
 
-pub fn conversation_delete(_params: &Value) -> Result<Value> {
+pub fn conversation_delete(params: &Value) -> Result<Value> {
+    let conversation_id = text_param(params, &["conversationId", "room", "sessionId"]);
+    let event_id = text_param(params, &["eventId"]);
+    if let (Some(conversation_id), Some(event_id)) = (conversation_id, event_id) {
+        let mut payload = serde_json::json!({
+            "action": "conversation.message.delete",
+            "conversationId": conversation_id,
+            "eventId": event_id,
+        });
+        if let Some(owner) = text_param(params, &["ownerMembershipId"]) {
+            payload["ownerMembershipId"] = Value::String(owner.to_owned());
+        }
+        return crate::platform::conversation_host_client::execute_existing(
+            "conversation.execute",
+            &payload,
+        )
+        .map_err(|err| {
+            anyhow!(
+                "conversation_delete_failed: {err}; for canonical rooms use `conversation.message.delete` with `conversationId`, `eventId`, and `ownerMembershipId` (source-agent history is read-only)"
+            )
+        });
+    }
     Err(anyhow!(
-        "native agent history is read-only; LicoUp does not delete source-agent history"
+        "native agent history is read-only; to delete a canonical room message use `conversation.message.delete` with `conversationId`, `eventId`, and `ownerMembershipId`"
     ))
 }

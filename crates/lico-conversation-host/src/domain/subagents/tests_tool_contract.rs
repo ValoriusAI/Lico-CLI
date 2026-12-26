@@ -57,14 +57,21 @@ fn validation_is_closed_and_bounds_effect_arguments() {
         .as_object()
         .unwrap()
     ));
-    assert!(validate_tool_arguments(
-        "lico_subagent_delegate",
-        json!({
-            "prompt": "bounded task",
-        })
-        .as_object()
-        .unwrap()
-    ));
+    assert!(
+        !validate_tool_arguments(
+            "lico_subagent_delegate",
+            json!({
+                "prompt": "bounded task",
+            })
+            .as_object()
+            .unwrap()
+        ),
+        "delegate without membershipId or agent must fail schema validation"
+    );
+    assert!(
+        !validate_tool_arguments("lico_subagent_cancel", json!({}).as_object().unwrap()),
+        "cancel without membershipId or agent must fail schema validation"
+    );
     assert!(validate_tool_arguments(
         "lico_subagent_cancel",
         json!({
@@ -76,10 +83,30 @@ fn validation_is_closed_and_bounds_effect_arguments() {
     assert!(validate_tool_arguments(
         "lico_subagent_delegate",
         json!({
+            "agent": "codex",
             "prompt": "bounded task",
             "timeoutMs": 0,
             "timeoutUnbounded": true,
             "taskType": "frontend",
+        })
+        .as_object()
+        .unwrap()
+    ));
+    assert!(validate_tool_arguments(
+        "lico_assistant_workflow_execute",
+        json!({
+            "runId": "run:one",
+            "decision": "terminate",
+        })
+        .as_object()
+        .unwrap()
+    ));
+    assert!(validate_tool_arguments(
+        "lico_assistant_workflow_execute",
+        json!({
+            "preset": "single-worker",
+            "agent": "codex",
+            "task": "Review the change",
         })
         .as_object()
         .unwrap()
@@ -117,26 +144,33 @@ fn workflow_execute_accepts_optional_callback_decision_fields() {
     );
     assert!(properties.get("callbackStateId").is_some());
     assert!(properties.get("callbackStateVisit").is_some());
-    // ...while the required list and the closed shape stay untouched.
+    // ...while the required list stays empty and anyOf enforces one of the
+    // valid execution shapes (full graph, compact runId+decision, or preset).
+    assert_eq!(execute.pointer("/inputSchema/required"), Some(&json!([])));
     assert_eq!(
-        execute.pointer("/inputSchema/required"),
+        execute.pointer("/inputSchema/anyOf"),
         Some(&json!([
-            "conversationId",
-            "membershipId",
-            "workflow",
-            "bindings",
-            "idempotencyKey"
+            {
+                "required": [
+                    "conversationId",
+                    "membershipId",
+                    "workflow",
+                    "bindings",
+                    "idempotencyKey"
+                ]
+            },
+            {"required": ["runId", "decision"]},
+            {"required": ["preset", "agent", "task"]}
         ]))
     );
     assert_eq!(
         execute.pointer("/inputSchema/additionalProperties"),
         Some(&Value::Bool(false))
     );
-    // Value enforcement stays in the domain: the generic validator only
-    // enforces type and bounds.
+    // Out-of-vocabulary enum values are now enforced uniformly in the tool validator.
     let mut out_of_vocabulary = valid.as_object().unwrap().clone();
     out_of_vocabulary.insert("decision".into(), json!("warp"));
-    assert!(validate_tool_arguments(
+    assert!(!validate_tool_arguments(
         "lico_assistant_workflow_execute",
         &out_of_vocabulary
     ));

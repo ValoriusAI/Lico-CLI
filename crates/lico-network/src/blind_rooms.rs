@@ -1003,8 +1003,12 @@ pub fn append_event_in(data_home: &Path, input: &Value) -> Result<Value> {
         let rt = build_tokio_runtime()?;
         let envelope_bytes = input
             .get("pactiumEnvelopeJson")
-            .and_then(Value::as_str)
-            .map(|s| s.as_bytes().to_vec());
+            .or_else(|| input.get("pactiumEnvelope"))
+            .and_then(|v| match v {
+                Value::String(s) => Some(s.as_bytes().to_vec()),
+                Value::Object(_) | Value::Array(_) => serde_json::to_vec(v).ok(),
+                _ => None,
+            });
         let receipt = rt.block_on(async {
             let client = BlindRoomClient::connect(&cfg, &epoch_state, current_state_root)
                 .await

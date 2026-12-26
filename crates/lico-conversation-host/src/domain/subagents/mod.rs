@@ -647,8 +647,27 @@ impl SubagentApplication {
         arguments: &Map<String, Value>,
     ) -> Result<Value, SubagentError> {
         if action == "strategy.assistant.workflow.execute" {
-            let conversation_id = required_text(arguments, "conversationId", MAX_ID_BYTES)?;
+            // Compact callback control (`{"runId":"...","decision":"..."}`)
+            // resolves the conversation and membership from the stored run.
+            if arguments.contains_key("runId") && !arguments.contains_key("workflow") {
+                return self
+                    .conversation
+                    .assistant_workflow(caller, action, arguments);
+            }
+            let conversation_id = arguments
+                .get("conversationId")
+                .and_then(Value::as_str)
+                .or(caller.conversation_id.as_deref())
+                .ok_or_else(|| permanent("invalid_request", "schema/validate"))?
+                .to_owned();
             caller.effect_scope(&conversation_id)?;
+            // Preset mode (`{"preset":"single-worker"|"implement-verify",...}`)
+            // resolves the target memberships inside the runtime transaction.
+            if arguments.contains_key("preset") && !arguments.contains_key("workflow") {
+                return self
+                    .conversation
+                    .assistant_workflow(caller, action, arguments);
+            }
             let bindings = arguments
                 .get("bindings")
                 .and_then(Value::as_array)
@@ -958,7 +977,7 @@ pub fn tool_catalog() -> Vec<Value> {
             &[("conversationId", bounded_string(MAX_ID_BYTES))],
             &["conversationId"],
         ),
-        tool(
+        tool_any_of(
             "lico_assistant_workflow_execute",
             &[
                 ("conversationId", bounded_string(MAX_ID_BYTES)),
@@ -968,6 +987,19 @@ pub fn tool_catalog() -> Vec<Value> {
                 ("filters", json!({"type": "object"})),
                 ("input", json!({"type": "object"})),
                 ("idempotencyKey", bounded_string(MAX_ID_BYTES)),
+                // Compact callback control addressing a parked run by runId.
+                ("runId", bounded_string(MAX_ID_BYTES)),
+                // Preset workflow execution avoiding manual DAG authoring.
+                (
+                    "preset",
+                    json!({
+                        "type": "string",
+                        "enum": ["single-worker", "implement-verify"]
+                    }),
+                ),
+                ("agent", bounded_string(MAX_ID_BYTES)),
+                ("task", bounded_string(MAX_PROMPT_BYTES)),
+                ("verifier", bounded_string(MAX_ID_BYTES)),
                 // Optional callback-decision fields: when the replayed execute
                 // answers a parked callback wait, the master agent's decision
                 // rides the same idempotent call.
@@ -986,12 +1018,17 @@ pub fn tool_catalog() -> Vec<Value> {
                     json!({"type": "integer", "minimum": 1}),
                 ),
             ],
+            &[],
             &[
-                "conversationId",
-                "membershipId",
-                "workflow",
-                "bindings",
-                "idempotencyKey",
+                &[
+                    "conversationId",
+                    "membershipId",
+                    "workflow",
+                    "bindings",
+                    "idempotencyKey",
+                ],
+                &["runId", "decision"],
+                &["preset", "agent", "task"],
             ],
         ),
         tool(
@@ -1012,7 +1049,7 @@ pub fn tool_catalog() -> Vec<Value> {
         ),
         dispatch_tool("lico_subagent_delegate"),
         dispatch_tool("lico_subagent_continue"),
-        tool(
+        tool_any_of(
             "lico_subagent_cancel",
             &[
                 ("conversationId", bounded_string(MAX_ID_BYTES)),
@@ -1020,6 +1057,7 @@ pub fn tool_catalog() -> Vec<Value> {
                 ("agent", bounded_string(MAX_ID_BYTES)),
             ],
             &[],
+            &[&["membershipId"], &["agent"]],
         ),
         tool(
             "lico_tail",
@@ -1076,7 +1114,7 @@ pub fn tool_catalog() -> Vec<Value> {
 }
 
 fn dispatch_tool(name: &'static str) -> Value {
-    tool(
+    tool_any_of(
         name,
         &[
             ("conversationId", bounded_string(MAX_ID_BYTES)),
@@ -1117,6 +1155,7 @@ fn dispatch_tool(name: &'static str) -> Value {
             ),
         ],
         &["prompt"],
+        &[&["membershipId"], &["agent"]],
     )
 }
 
@@ -1135,6 +1174,23 @@ fn tool(name: &'static str, properties: &[(&str, Value)], required: &[&str]) -> 
             "required": required,
         }
     })
+}
+
+fn tool_any_of(
+    name: &'static str,
+    properties: &[(&str, Value)],
+    required: &[&str],
+    any_of: &[&[&str]],
+) -> Value {
+    let mut schema = tool(name, properties, required);
+    let branches: Vec<Value> = any_of
+        .iter()
+        .map(|keys| json!({"required": keys}))
+        .collect();
+    if let Some(input_schema) = schema.get_mut("inputSchema").and_then(Value::as_object_mut) {
+        input_schema.insert("anyOf".to_owned(), Value::Array(branches));
+    }
+    schema
 }
 
 fn bounded_string(max: usize) -> Value {
@@ -1168,10 +1224,29 @@ pub fn validate_tool_arguments(name: &str, arguments: &Map<String, Value>) -> bo
     {
         return false;
     }
+    if let Some(any_of) = schema.get("anyOf").and_then(Value::as_array)
+        && !any_of.is_empty()
+        && !any_of.iter().any(|branch| {
+            branch
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .all(|key| arguments.contains_key(key))
+        })
+    {
+        return false;
+    }
     arguments.iter().all(|(key, value)| {
         let schema = &properties[key];
         if key == "timeoutMs" && value.as_u64() == Some(0) {
             return true;
+        }
+        if let Some(choices) = schema.get("enum").and_then(Value::as_array)
+            && !choices.contains(value)
+        {
+            return false;
         }
         match schema.get("type").and_then(Value::as_str) {
             Some("string") => value.as_str().is_some_and(|value| {

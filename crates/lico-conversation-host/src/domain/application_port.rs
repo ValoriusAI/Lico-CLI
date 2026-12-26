@@ -248,6 +248,9 @@ fn missing_caller_scope() -> ApplicationFailure {
 pub fn subagent_invocation(command: &SubagentCommand) -> (String, Map<String, Value>) {
     match command {
         SubagentCommand::List => ("lico_subagents_list".to_owned(), Map::new()),
+        SubagentCommand::RoomVerb { verb, arguments } => {
+            (verb.tool_name().to_owned(), arguments.clone())
+        }
         SubagentCommand::Room {
             operation,
             arguments,
@@ -302,19 +305,84 @@ pub fn assistant_invocation(command: &AssistantCommand) -> (String, Map<String, 
             put_json(&mut arguments, "input", input.as_ref());
             if let Some(decision) = decision {
                 arguments.insert("decision".to_owned(), json!(decision.as_str()));
-                if let CallbackDecision::Advance {
+                match decision {
+                    CallbackDecision::Advance {
+                        state_id,
+                        state_visit,
+                    }
+                    | CallbackDecision::Return {
+                        state_id,
+                        state_visit,
+                    } => {
+                        arguments.insert("callbackStateId".to_owned(), json!(state_id));
+                        arguments.insert("callbackStateVisit".to_owned(), json!(state_visit));
+                    }
+                    CallbackDecision::Terminate {
+                        state_id,
+                        state_visit,
+                    } => {
+                        if let Some(state_id) = state_id {
+                            arguments.insert("callbackStateId".to_owned(), json!(state_id));
+                        }
+                        if let Some(state_visit) = state_visit {
+                            arguments.insert("callbackStateVisit".to_owned(), json!(state_visit));
+                        }
+                    }
+                }
+            }
+            ("lico_assistant_workflow_execute".to_owned(), arguments)
+        }
+        AssistantCommand::WorkflowControl { run_id, decision } => {
+            let mut arguments = Map::new();
+            arguments.insert("runId".to_owned(), json!(run_id));
+            arguments.insert("decision".to_owned(), json!(decision.as_str()));
+            match decision {
+                CallbackDecision::Advance {
                     state_id,
                     state_visit,
                 }
                 | CallbackDecision::Return {
                     state_id,
                     state_visit,
-                } = decision
-                {
+                } => {
                     arguments.insert("callbackStateId".to_owned(), json!(state_id));
                     arguments.insert("callbackStateVisit".to_owned(), json!(state_visit));
                 }
+                CallbackDecision::Terminate {
+                    state_id,
+                    state_visit,
+                } => {
+                    if let Some(state_id) = state_id {
+                        arguments.insert("callbackStateId".to_owned(), json!(state_id));
+                    }
+                    if let Some(state_visit) = state_visit {
+                        arguments.insert("callbackStateVisit".to_owned(), json!(state_visit));
+                    }
+                }
             }
+            ("lico_assistant_workflow_execute".to_owned(), arguments)
+        }
+        AssistantCommand::WorkflowPreset {
+            conversation_id,
+            membership_id,
+            preset,
+            agent,
+            task,
+            verifier,
+            filters,
+            input,
+            idempotency_key,
+        } => {
+            let mut arguments = Map::new();
+            arguments.insert("conversationId".to_owned(), json!(conversation_id));
+            arguments.insert("membershipId".to_owned(), json!(membership_id));
+            arguments.insert("preset".to_owned(), json!(preset));
+            arguments.insert("agent".to_owned(), json!(agent));
+            arguments.insert("task".to_owned(), json!(task));
+            put(&mut arguments, "verifier", verifier.clone());
+            put_json(&mut arguments, "filters", Some(filters));
+            put_json(&mut arguments, "input", input.as_ref());
+            put(&mut arguments, "idempotencyKey", idempotency_key.clone());
             ("lico_assistant_workflow_execute".to_owned(), arguments)
         }
         AssistantCommand::WorkflowInspect { run_id } => (
@@ -422,6 +490,22 @@ fn object(value: Value) -> Map<String, Value> {
 /// state it published for it. Nothing here invents a second identity.
 fn subagent_outcome(command: &SubagentCommand, answer: Value) -> CommandOutcome {
     match command {
+        SubagentCommand::RoomVerb { .. } => {
+            let mut reference = OperationReference::new(
+                command.operation(),
+                optional_text(&answer, "entryId")
+                    .or_else(|| optional_text(&answer, "eventId"))
+                    .unwrap_or_default(),
+                if answer["ok"] == false {
+                    OperationState::Failed
+                } else {
+                    OperationState::Completed
+                },
+            );
+            reference.conversation_id =
+                optional_text(&answer, "room").or_else(|| optional_text(&answer, "conversationId"));
+            CommandOutcome::new(reference).with_payload(answer)
+        }
         SubagentCommand::Room { .. } => {
             let mut reference = OperationReference::new(
                 command.operation(),
@@ -474,6 +558,23 @@ fn assistant_outcome(command: &AssistantCommand, answer: Value) -> CommandOutcom
             Some(conversation_id.clone()),
             Some(membership_id.clone()),
             Some(idempotency_key.clone()),
+        ),
+        AssistantCommand::WorkflowControl { run_id, .. } => (
+            text(&answer, "runId"),
+            optional_text(&answer, "conversationId"),
+            optional_text(&answer, "assistantMembershipId"),
+            Some(run_id.clone()),
+        ),
+        AssistantCommand::WorkflowPreset {
+            conversation_id,
+            membership_id,
+            idempotency_key,
+            ..
+        } => (
+            text(&answer, "runId"),
+            Some(conversation_id.clone()),
+            Some(membership_id.clone()),
+            idempotency_key.clone(),
         ),
         AssistantCommand::WorkflowInspect { run_id }
         | AssistantCommand::WorkflowCancel { run_id } => (
@@ -750,10 +851,21 @@ mod tests {
         assert_eq!(advanced["callbackStateId"], json!("state:one"));
         assert_eq!(advanced["callbackStateVisit"], json!(2));
 
-        let terminated = execute(Some(CallbackDecision::Terminate));
+        let terminated = execute(Some(CallbackDecision::Terminate {
+            state_id: None,
+            state_visit: None,
+        }));
         assert_eq!(terminated["decision"], json!("terminate"));
         assert!(terminated.get("callbackStateId").is_none());
         assert!(terminated.get("callbackStateVisit").is_none());
+
+        let terminated_pinned = execute(Some(CallbackDecision::Terminate {
+            state_id: Some("state:one".into()),
+            state_visit: Some(2),
+        }));
+        assert_eq!(terminated_pinned["decision"], json!("terminate"));
+        assert_eq!(terminated_pinned["callbackStateId"], json!("state:one"));
+        assert_eq!(terminated_pinned["callbackStateVisit"], json!(2));
 
         assert!(execute(None).get("decision").is_none());
     }

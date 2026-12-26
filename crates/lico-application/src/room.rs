@@ -142,7 +142,7 @@ pub const CAPABILITIES: &[RoomCapability] = &[
         action: "conversation.room.summon",
         name: "lico_prism_summon",
         effect: true,
-        description: "Ask a specialist for one turn. Choose backstage, workcard or speech, selected event IDs, native permission mode and an optional sandbox.",
+        description: "Ask a specialist for one turn. Choose backstage, workcard or speech, selected event IDs, native permission mode and an optional sandbox. Delegated callers default to mode='async' and readOnly=true and may not pass sourceEventIds, verifyProfile, permissionMode, workingDirectory, sandboxId or notifyAssistant.",
         fields: &[
             ("conversationId", Text),
             ("agentId", Text),

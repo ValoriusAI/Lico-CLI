@@ -717,7 +717,24 @@ pub struct NewEventPart {
     #[serde(default)]
     pub id: String,
     pub kind: EventPartKind,
+    #[serde(deserialize_with = "deserialize_string_or_json")]
     pub content: String,
+}
+
+fn deserialize_string_or_json<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::String(s) => Ok(s),
+        serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
+            serde_json::to_string(&value).map_err(serde::de::Error::custom)
+        }
+        other => Err(serde::de::Error::custom(format!(
+            "expected string or JSON object/array for event part content, got {other}"
+        ))),
+    }
 }
 
 impl NewEventPart {

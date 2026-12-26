@@ -16,7 +16,7 @@ use crate::domain::subagents::validate_tool_arguments;
 use anyhow::{Result, anyhow};
 use lico_application::{
     ActorClaim, ApplicationCommand, ApplicationFailure, AssistantCommand, CallbackDecision,
-    CancelRequest, CommandResolution, DispatchRequest, SubagentCommand, TaskType,
+    CancelRequest, CommandResolution, DispatchRequest, RoomVerbKind, SubagentCommand, TaskType,
 };
 use lico_public_gateway::{
     McpApplication, McpApplicationError, McpServerDefinition, McpServerEngine, McpToolCallContext,
@@ -357,21 +357,67 @@ impl Invocation {
                     filters: self.arguments.get("filters").cloned(),
                 })
             }
+            "lico_tail" => ApplicationCommand::Subagent(SubagentCommand::RoomVerb {
+                verb: RoomVerbKind::Tail,
+                arguments: self.arguments.clone(),
+            }),
+            "lico_say" => ApplicationCommand::Subagent(SubagentCommand::RoomVerb {
+                verb: RoomVerbKind::Say,
+                arguments: self.arguments.clone(),
+            }),
+            "lico_board" => ApplicationCommand::Subagent(SubagentCommand::RoomVerb {
+                verb: RoomVerbKind::Board,
+                arguments: self.arguments.clone(),
+            }),
             "lico_assistant_workflow_execute" => {
-                ApplicationCommand::Assistant(AssistantCommand::WorkflowExecute {
-                    conversation_id: self.text("conversationId")?,
-                    membership_id: self.text("membershipId")?,
-                    workflow: self.arguments.get("workflow").cloned()?,
-                    bindings: self.arguments.get("bindings").cloned()?,
-                    filters: self
-                        .arguments
-                        .get("filters")
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                    input: self.arguments.get("input").cloned(),
-                    idempotency_key: self.text("idempotencyKey")?,
-                    decision: self.decision()?,
-                })
+                if let Some(run_id) = self.text("runId")
+                    && !self.arguments.contains_key("workflow")
+                {
+                    let decision = self.decision()??;
+                    ApplicationCommand::Assistant(AssistantCommand::WorkflowControl {
+                        run_id,
+                        decision,
+                    })
+                } else if let Some(preset) = self.text("preset")
+                    && !self.arguments.contains_key("workflow")
+                {
+                    let conversation_id = self
+                        .text("conversationId")
+                        .or_else(|| self.caller.conversation_id.clone())?;
+                    let membership_id = self
+                        .text("membershipId")
+                        .or_else(|| self.caller.membership_id.clone())?;
+                    ApplicationCommand::Assistant(AssistantCommand::WorkflowPreset {
+                        conversation_id,
+                        membership_id,
+                        preset,
+                        agent: self.text("agent")?,
+                        task: self.text("task")?,
+                        verifier: self.text("verifier"),
+                        filters: self
+                            .arguments
+                            .get("filters")
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                        input: self.arguments.get("input").cloned(),
+                        idempotency_key: self.text("idempotencyKey"),
+                    })
+                } else {
+                    ApplicationCommand::Assistant(AssistantCommand::WorkflowExecute {
+                        conversation_id: self.text("conversationId")?,
+                        membership_id: self.text("membershipId")?,
+                        workflow: self.arguments.get("workflow").cloned()?,
+                        bindings: self.arguments.get("bindings").cloned()?,
+                        filters: self
+                            .arguments
+                            .get("filters")
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                        input: self.arguments.get("input").cloned(),
+                        idempotency_key: self.text("idempotencyKey")?,
+                        decision: self.decision()?,
+                    })
+                }
             }
             "lico_assistant_workflow_inspect" => {
                 ApplicationCommand::Assistant(AssistantCommand::WorkflowInspect {
@@ -439,7 +485,21 @@ impl Invocation {
             return Some(None);
         };
         Some(Some(match decision.as_str() {
-            "terminate" => CallbackDecision::Terminate,
+            "terminate" => {
+                let state_id = self.text("callbackStateId");
+                let state_visit = self.number("callbackStateVisit");
+                match (state_id, state_visit) {
+                    (Some(state_id), Some(visit)) if visit >= 1 => CallbackDecision::Terminate {
+                        state_id: Some(state_id),
+                        state_visit: Some(visit),
+                    },
+                    (None, None) => CallbackDecision::Terminate {
+                        state_id: None,
+                        state_visit: None,
+                    },
+                    _ => return None,
+                }
+            }
             "advance" | "return" => {
                 let state_id = self.text("callbackStateId")?;
                 let state_visit = self
@@ -632,7 +692,75 @@ mod tests {
 
         let mut terminate = base(json!("terminate"));
         terminate["callbackStateId"] = json!("state:one");
-        assert!(execute(terminate).is_some());
+        terminate["callbackStateVisit"] = json!(2);
+        let Some(ApplicationCommand::Assistant(AssistantCommand::WorkflowExecute {
+            decision:
+                Some(CallbackDecision::Terminate {
+                    state_id: Some(ref sid),
+                    state_visit: Some(2),
+                }),
+            ..
+        })) = execute(terminate)
+        else {
+            panic!("terminate must retain callbackStateId and callbackStateVisit");
+        };
+        assert_eq!(sid, "state:one");
+
+        let compact_terminate = execute(json!({
+            "runId": "run:one",
+            "decision": "terminate",
+        }));
+        assert!(matches!(
+            compact_terminate,
+            Some(ApplicationCommand::Assistant(
+                AssistantCommand::WorkflowControl {
+                    ref run_id,
+                    decision: CallbackDecision::Terminate {
+                        state_id: None,
+                        state_visit: None,
+                    },
+                }
+            )) if run_id == "run:one"
+        ));
+
+        let mut half_terminate = base(json!("terminate"));
+        half_terminate["callbackStateId"] = json!("state:one");
+        assert!(
+            execute(half_terminate).is_none(),
+            "terminate with only callbackStateId must be rejected"
+        );
+
+        let preset_cmd = decode_with(
+            "lico_assistant_workflow_execute",
+            json!({
+                "preset": "single-worker",
+                "agent": "codex",
+                "task": "Review patch",
+            }),
+            json!({
+                "providerId": "codex",
+                "conversationId": "conversation:one",
+                "membershipId": "membership:assistant",
+            }),
+        )
+        .command();
+        assert!(matches!(
+            preset_cmd,
+            Some(ApplicationCommand::Assistant(
+                AssistantCommand::WorkflowPreset {
+                    ref conversation_id,
+                    ref membership_id,
+                    ref preset,
+                    ref agent,
+                    ref task,
+                    ..
+                }
+            )) if conversation_id == "conversation:one"
+                && membership_id == "membership:assistant"
+                && preset == "single-worker"
+                && agent == "codex"
+                && task == "Review patch"
+        ));
 
         assert!(
             execute(base(json!("advance"))).is_none(),

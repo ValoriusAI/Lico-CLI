@@ -30,9 +30,10 @@ fn untyped_admitted_output_is_raw_reply() {
     let raw = typed_child_proposal_json(&conversation_id);
     let (_, turn) = host.post(&conversation_id, &owner, "this should stay visible");
     let settled = host.settle(&turn, &raw);
-    assert_eq!(settled["ok"], true);
-    assert_ne!(settled["code"].as_str(), Some(ASSISTANT_TURN_INVALID_ERROR));
-    assert_eq!(
+    // P0-07: bare private proposal JSON must not leak verbatim into user-visible prose.
+    assert_eq!(settled["ok"], false);
+    assert_eq!(settled["code"].as_str(), Some(ASSISTANT_TURN_INVALID_ERROR));
+    assert_ne!(
         visible_text(host.service.store(), &conversation_id, &turn.scope.event_id),
         raw
     );
@@ -42,7 +43,7 @@ fn untyped_admitted_output_is_raw_reply() {
             .list_child_relations(&conversation_id, None, 8)
             .unwrap()
             .is_empty(),
-        "raw conversation is not Goal acceptance"
+        "raw private JSON is not Goal acceptance"
     );
     assert!(host.starts.try_recv().is_err());
 }
@@ -103,19 +104,15 @@ fn untyped_admitted_public_terminal_is_raw_after_eviction() {
         "this should stay visible publicly",
     );
     let settled = host.settle(&turn, &raw);
-    assert_ne!(settled["code"].as_str(), Some(ASSISTANT_TURN_INVALID_ERROR));
+    // P0-07: malformed private proposal JSON fails closed instead of leaking raw bytes.
+    assert_eq!(settled["code"].as_str(), Some(ASSISTANT_TURN_INVALID_ERROR));
     let dispatch_id = &turn.scope.dispatch_id;
     let (ok, public_payload) = runtime.public_terminal(dispatch_id).unwrap();
-    assert!(ok);
-    assert_eq!(public_payload["output"], raw);
-    runtime.evict_turn_cache(dispatch_id);
-    let high_water = runtime.turn_high_water(dispatch_id).unwrap();
-    let writer = Arc::new(StdioRpcWriter::new(Vec::<u8>::new()));
-    replay_turn(&writer, "attach-untyped", "s", &turn, 0).unwrap();
-    let frames = decode_replay_frames(&writer);
-    let terminal = assert_contiguous_store_fallback_replay(&frames, high_water);
-    assert_eq!(terminal["result"]["ok"], true);
-    assert_eq!(terminal["result"]["output"], raw);
+    assert!(!ok);
+    assert_eq!(
+        public_payload["code"].as_str(),
+        Some(ASSISTANT_TURN_INVALID_ERROR)
+    );
 }
 
 #[test]

@@ -34,7 +34,84 @@ pub fn is_assistant_turn_response_mode(mode: Option<&str>) -> bool {
 }
 
 pub fn decode_assistant_turn_response(output: &str) -> Option<ContinuityAssistantTurnResponse> {
-    serde_json::from_str(output.trim()).ok()
+    let trimmed = output.trim();
+    if let Ok(full) = serde_json::from_str::<ContinuityAssistantTurnResponse>(trimmed) {
+        return Some(full);
+    }
+    decode_compact_assistant_turn_response(trimmed)
+}
+
+/// Compact continuity reply preset: accepts
+/// `{"replyText":"...","intent":{"speechAct":"..."}}` (auto-filling empty
+/// arrays and host-owned envelope placeholders that `restamp_proposal`
+/// overwrites from the authorized assembly), and also accepts a full or
+/// partial `interpretationProposal` with omitted `envelope` or empty arrays.
+pub fn decode_compact_assistant_turn_response(
+    output: &str,
+) -> Option<ContinuityAssistantTurnResponse> {
+    let value: Value = serde_json::from_str(output.trim()).ok()?;
+    let object = value.as_object()?;
+    let reply_text = object.get("replyText")?.as_str()?.to_owned();
+    let raw_proposal = object
+        .get("intent")
+        .or_else(|| object.get("interpretationProposal"))?;
+    let proposal = decode_compact_proposal_value(raw_proposal)?;
+    Some(ContinuityAssistantTurnResponse {
+        reply_text,
+        interpretation_proposal: proposal,
+    })
+}
+
+pub fn decode_compact_proposal_value(raw: &Value) -> Option<ContinuityInterpretationProposal> {
+    let mut map = raw.as_object()?.clone();
+    map.entry("envelope".to_owned()).or_insert_with(|| {
+        json!({
+            "conversationId": "conversation:host-owned",
+            "sourceEventRefs": [],
+            "observedRevision": 0,
+            "designationEpoch": 0,
+            "requestId": "request:host-pending",
+        })
+    });
+    for array_key in [
+        "matterAssociations",
+        "commitmentProposals",
+        "agreementProposals",
+        "capabilityNeeds",
+        "uncertaintyReasons",
+        "requestedReads",
+    ] {
+        map.entry(array_key.to_owned()).or_insert_with(|| json!([]));
+    }
+    serde_json::from_value(Value::Object(map)).ok()
+}
+
+/// Returns true when `text` looks like a malformed/incomplete private
+/// structured-reply envelope that must never leak verbatim into user-facing
+/// prose.
+pub fn looks_like_malformed_private_envelope(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    const ENVELOPE_MARKERS: &[&str] = &[
+        "\"replyText\"",
+        "\"interpretationProposal\"",
+        "\"speechAct\"",
+        "\"commitmentProposals\"",
+        "\"agreementProposals\"",
+        "\"requestedReads\"",
+        "\"capabilityNeeds\"",
+        "\"uncertaintyReasons\"",
+        "\"matterAssociations\"",
+        "\"taskChildAdmission\"",
+        "\"sourceEventRefs\"",
+        "\"observedRevision\"",
+        "\"designationEpoch\"",
+    ];
+    ENVELOPE_MARKERS
+        .iter()
+        .any(|marker| trimmed.contains(marker))
 }
 
 pub fn usable_reply_text(response: &ContinuityAssistantTurnResponse) -> Option<&str> {
@@ -216,7 +293,7 @@ fn extract_embedded_json_object(output: &str) -> Option<String> {
 
 fn recover_raw_reply(output: &str) -> Option<(String, String)> {
     let reply = output.trim();
-    if reply.is_empty() {
+    if reply.is_empty() || looks_like_malformed_private_envelope(reply) {
         return None;
     }
     let proposal = serde_json::to_string(&host_abstain_proposal()).ok()?;
@@ -283,18 +360,20 @@ mod tests {
             Some("普通中文回复")
         );
         let private_only = r#"{"speechAct":"question"}"#;
-        assert_eq!(
-            published_terminal_envelope(private_only)
-                .map(|(text, _)| text)
-                .as_deref(),
-            Some(private_only)
+        assert!(
+            published_terminal_envelope(private_only).is_none(),
+            "malformed private envelope must not leak into user-visible prose"
         );
-        assert_eq!(
-            published_terminal_envelope("{\"replyText\":")
-                .map(|(text, _)| text)
-                .as_deref(),
-            Some("{\"replyText\":")
+        assert!(
+            published_terminal_envelope("{\"replyText\":").is_none(),
+            "truncated replyText envelope must not leak into user-visible prose"
         );
+        let compact = published_terminal_envelope(
+            r#"{"replyText":"I will investigate.","intent":{"speechAct":"exploration"}}"#,
+        )
+        .expect("compact preset decodes");
+        assert_eq!(compact.0, "I will investigate.");
+        assert!(compact.1.contains(r#""speechAct":"exploration""#));
         assert!(published_terminal_envelope("").is_none());
         assert!(published_terminal_envelope("   ").is_none());
     }

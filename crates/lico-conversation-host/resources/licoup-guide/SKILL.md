@@ -18,7 +18,7 @@ operation; do not infer an unavailable capability from this guide.
 | Request a single turn | `lico_prism_summon` with `conversationId`, `agentId`, `prompt` and optional `sourceEventIds`, `permissionMode` or `sandboxId` |
 | Settle a specialist's permission request | Read `pendingApprovals` with `lico_prism_wait` or `lico_prism_run_status`, then call `lico_prism_run_approve` with the `approvalId`, a `decision`, your `reason` and, to allow, the `feasibility`. The user sees both and can step in. Allow only what the task needs; a request whose `risk` is not `low` is the user's to answer. |
 | Isolate work when useful | `lico_prism_sandbox_prepare` with `sourceDirectory` and optional `allowedPaths`, then use the returned `sandboxId` |
-| Review and finish isolated work | `lico_prism_sandbox_inspect` with optional trusted `verifyArgs`, then `lico_prism_sandbox_promote` or `lico_prism_sandbox_discard` |
+| Review and finish isolated work | `lico_prism_sandbox_inspect` to read workspace changes, `lico_prism_sandbox_verify` with optional trusted `verifyArgs` to run verification, then `lico_prism_sandbox_promote` or `lico_prism_sandbox_discard` |
 | Inspect the designated Assistant's current Membership Profiles | local `lico subagents execute` with `name: lico_assistant_profiles` |
 | Delegate bounded work or continue an existing delegation | `lico_subagent_delegate` or `lico_subagent_continue`, using the exact active `conversationId + membershipId` |
 | Run coordinated work as the designated Assistant | Prepare the needed Graph and bindings, then use local `lico subagents execute` with `name: lico_assistant_workflow_execute` within existing authorization |

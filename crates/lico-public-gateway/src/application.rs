@@ -320,6 +320,19 @@ fn valid_arguments(schema: &Value, arguments: &Map<String, Value>) -> bool {
     {
         return false;
     }
+    if let Some(any_of) = schema.get("anyOf").and_then(Value::as_array)
+        && !any_of.is_empty()
+        && !any_of.iter().any(|branch| {
+            branch["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .all(|name| arguments.contains_key(name))
+        })
+    {
+        return false;
+    }
     arguments.iter().all(|(key, value)| {
         let property = &properties[key];
         if property["enum"]

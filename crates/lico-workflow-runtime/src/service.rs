@@ -799,10 +799,8 @@ impl StrategyService {
                 let mut snapshot = self.store.run(run_id)?;
                 let mut decided = false;
                 if let Some((state_id, state_visit, kind)) = decision {
-                    ensure!(
-                        !snapshot.pending_callbacks.is_empty(),
-                        "strategy_callback_stale"
-                    );
+                    let (state_id, state_visit) =
+                        resolve_callback_target(&snapshot, state_id, state_visit)?;
                     snapshot = self.apply_run_event(
                         run_id,
                         ReducerEvent::CallbackDecision {
@@ -912,17 +910,68 @@ impl StrategyService {
             }
             "strategy.assistant.workflow.execute" => {
                 self.require_actor_port()?;
+                // Compact callback control: `{"runId":"...","decision":"terminate"|"advance"|"return"}`.
+                if let Some(run_id) = object.get("runId").and_then(Value::as_str)
+                    && !object.contains_key("workflow")
+                {
+                    let decision = parse_callback_decision(object)?
+                        .ok_or_else(|| anyhow!("invalid_request"))?;
+                    let snapshot = self.admit_assistant_run_identity(run_id)?;
+                    let (state_id, state_visit) =
+                        resolve_callback_target(&snapshot, decision.0, decision.1)?;
+                    let updated = self.apply_run_event(
+                        run_id,
+                        ReducerEvent::CallbackDecision {
+                            state_id,
+                            state_visit,
+                            decision: decision.2,
+                        },
+                    )?;
+                    if !assistant_run_terminal(updated.status) {
+                        self.start_drive(&updated)?;
+                    }
+                    return self.wait_for_assistant_terminal(run_id, None);
+                }
                 let conversation_id = required_string(object, "conversationId")?;
                 let membership_id = required_string(object, "membershipId")?;
-                let field = "idempotencyKey";
-                let idempotency_key = required_string(object, field)?;
-                let workflow = object
-                    .get("workflow")
-                    .cloned()
-                    .ok_or_else(|| anyhow!("invalid_request"))?;
-                let bindings: Vec<BindingValue> = serde_json::from_value(
-                    object.get("bindings").cloned().unwrap_or_else(|| json!([])),
-                )?;
+                let (workflow, bindings, input, idempotency_key_owned) = if let Some(preset) =
+                    object.get("preset").and_then(Value::as_str)
+                    && !object.contains_key("workflow")
+                {
+                    let agent = required_string(object, "agent")?;
+                    let task = required_string(object, "task")?;
+                    let verifier = object.get("verifier").and_then(Value::as_str);
+                    let (wf, bindings) =
+                        self.expand_assistant_preset(conversation_id, preset, agent, verifier)?;
+                    let input = object
+                        .get("input")
+                        .cloned()
+                        .unwrap_or_else(|| json!({"message": task}));
+                    let key = object
+                        .get("idempotencyKey")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            let seed = format!(
+                                "{conversation_id}:{membership_id}:{preset}:{agent}:{task}:{}",
+                                verifier.unwrap_or("")
+                            );
+                            format!("preset-{}", &sha256_hex(seed.as_bytes())[..24])
+                        });
+                    (wf, bindings, input, key)
+                } else {
+                    let key = required_string(object, "idempotencyKey")?.to_owned();
+                    let wf = object
+                        .get("workflow")
+                        .cloned()
+                        .ok_or_else(|| anyhow!("invalid_request"))?;
+                    let bindings: Vec<BindingValue> = serde_json::from_value(
+                        object.get("bindings").cloned().unwrap_or_else(|| json!([])),
+                    )?;
+                    let input = object.get("input").cloned().unwrap_or_else(|| json!({}));
+                    (wf, bindings, input, key)
+                };
+                let idempotency_key = idempotency_key_owned.as_str();
                 let filters: crate::CandidateFilters = serde_json::from_value(
                     object.get("filters").cloned().unwrap_or_else(|| json!({})),
                 )?;
@@ -934,7 +983,7 @@ impl StrategyService {
                         membership_id,
                         &workflow,
                         &bindings,
-                        object.get("input").cloned().unwrap_or_else(|| json!({})),
+                        input,
                         decision,
                     );
                 }
@@ -968,7 +1017,6 @@ impl StrategyService {
                 let canonical = serde_json::to_vec(&admitted.definition)?;
                 let semantics_digest = sha256_hex(&canonical);
                 let revision_digest = admitted.receipt.workflow_digest.clone();
-                let input = object.get("input").cloned().unwrap_or_else(|| json!({}));
                 let (snapshot, _fresh) = self.store.admit_assistant_run(
                     &revision_digest,
                     &semantics_digest,
@@ -1109,6 +1157,138 @@ impl StrategyService {
         Ok(())
     }
 
+    fn expand_assistant_preset(
+        &self,
+        conversation_id: &str,
+        preset: &str,
+        agent: &str,
+        verifier: Option<&str>,
+    ) -> Result<(Value, Vec<BindingValue>)> {
+        let store = lico_conversation::ConversationStore::open(&self.portable_root)?;
+        let conversation = store.get(conversation_id)?;
+        let resolve_member = |target: &str| -> Result<String> {
+            let trimmed = target.trim();
+            if let Some(m) = conversation.memberships.iter().find(|m| {
+                m.status == lico_conversation::MembershipStatus::Active
+                    && m.principal.kind == lico_conversation::PrincipalKind::Agent
+                    && m.id == trimmed
+            }) {
+                return Ok(m.id.clone());
+            }
+            let agent_key = trimmed.strip_prefix("agent:").unwrap_or(trimmed);
+            let matches: Vec<&str> = conversation
+                .memberships
+                .iter()
+                .filter(|m| {
+                    m.status == lico_conversation::MembershipStatus::Active
+                        && m.principal.kind == lico_conversation::PrincipalKind::Agent
+                        && m.principal
+                            .agent_id
+                            .as_deref()
+                            .is_some_and(|id| id.eq_ignore_ascii_case(agent_key))
+                })
+                .map(|m| m.id.as_str())
+                .collect();
+            match matches.as_slice() {
+                [only] => Ok((*only).to_owned()),
+                [] => Err(anyhow!("preset_target_agent_not_found: {trimmed}")),
+                _ => Err(anyhow!("preset_target_agent_ambiguous: {trimmed}")),
+            }
+        };
+        let worker_id = resolve_member(agent)?;
+        match preset {
+            "single-worker" => {
+                let wf = json!({
+                    "schema": "licoup.adaptive-flywheel.workflow.v1",
+                    "metadata": {
+                        "id": "assistant-temporary-single-worker",
+                        "name": "Assistant Single Worker Preset",
+                        "version": "1"
+                    },
+                    "limits": {"maxParallelism": 2, "maxWorksetItems": 16, "maxAttempts": 2},
+                    "actorSlots": [
+                        {"id": "worker", "kind": "actor", "label": "Worker", "required": true, "entry": true}
+                    ],
+                    "runtimes": [],
+                    "worksets": [],
+                    "initial": "work",
+                    "states": [
+                        {"id": "work", "kind": "actor", "label": "Work", "binding": "worker"},
+                        {"id": "done", "kind": "succeed", "label": "Done"},
+                        {"id": "failed", "kind": "fail", "label": "Failed"}
+                    ],
+                    "transitions": [
+                        {"id": "succeeded", "from": "work", "event": "success", "to": "done"},
+                        {"id": "failed", "from": "work", "event": "failure", "to": "failed"}
+                    ]
+                });
+                let bindings = vec![BindingValue {
+                    slot_id: "worker".to_owned(),
+                    ordinal: 0,
+                    value_id: worker_id,
+                    model: String::new(),
+                    reasoning_effort: String::new(),
+                    revision: 1,
+                }];
+                Ok((wf, bindings))
+            }
+            "implement-verify" => {
+                let verifier_id = match verifier {
+                    Some(v) => resolve_member(v)?,
+                    None => worker_id.clone(),
+                };
+                let wf = json!({
+                    "schema": "licoup.adaptive-flywheel.workflow.v1",
+                    "metadata": {
+                        "id": "assistant-temporary-implement-verify",
+                        "name": "Assistant Implement-Verify Preset",
+                        "version": "1"
+                    },
+                    "limits": {"maxParallelism": 2, "maxWorksetItems": 16, "maxAttempts": 2},
+                    "actorSlots": [
+                        {"id": "implementer", "kind": "actor", "label": "Implementer", "required": true, "entry": true},
+                        {"id": "verifier", "kind": "actor", "label": "Verifier", "required": true, "entry": false}
+                    ],
+                    "runtimes": [],
+                    "worksets": [],
+                    "initial": "implement",
+                    "states": [
+                        {"id": "implement", "kind": "actor", "label": "Implement", "binding": "implementer"},
+                        {"id": "verify", "kind": "actor", "label": "Verify", "binding": "verifier"},
+                        {"id": "done", "kind": "succeed", "label": "Done"},
+                        {"id": "failed", "kind": "fail", "label": "Failed"}
+                    ],
+                    "transitions": [
+                        {"id": "implemented", "from": "implement", "event": "success", "to": "verify"},
+                        {"id": "implement_failed", "from": "implement", "event": "failure", "to": "failed"},
+                        {"id": "verified", "from": "verify", "event": "success", "to": "done"},
+                        {"id": "verify_failed", "from": "verify", "event": "failure", "to": "failed"}
+                    ]
+                });
+                let bindings = vec![
+                    BindingValue {
+                        slot_id: "implementer".to_owned(),
+                        ordinal: 0,
+                        value_id: worker_id,
+                        model: String::new(),
+                        reasoning_effort: String::new(),
+                        revision: 1,
+                    },
+                    BindingValue {
+                        slot_id: "verifier".to_owned(),
+                        ordinal: 0,
+                        value_id: verifier_id,
+                        model: String::new(),
+                        reasoning_effort: String::new(),
+                        revision: 1,
+                    },
+                ];
+                Ok((wf, bindings))
+            }
+            _ => Err(anyhow!("invalid_request: unsupported preset '{preset}'")),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn replay_assistant_workflow(
         &self,
@@ -1118,7 +1298,7 @@ impl StrategyService {
         workflow: &Value,
         bindings: &[BindingValue],
         input: Value,
-        decision: Option<(String, u64, CallbackDecisionKind)>,
+        decision: Option<ParsedCallbackDecision>,
     ) -> Result<Value> {
         let snapshot = self.admit_assistant_run_identity(run_id)?;
         ensure!(
@@ -1180,14 +1360,18 @@ impl StrategyService {
         // master agent's callback decision arrives with it and the reducer
         // applies it before the run is driven further.
         let snapshot = match decision {
-            Some((state_id, state_visit, kind)) => self.apply_run_event(
-                run_id,
-                ReducerEvent::CallbackDecision {
-                    state_id,
-                    state_visit,
-                    decision: kind,
-                },
-            )?,
+            Some((state_id, state_visit, kind)) => {
+                let (state_id, state_visit) =
+                    resolve_callback_target(&snapshot, state_id, state_visit)?;
+                self.apply_run_event(
+                    run_id,
+                    ReducerEvent::CallbackDecision {
+                        state_id,
+                        state_visit,
+                        decision: kind,
+                    },
+                )?
+            }
             None => snapshot,
         };
         if !assistant_run_terminal(snapshot.status) {
@@ -3052,6 +3236,11 @@ fn ensure_allowed_fields(action: &str, object: &Map<String, Value>) -> Result<()
             "filters",
             "input",
             "idempotencyKey",
+            "runId",
+            "preset",
+            "agent",
+            "task",
+            "verifier",
             "decision",
             "callbackStateId",
             "callbackStateVisit",
@@ -3173,12 +3362,13 @@ fn optional_cwd(ports: &HostPorts, object: &Map<String, Value>) -> Result<Option
     }
 }
 
+type ParsedCallbackDecision = (Option<String>, Option<u64>, CallbackDecisionKind);
+
 /// Parse the optional master-agent decision one run-control call carries for
-/// a callback-parked run. The callback identity (state id + visit) pins the
-/// exact wait being settled so a replayed decision is stale, never doubled.
-fn parse_callback_decision(
-    object: &Map<String, Value>,
-) -> Result<Option<(String, u64, CallbackDecisionKind)>> {
+/// a callback-parked run. When both `callbackStateId` and `callbackStateVisit`
+/// are omitted, [`resolve_callback_target`] resolves the unambiguous pending
+/// callback wait from the stored run snapshot.
+fn parse_callback_decision(object: &Map<String, Value>) -> Result<Option<ParsedCallbackDecision>> {
     let Some(decision) = object.get("decision") else {
         return Ok(None);
     };
@@ -3188,13 +3378,42 @@ fn parse_callback_decision(
         Some("terminate") => CallbackDecisionKind::Terminate,
         _ => return Err(anyhow!("invalid_request")),
     };
-    let state_id = required_string(object, "callbackStateId")?.to_owned();
-    let state_visit = object
-        .get("callbackStateVisit")
-        .and_then(Value::as_u64)
-        .filter(|visit| *visit >= 1)
-        .ok_or_else(|| anyhow!("invalid_request"))?;
-    Ok(Some((state_id, state_visit, kind)))
+    let raw_id = object.get("callbackStateId");
+    let raw_visit = object.get("callbackStateVisit");
+    match (raw_id, raw_visit) {
+        (None, None) => Ok(Some((None, None, kind))),
+        (Some(_), Some(_)) => {
+            let state_id = required_string(object, "callbackStateId")?.to_owned();
+            let state_visit = object
+                .get("callbackStateVisit")
+                .and_then(Value::as_u64)
+                .filter(|visit| *visit >= 1)
+                .ok_or_else(|| anyhow!("invalid_request"))?;
+            Ok(Some((Some(state_id), Some(state_visit), kind)))
+        }
+        _ => Err(anyhow!(
+            "invalid_request: supply both callbackStateId and callbackStateVisit, or omit both to auto-resolve the active wait"
+        )),
+    }
+}
+
+fn resolve_callback_target(
+    snapshot: &RunSnapshot,
+    state_id: Option<String>,
+    state_visit: Option<u64>,
+) -> Result<(String, u64)> {
+    if let (Some(id), Some(visit)) = (state_id, state_visit) {
+        ensure!(
+            !snapshot.pending_callbacks.is_empty(),
+            "strategy_callback_stale"
+        );
+        return Ok((id, visit));
+    }
+    match snapshot.pending_callbacks.as_slice() {
+        [only] => Ok((only.state_id.clone(), only.state_visit)),
+        [] => Err(anyhow!("strategy_callback_stale")),
+        _ => Err(anyhow!("strategy_callback_ambiguous")),
+    }
 }
 
 /// The terminal outcomes that a master agent must decide from: genuine
@@ -6501,5 +6720,83 @@ mod tests {
             .count();
         assert_eq!(flow_notices, 0);
         remove_drive_root(root, service, &[&*run_id]);
+    }
+
+    #[test]
+    fn compact_callback_terminate_and_preset_execution() {
+        let root = root();
+        let (_conversation_store, conversation_id, membership_id) =
+            conversation_bound_fixture(&root);
+        let calls = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let port = recording_port(Arc::clone(&calls), |_, _| {
+            Ok(json!({"ok": true, "output": "done", "nativeSessionId": "session-1"}))
+        });
+        let service = StrategyService::from_parts(
+            root.clone(),
+            StrategyStore::open(&root).unwrap(),
+            StrategyPackageImporter::open(&root).unwrap(),
+        )
+        .with_actor_turn_port(port)
+        .with_profile_snapshot_authority(fixture_profile_authority(
+            "ready",
+            Arc::new(Mutex::new(BTreeMap::new())),
+        ));
+
+        // P1-01: single-worker preset expands cleanly using short agent name.
+        let preset_resp = service
+            .execute(json!({
+                "action": "strategy.assistant.workflow.execute",
+                "selectionPolicyRevision": FIXTURE_SELECTION_POLICY_REVISION,
+                "conversationId": conversation_id,
+                "membershipId": membership_id,
+                "preset": "single-worker",
+                "agent": "entry-agent",
+                "task": "Run review",
+            }))
+            .unwrap();
+        assert_eq!(preset_resp["ok"], true, "{preset_resp}");
+        assert_eq!(
+            preset_resp["result"]["terminal"]["status"], "completed",
+            "{preset_resp}"
+        );
+        let preset_run_id = preset_resp["result"]["runId"].as_str().unwrap().to_owned();
+
+        // P0-03: compact {"runId":"...","decision":"terminate"} auto-resolves
+        // the unambiguous waiting callback state without replaying the graph.
+        let mut workflow = assistant_workflow_json();
+        workflow["transitions"][0]["mode"] = json!("callback");
+        let parked = service
+            .execute(json!({
+                "action": "strategy.assistant.workflow.execute",
+                "selectionPolicyRevision": FIXTURE_SELECTION_POLICY_REVISION,
+                "conversationId": conversation_id,
+                "membershipId": membership_id,
+                "workflow": workflow,
+                "bindings": [{
+                    "slotId": "subagent-a",
+                    "ordinal": 0,
+                    "valueId": membership_id,
+                    "model": "model-a",
+                    "reasoningEffort": "",
+                    "revision": 1
+                }],
+                "input": {"message": "hi"},
+                "idempotencyKey": "compact-terminate-1",
+            }))
+            .unwrap();
+        assert_eq!(parked["result"]["status"], "waiting", "{parked}");
+        let parked_run_id = parked["result"]["runId"].as_str().unwrap().to_owned();
+        let terminated = service
+            .execute(json!({
+                "action": "strategy.assistant.workflow.execute",
+                "runId": parked_run_id,
+                "decision": "terminate",
+            }))
+            .unwrap();
+        assert_eq!(
+            terminated["result"]["terminal"]["status"], "cancelled",
+            "{terminated}"
+        );
+        remove_drive_root(root, service, &[&*preset_run_id, &*parked_run_id]);
     }
 }

@@ -376,6 +376,10 @@ impl ConversationService {
                         values
                             .iter()
                             .map(|value| {
+                                if value.is_string() {
+                                    let principal = principal_from_value(value)?;
+                                    return Ok((principal, MembershipAccess::Member));
+                                }
                                 let member = value
                                     .as_object()
                                     .ok_or_else(|| anyhow!("invalid_request"))?;
@@ -490,32 +494,51 @@ impl ConversationService {
                 Ok(json!({"ok": true}))
             }
             "conversation.assistant.set" => {
+                let conversation_id = required_string(object, "conversationId")?;
                 let membership_id = match object.get("membershipId") {
                     Some(Value::Null) => None,
                     Some(Value::String(value)) if value.trim().is_empty() => None,
                     Some(Value::String(value)) => Some(value.as_str()),
                     _ => return Err(anyhow!("invalid_request")),
                 };
+                let expected_revision = if object.contains_key("expectedRevision") {
+                    required_revision(object, "expectedRevision")?
+                } else {
+                    self.store.get(conversation_id)?.revision
+                };
                 self.store.set_conversation_assistant(
-                    required_string(object, "conversationId")?,
+                    conversation_id,
                     required_string(object, "ownerMembershipId")?,
-                    required_revision(object, "expectedRevision")?,
+                    expected_revision,
                     membership_id,
                 )?;
                 Ok(json!({"ok": true}))
             }
             "conversation.profile.update" => {
-                let intent: super::ProfileIntentUpdate = serde_json::from_value(
-                    object
-                        .get("intent")
-                        .cloned()
-                        .ok_or_else(|| anyhow!("invalid_request"))?,
-                )?;
+                let conversation_id = required_string(object, "conversationId")?;
+                let membership_id = required_string(object, "membershipId")?;
+                let owner_membership_id = required_string(object, "ownerMembershipId")?;
+                let current = self.store.membership_profile(membership_id)?;
+                let expected_revision = if object.contains_key("expectedRevision") {
+                    required_revision(object, "expectedRevision")?
+                } else {
+                    current.as_ref().map(|p| p.revision).unwrap_or(0)
+                };
+                let intent = if let Some(patch) = object.get("patch") {
+                    if object.contains_key("intent") {
+                        return Err(anyhow!("invalid_request"));
+                    }
+                    merge_profile_patch(current.as_ref(), patch)?
+                } else if let Some(raw_intent) = object.get("intent") {
+                    merge_profile_patch(current.as_ref(), raw_intent)?
+                } else {
+                    return Err(anyhow!("invalid_request"));
+                };
                 let profile = self.store.set_membership_profile(
-                    required_string(object, "conversationId")?,
-                    required_string(object, "membershipId")?,
-                    required_string(object, "ownerMembershipId")?,
-                    required_revision(object, "expectedRevision")?,
+                    conversation_id,
+                    membership_id,
+                    owner_membership_id,
+                    expected_revision,
                     &intent,
                 )?;
                 Ok(json!({"ok": true, "profile": serde_json::to_value(profile)?}))
@@ -750,13 +773,34 @@ impl ConversationService {
                 if content.trim().is_empty() && attachments.is_empty() {
                     return Err(anyhow!("invalid_request"));
                 }
+                let mentioned_membership_ids: Vec<String> =
+                    match object.get("mentionedMembershipIds") {
+                        None | Some(Value::Null) => Vec::new(),
+                        Some(Value::Array(items)) => {
+                            let mut ids = Vec::with_capacity(items.len());
+                            for item in items {
+                                let id = item
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty() && !s.contains('\0'))
+                                    .ok_or_else(|| anyhow!("invalid_request"))?;
+                                ids.push(id.to_owned());
+                            }
+                            ids
+                        }
+                        Some(_) => return Err(anyhow!("invalid_request")),
+                    };
+                let specialists = super::dynamic_room::post_targets(object.get("mentions"))?;
                 self.persist_posted_message(
                     conversation_id,
                     author,
                     content,
                     object.get("correlationId").and_then(Value::as_str),
                     &attachments,
-                    &super::dynamic_room::post_targets(object.get("mentions"))?,
+                    lico_conversation::store::MessageTargets {
+                        membership_ids: &mentioned_membership_ids,
+                        specialists: &specialists,
+                    },
                 )
             }
             "conversation.message.delete" => {
@@ -1034,17 +1078,14 @@ impl ConversationService {
         content: &str,
         correlation_id: Option<&str>,
         attachments: &[ImageAttachment],
-        specialists: &[(Principal, super::ProfileIntentUpdate)],
+        targets: lico_conversation::store::MessageTargets<'_>,
     ) -> Result<Value> {
         let (event, _) = self.store.post_room_message(
             conversation_id,
             author,
             content,
             correlation_id,
-            lico_conversation::store::MessageTargets {
-                membership_ids: &[],
-                specialists,
-            },
+            targets,
             attachments,
         )?;
         let mut ingress = json!(null);
@@ -2389,6 +2430,7 @@ fn ensure_allowed_fields(action: &str, object: &serde_json::Map<String, Value>) 
             "ownerMembershipId",
             "expectedRevision",
             "intent",
+            "patch",
         ],
         "conversation.profile.get" => &["action", "membershipId"],
         "conversation.profile.native_roles" => &["action"],
@@ -2726,7 +2768,125 @@ fn required_revision(object: &serde_json::Map<String, Value>, key: &str) -> Resu
         .ok_or_else(|| anyhow!("invalid_request"))
 }
 
+fn merge_profile_patch(
+    current: Option<&super::ProfileIntent>,
+    raw: &Value,
+) -> Result<super::ProfileIntentUpdate> {
+    let map = raw.as_object().ok_or_else(|| anyhow!("invalid_request"))?;
+    let mut update = match current {
+        Some(profile) => super::ProfileIntentUpdate {
+            required_capabilities: profile.required_capabilities.clone(),
+            preferred_capabilities: profile.preferred_capabilities.clone(),
+            skill_references: profile.skill_references.clone(),
+            preferred_model: profile.preferred_model.clone(),
+            preferred_reasoning_effort: profile.preferred_reasoning_effort.clone(),
+            preferred_environment: profile.preferred_environment.clone(),
+            preferred_permission_mode: profile.preferred_permission_mode.clone(),
+            preferred_instructions: profile.preferred_instructions.clone(),
+            preferred_context_window: profile.preferred_context_window,
+            preferred_source_id: profile.preferred_source_id.clone(),
+        },
+        None => super::ProfileIntentUpdate::default(),
+    };
+
+    let parse_strings = |value: &Value| -> Result<Vec<String>> {
+        value
+            .as_array()
+            .ok_or_else(|| anyhow!("invalid_request"))?
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| anyhow!("invalid_request"))
+            })
+            .collect()
+    };
+    let parse_opt_str = |value: &Value| -> Result<Option<String>> {
+        match value {
+            Value::Null => Ok(None),
+            Value::String(s) => Ok(Some(s.clone())),
+            _ => Err(anyhow!("invalid_request")),
+        }
+    };
+    let parse_opt_u64 = |value: &Value| -> Result<Option<u64>> {
+        match value {
+            Value::Null => Ok(None),
+            Value::Number(n) => n
+                .as_u64()
+                .map(Some)
+                .ok_or_else(|| anyhow!("invalid_request")),
+            _ => Err(anyhow!("invalid_request")),
+        }
+    };
+
+    for (key, value) in map {
+        match key.as_str() {
+            "requiredCapabilities" => update.required_capabilities = parse_strings(value)?,
+            "preferredCapabilities" => update.preferred_capabilities = parse_strings(value)?,
+            "skillReferences" | "skills" => update.skill_references = parse_strings(value)?,
+            "preferredModel" | "model" => update.preferred_model = parse_opt_str(value)?,
+            "preferredReasoningEffort" | "effort" | "reasoningEffort" => {
+                update.preferred_reasoning_effort = parse_opt_str(value)?
+            }
+            "preferredEnvironment" | "environment" => {
+                update.preferred_environment = parse_opt_str(value)?
+            }
+            "preferredPermissionMode" | "permissionMode" => {
+                update.preferred_permission_mode = parse_opt_str(value)?
+            }
+            "preferredInstructions" | "instructions" => {
+                update.preferred_instructions = parse_opt_str(value)?
+            }
+            "preferredContextWindow" | "contextWindow" => {
+                update.preferred_context_window = parse_opt_u64(value)?
+            }
+            "preferredSourceId" | "sourceId" => update.preferred_source_id = parse_opt_str(value)?,
+            _ => return Err(anyhow!("invalid_request")),
+        }
+    }
+    Ok(update)
+}
+
 fn principal_from_value(value: &Value) -> Result<Principal> {
+    if let Some(raw) = value.as_str() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(anyhow!("invalid_request"));
+        }
+        if trimmed == "user" {
+            return Ok(Principal {
+                id: "human:local".to_owned(),
+                kind: PrincipalKind::Human,
+                display_name: "User".to_owned(),
+                agent_id: None,
+                created_at_unix_ms: 0,
+            });
+        }
+        if let Some(suffix) = trimmed.strip_prefix("human:") {
+            let name = suffix.trim();
+            if name.is_empty() {
+                return Err(anyhow!("invalid_request"));
+            }
+            return Ok(Principal {
+                id: trimmed.to_owned(),
+                kind: PrincipalKind::Human,
+                display_name: name.to_owned(),
+                agent_id: None,
+                created_at_unix_ms: 0,
+            });
+        }
+        let agent_id = trimmed.strip_prefix("agent:").unwrap_or(trimmed).trim();
+        if agent_id.is_empty() {
+            return Err(anyhow!("invalid_request"));
+        }
+        return Ok(Principal {
+            id: format!("agent:{agent_id}"),
+            kind: PrincipalKind::Agent,
+            display_name: agent_id.to_owned(),
+            agent_id: Some(agent_id.to_owned()),
+            created_at_unix_ms: 0,
+        });
+    }
     let object = value
         .as_object()
         .ok_or_else(|| anyhow!("invalid_request"))?;
@@ -2734,12 +2894,17 @@ fn principal_from_value(value: &Value) -> Result<Principal> {
         .get("id")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("invalid_request"))?;
-    let kind: PrincipalKind = serde_json::from_value(
-        object
-            .get("kind")
-            .cloned()
-            .unwrap_or_else(|| json!("human")),
-    )?;
+    let inferred_agent_id = id.strip_prefix("agent:").filter(|s| !s.is_empty());
+    let kind: PrincipalKind = match object.get("kind") {
+        Some(value) => serde_json::from_value(value.clone())?,
+        None if inferred_agent_id.is_some() => PrincipalKind::Agent,
+        None => PrincipalKind::Human,
+    };
+    let agent_id = object
+        .get("agentId")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| inferred_agent_id.map(str::to_owned));
     Ok(Principal {
         id: id.to_owned(),
         kind,
@@ -2748,10 +2913,7 @@ fn principal_from_value(value: &Value) -> Result<Principal> {
             .and_then(Value::as_str)
             .unwrap_or(id)
             .to_owned(),
-        agent_id: object
-            .get("agentId")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        agent_id,
         created_at_unix_ms: object
             .get("createdAtUnixMs")
             .and_then(Value::as_i64)
@@ -6395,5 +6557,98 @@ mod tests {
             .unwrap();
         assert_eq!(updated["profile"]["preferredInstructions"], "Be terse.");
         assert_eq!(updated["profile"]["preferredContextWindow"], 8_000_000u64);
+
+        // P1-08 + P1-09: omitted expectedRevision auto-resolves, and patch
+        // merges non-destructively with compact aliases.
+        let patched = service
+            .execute(json!({
+                "action": "conversation.profile.update",
+                "conversationId": conversation_id,
+                "membershipId": agent_id,
+                "ownerMembershipId": owner_id,
+                "patch": {
+                    "model": "model-patched",
+                    "effort": "high",
+                },
+            }))
+            .unwrap();
+        assert_eq!(patched["profile"]["preferredModel"], "model-patched");
+        assert_eq!(patched["profile"]["preferredReasoningEffort"], "high");
+        assert_eq!(patched["profile"]["preferredInstructions"], "Be terse.");
+        assert_eq!(patched["profile"]["preferredContextWindow"], 8_000_000u64);
+
+        // Explicit stale expectedRevision is still enforced.
+        let stale = service
+            .execute(json!({
+                "action": "conversation.profile.update",
+                "conversationId": conversation_id,
+                "membershipId": agent_id,
+                "ownerMembershipId": owner_id,
+                "expectedRevision": 0,
+                "patch": {"model": "should-fail"},
+            }))
+            .unwrap_err();
+        assert_eq!(stale.to_string(), "profile_revision_stale");
+    }
+
+    #[test]
+    fn principal_shorthands_and_compact_mentions_and_assistant_auto_revision() {
+        let service = ConversationService::from_store(ConversationStore::open_in_memory().unwrap());
+        // P1-03: string owner/members + object with `agent:` id and omitted kind.
+        let created = service
+            .execute(json!({
+                "action": "conversation.create",
+                "title": "Shorthand",
+                "owner": "user",
+                "members": [
+                    "codex",
+                    {"principal": {"id": "agent:claude-code"}}
+                ],
+            }))
+            .unwrap();
+        let conversation_id = created["id"].as_str().unwrap().to_owned();
+        let members = created["memberships"].as_array().unwrap();
+        let owner_id = members
+            .iter()
+            .find(|m| m["principal"]["kind"] == "human")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let codex_member = members
+            .iter()
+            .find(|m| m["principal"]["agentId"] == "codex")
+            .expect("codex string shorthand creates agent membership");
+        let codex_id = codex_member["id"].as_str().unwrap().to_owned();
+        assert!(
+            members
+                .iter()
+                .any(|m| m["principal"]["kind"] == "agent"
+                    && m["principal"]["agentId"] == "claude-code"),
+            "object with id=agent:* and omitted kind must infer agent"
+        );
+
+        // P1-08: assistant.set auto-resolves expectedRevision when omitted.
+        service
+            .execute(json!({
+                "action": "conversation.assistant.set",
+                "conversationId": conversation_id,
+                "ownerMembershipId": owner_id,
+                "membershipId": codex_id,
+            }))
+            .unwrap();
+
+        // P1-04: string mentions and mentionedMembershipIds are accepted and honored.
+        let posted = service
+            .execute(json!({
+                "action": "conversation.message.post",
+                "conversationId": conversation_id,
+                "authorMembershipId": owner_id,
+                "content": "Check this",
+                "mentions": ["codex"],
+                "mentionedMembershipIds": [codex_id],
+            }))
+            .unwrap();
+        assert!(posted["event"]["id"].as_str().is_some());
     }
 }

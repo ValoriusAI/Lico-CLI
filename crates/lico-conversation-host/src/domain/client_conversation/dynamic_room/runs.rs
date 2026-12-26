@@ -761,13 +761,6 @@ pub(super) fn summon(
     runtime: Option<&Arc<dyn PrismRuntime>>,
     send: impl FnOnce(&Value) -> Result<Value, crate::platform::runtime_adapters::RuntimeAdapterError>,
 ) -> Result<Value> {
-    let mode = optional_str(object, "mode").unwrap_or("await");
-    let asynchronous = mode == "async";
-    let profile = optional_str(object, "verifyProfile");
-    ensure!(
-        runtime.is_some() || (!asynchronous && profile.is_none()),
-        "persistent_conversation_transport_required"
-    );
     let delegated = matches!(
         actor,
         PrismActor::Member {
@@ -775,28 +768,56 @@ pub(super) fn summon(
             ..
         }
     );
+    let mode = optional_str(object, "mode").unwrap_or(if delegated { "async" } else { "await" });
+    let asynchronous = mode == "async";
+    let profile = optional_str(object, "verifyProfile");
+    ensure!(
+        runtime.is_some() || (!asynchronous && profile.is_none()),
+        "persistent_conversation_transport_required"
+    );
     if delegated {
         ensure!(
-            asynchronous
-                && object.get("readOnly") == Some(&Value::Bool(true))
-                && [
-                    "sourceEventIds",
-                    "verifyProfile",
-                    "permissionMode",
-                    "workingDirectory",
-                    "sandboxId",
-                    "notifyAssistant"
-                ]
-                .iter()
-                .all(|k| !object.contains_key(*k)),
-            "prism_scope_denied"
+            asynchronous,
+            "prism_scope_denied: delegated summon requires mode \"async\" (omit mode to default to async)"
+        );
+        if let Some(explicit_ro) = object.get("readOnly").and_then(Value::as_bool) {
+            ensure!(
+                explicit_ro,
+                "prism_scope_denied: delegated summon requires readOnly true (omit readOnly to default to true)"
+            );
+        }
+        let forbidden: Vec<&str> = [
+            "sourceEventIds",
+            "verifyProfile",
+            "permissionMode",
+            "workingDirectory",
+            "sandboxId",
+            "notifyAssistant",
+        ]
+        .into_iter()
+        .filter(|k| object.contains_key(*k))
+        .collect();
+        ensure!(
+            forbidden.is_empty(),
+            "prism_scope_denied: delegated summon forbids field(s): {}",
+            forbidden.join(", ")
         );
     }
     ensure!(
         profile.is_none() || object.contains_key("sandboxId"),
         "prism_contract_unavailable"
     );
-    prism::validate_unmapped_refs(object)?;
+    if let Some(refs) = object.get("contextRefs").and_then(Value::as_array)
+        && !refs.is_empty()
+    {
+        prism::validate_unmapped_refs(object).map_err(|_| {
+            anyhow!(
+                "prism_scope_denied: non-empty contextRefs cannot be verified in summon without an authorized read scope; omit contextRefs or use sourceEventIds for room events"
+            )
+        })?;
+    } else {
+        prism::validate_unmapped_refs(object)?;
+    }
     let conversation_id = required_str(object, "conversationId")?;
     let hash = request_hash(object);
     let request_id = optional_str(object, "requestId");
@@ -818,7 +839,7 @@ pub(super) fn summon(
     let read_only = object
         .get("readOnly")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(delegated);
     let dry_run = object
         .get("dryRun")
         .and_then(Value::as_bool)

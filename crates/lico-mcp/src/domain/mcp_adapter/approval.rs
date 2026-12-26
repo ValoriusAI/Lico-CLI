@@ -27,12 +27,40 @@ pub(super) fn parse_scope(params: &Value) -> Result<ApprovedTransferScope> {
     };
     let destination = exact_text(params, "destination", MAX_SCOPE_TEXT_BYTES)?;
     let purpose = exact_text(params, "purpose", MAX_SCOPE_TEXT_BYTES)?;
-    let protocol_revision = exact_text(params, "protocolVersion", 64)?;
+    let protocol_revision = match params.get("protocolVersion") {
+        None | Some(Value::Null) => OUTBOUND_TRANSFER_PROTOCOL_REVISION.to_owned(),
+        Some(_) => exact_text(params, "protocolVersion", 64)?,
+    };
     ensure!(
         protocol_revision == OUTBOUND_TRANSFER_PROTOCOL_REVISION,
         "mcp_protocol_version_unsupported"
     );
-    let message_json = exact_text(params, "messageJson", DEFAULT_MAX_MESSAGE_BYTES)?;
+    let message_json = match (params.get("messageJson"), params.get("message")) {
+        (Some(Value::String(_)), None) => {
+            exact_text(params, "messageJson", DEFAULT_MAX_MESSAGE_BYTES)?
+        }
+        (Some(val), None) if val.is_object() || val.is_array() => {
+            let encoded =
+                serde_json::to_string(val).map_err(|_| anyhow!("mcp_transfer_message_invalid"))?;
+            ensure!(
+                encoded.len() <= DEFAULT_MAX_MESSAGE_BYTES,
+                "mcp_transfer_message_invalid"
+            );
+            encoded
+        }
+        (None, Some(val)) if val.is_object() || val.is_array() => {
+            let encoded =
+                serde_json::to_string(val).map_err(|_| anyhow!("mcp_transfer_message_invalid"))?;
+            ensure!(
+                encoded.len() <= DEFAULT_MAX_MESSAGE_BYTES,
+                "mcp_transfer_message_invalid"
+            );
+            encoded
+        }
+        (None, Some(Value::String(_))) => exact_text(params, "message", DEFAULT_MAX_MESSAGE_BYTES)?,
+        (Some(_), Some(_)) => return Err(anyhow!("mcp_transfer_message_conflict")),
+        _ => return Err(anyhow!("mcp_transfer_message_invalid")),
+    };
     let message = decode_http_body(message_json.as_bytes(), DEFAULT_MAX_MESSAGE_BYTES)?;
     validate_direction(direction, &message)?;
     let body = encode_http_body(&message, DEFAULT_MAX_MESSAGE_BYTES)?;

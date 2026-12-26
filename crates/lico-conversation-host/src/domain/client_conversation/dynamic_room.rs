@@ -577,6 +577,14 @@ pub(super) fn post_targets(raw: Option<&Value>) -> Result<Vec<(Principal, Profil
     items
         .iter()
         .map(|value| {
+            if let Some(raw) = value.as_str() {
+                let id = raw.trim().strip_prefix("agent:").unwrap_or(raw.trim());
+                if id.is_empty() || id.contains('\0') {
+                    return Err(anyhow!("invalid_request"));
+                }
+                let name = default_display_name(id);
+                return Ok((principal(id, &name), ProfileIntentUpdate::default()));
+            }
             let object = value
                 .as_object()
                 .ok_or_else(|| anyhow!("invalid_request"))?;
