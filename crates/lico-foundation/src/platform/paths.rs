@@ -445,12 +445,51 @@ fn read_saved_data_home_at(locator: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
+/// Strip the Win32 verbatim extended-length path prefix (`\\?\C:\...` -> `C:\...`,
+/// `\\?\UNC\srv\share` -> `\\srv\share`) returned by `std::fs::canonicalize` on
+/// Windows so persisted paths and `cmd.exe` working directories remain clean.
+pub fn strip_verbatim_disk_prefix_str(raw: &str) -> String {
+    if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc_rest}");
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return rest.to_owned();
+        }
+    }
+    raw.to_owned()
+}
+
+/// Normalize a canonicalized path by stripping the Win32 verbatim disk prefix on Windows.
+pub fn normalize_canonical_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(text) = path.to_str() {
+            let stripped = strip_verbatim_disk_prefix_str(text);
+            if stripped.len() != text.len() {
+                return PathBuf::from(stripped);
+            }
+        }
+        path
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
+/// Canonicalize `path` and strip Win32 `\\?\` verbatim disk prefixes on Windows.
+pub fn canonicalize_normalized(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(normalize_canonical_path)
+}
+
 /// Atomically select an existing, canonical directory as the LicoUp root.
 pub fn save_data_home(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute() || !path.is_dir() {
         return Err(anyhow!("LicoUp data root must be an existing directory"));
     }
-    let canonical = path.canonicalize()?;
+    let canonical = canonicalize_normalized(path)?;
     let locator = data_home_locator_path()?;
     crate::platform::file_security::atomic_write_private_text_bounded(
         &locator,
@@ -973,6 +1012,22 @@ mod tests {
             )
             .unwrap(),
             PathBuf::from("/Users/example/.virtual-agent")
+        );
+    }
+
+    #[test]
+    fn strips_windows_verbatim_disk_and_unc_prefixes_cleanly() {
+        assert_eq!(
+            strip_verbatim_disk_prefix_str(r"\\?\D:\lico-win-stage\lico-home"),
+            r"D:\lico-win-stage\lico-home"
+        );
+        assert_eq!(
+            strip_verbatim_disk_prefix_str(r"\\?\UNC\fileserver\share\lico"),
+            r"\\fileserver\share\lico"
+        );
+        assert_eq!(
+            strip_verbatim_disk_prefix_str("/Users/example/.lico"),
+            "/Users/example/.lico"
         );
     }
 

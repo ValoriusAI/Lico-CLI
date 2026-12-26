@@ -70,15 +70,7 @@ fn installed_program() -> Result<Option<PathBuf>> {
 }
 
 fn pid_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        unsafe { libc::kill(pid as i32, 0) == 0 }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
-    }
+    lico_foundation::platform::process_supervisor::process_is_alive(pid)
 }
 
 fn unix_seconds() -> u64 {
@@ -143,11 +135,7 @@ pub fn spawn_channel(program: &std::path::Path, paths: &ChannelPaths) -> Result<
             });
         }
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as WindowsCommandExt;
-        command.creation_flags(0x0000_0008 | 0x0000_0200 | 0x0800_0000);
-    }
+    lico_foundation::platform::launch::configure_detached_no_window(&mut command);
     command
         .spawn()
         .map_err(|_| anyhow!("telegram_channel_start_failed"))
@@ -239,7 +227,9 @@ pub fn service_stop() -> Result<Value> {
         }
         #[cfg(not(unix))]
         {
-            let _ = Command::new("taskkill")
+            let mut command = Command::new("taskkill");
+            lico_foundation::platform::launch::hide_console_window(&mut command);
+            let _ = command
                 .args(["/PID", &record.pid.to_string(), "/T", "/F"])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

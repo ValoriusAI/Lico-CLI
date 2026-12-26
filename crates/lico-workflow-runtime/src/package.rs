@@ -65,7 +65,7 @@ impl StrategyPackageImporter {
         lico_foundation::platform::file_security::ensure_private_dir(&root)?;
         lico_foundation::platform::file_security::ensure_private_dir(&root.join("prepared"))?;
         lico_foundation::platform::file_security::ensure_private_dir(&root.join("revisions"))?;
-        let root = fs::canonicalize(root)?;
+        let root = lico_foundation::platform::paths::canonicalize_normalized(&root)?;
         Ok(Self { root })
     }
 

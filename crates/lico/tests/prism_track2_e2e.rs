@@ -173,7 +173,8 @@ fn a4_meshrix_plugin_cli_verifies_single_authoritative_pactium_ledger_and_attach
     let seed = [0x24_u8; 32];
     let pk = RustCryptoProvider.ml_dsa_87_public(&seed);
     let pk_b64 = BASE64.encode(&pk);
-    let leaf = rfc6962_leaf_hash_value(&json!({"taskId": "task-1", "state": "done"})).unwrap();
+    let task1 = json!({"id": "task-1", "title": "Ship A4", "state": "done"});
+    let leaf = rfc6962_leaf_hash_value(&task1).unwrap();
     let root = compute_rfc6962_merkle_root(std::slice::from_ref(&leaf)).unwrap();
     let domain = ENVELOPE_DOMAIN_LEDGER_HEAD;
     let core = json!({
@@ -200,7 +201,7 @@ fn a4_meshrix_plugin_cli_verifies_single_authoritative_pactium_ledger_and_attach
     let plan_detail_body = json!({
         "planId": "plan-track2",
         "title": "Prism Track 2",
-        "tasks": [{"id": "task-1", "title": "Ship A4"}],
+        "tasks": [task1],
         "pactiumHead": {
             "seq": 3,
             "root": root,

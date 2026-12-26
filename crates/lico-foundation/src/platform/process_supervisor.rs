@@ -197,7 +197,11 @@ pub struct SupervisedChild {
 impl SupervisedChild {
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
         #[cfg(windows)]
-        let mut child = command.group().kill_on_drop(true).spawn()?;
+        let mut child = command
+            .group()
+            .creation_flags(crate::platform::launch::WINDOWS_CREATE_NO_WINDOW)
+            .kill_on_drop(true)
+            .spawn()?;
         #[cfg(not(windows))]
         let mut child = command.group_spawn()?;
         let pid = child.inner().id();
@@ -452,6 +456,7 @@ impl OwnedProcessGroup {
         #[cfg(windows)]
         {
             let mut command = Command::new("taskkill");
+            crate::platform::launch::hide_console_window(&mut command);
             command
                 .args(["/PID", &self.pid.to_string(), "/T"])
                 .stdout(std::process::Stdio::null())
@@ -467,32 +472,81 @@ impl OwnedProcessGroup {
     }
 }
 
-fn owned_process_alive(pid: u32) -> bool {
+/// Process liveness probe result using in-process OS calls (zero subprocess spawns).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProcessLivenessState {
+    Alive,
+    Dead,
+    Unknown,
+}
+
+/// Probe whether `pid` is currently alive using zero-spawn OS syscalls.
+///
+/// On Windows, calls `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` +
+/// `GetExitCodeProcess` (`STILL_ACTIVE == 259`) instead of spawning `tasklist.exe`.
+pub fn probe_process_liveness(pid: u32) -> ProcessLivenessState {
+    if pid == 0 {
+        return ProcessLivenessState::Dead;
+    }
     #[cfg(unix)]
     {
-        // A zombie still answers kill(pid, 0); for lifecycle purposes it has
-        // already exited and its group no longer runs work.
-        if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0
-            && io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
-        {
-            return false;
+        if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+            return match io::Error::last_os_error().raw_os_error() {
+                Some(libc::EPERM) => ProcessLivenessState::Alive,
+                Some(libc::ESRCH) => ProcessLivenessState::Dead,
+                _ => ProcessLivenessState::Unknown,
+            };
         }
-        !owned_process_is_zombie(pid)
+        if owned_process_is_zombie(pid) {
+            ProcessLivenessState::Dead
+        } else {
+            ProcessLivenessState::Alive
+        }
     }
     #[cfg(windows)]
     {
-        Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {}", pid)])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .map(|output| {
-                output.status.success()
-                    && output.stdout.len() <= 64 * 1024
-                    && String::from_utf8_lossy(&output.stdout).contains(&pid.to_string())
-            })
-            .unwrap_or(false)
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, GetLastError, STILL_ACTIVE,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: `OpenProcess` is a read-only process handle query; handle is closed before return.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return match unsafe { GetLastError() } {
+                ERROR_ACCESS_DENIED => ProcessLivenessState::Alive,
+                ERROR_INVALID_PARAMETER => ProcessLivenessState::Dead,
+                _ => ProcessLivenessState::Unknown,
+            };
+        }
+        let mut exit_code: u32 = 0;
+        let queried = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        if queried == 0 {
+            ProcessLivenessState::Unknown
+        } else if exit_code == STILL_ACTIVE as u32 {
+            ProcessLivenessState::Alive
+        } else {
+            ProcessLivenessState::Dead
+        }
     }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        ProcessLivenessState::Unknown
+    }
+}
+
+/// Returns `true` when `pid` is confirmed alive (in-process, zero subprocess spawns).
+pub fn process_is_alive(pid: u32) -> bool {
+    probe_process_liveness(pid) == ProcessLivenessState::Alive
+}
+
+fn owned_process_alive(pid: u32) -> bool {
+    process_is_alive(pid)
 }
 
 #[cfg(target_os = "macos")]

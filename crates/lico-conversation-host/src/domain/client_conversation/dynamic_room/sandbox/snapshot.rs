@@ -21,6 +21,7 @@ pub(super) struct Snapshot<'a> {
 
 pub(super) fn reader(root: &Path) -> Command {
     let mut git = Command::new("git");
+    lico_foundation::platform::launch::hide_console_window(&mut git);
     // In particular, do not inherit Git trace destinations, config injection,
     // object overrides, or a helper that can fetch missing objects on a read.
     git.env_clear();
@@ -52,9 +53,9 @@ pub(super) fn reader(root: &Path) -> Command {
 fn git_path(root: &Path, name: &str) -> Result<PathBuf> {
     let bytes =
         run(reader(root).args(["rev-parse", "--path-format=absolute", "--git-path", name]))?;
-    let path = std::str::from_utf8(&bytes)?
-        .strip_suffix('\n')
-        .ok_or_else(|| anyhow!("sandbox_path_encoding_invalid"))?;
+    let raw = std::str::from_utf8(&bytes)?;
+    ensure!(raw.ends_with('\n'), "sandbox_path_encoding_invalid");
+    let path = raw.trim_end_matches(['\r', '\n']);
     ensure!(
         Path::new(path).is_absolute() && !path.contains(['\r', '\n']),
         "sandbox_path_encoding_invalid"

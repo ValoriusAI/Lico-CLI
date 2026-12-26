@@ -212,13 +212,7 @@ fn command(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        command.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
-    }
+    lico_foundation::platform::launch::configure_detached_no_window(&mut command);
     Ok(PreparedRuntimeCommand {
         command,
         _runner_image: runner_image,

@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -54,6 +55,7 @@ impl TempWorkspace {
         let data_home = root.join("data-home");
         let workspace = root.join("workspace");
         fs::create_dir_all(&data_home).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&data_home, fs::Permissions::from_mode(0o700)).unwrap();
         fs::create_dir_all(&workspace).unwrap();
         let previous_home = set_portable_data_dir_override(Some(data_home.clone()));
@@ -397,6 +399,7 @@ for raw in sys.stdin:
     )
 }
 
+#[cfg(unix)]
 #[test]
 fn generic_c14_licopkg_end_to_end_round_trip() {
     if std::env::var_os("LICOUP_HB_FIXTURE_CHILD").is_some() {

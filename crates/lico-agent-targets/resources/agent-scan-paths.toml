@@ -93,16 +93,22 @@ dirs = [
   "{local_appdata}/Microsoft/WindowsApps",
   "{local_appdata}/Microsoft/WinGet/Links",
   "{local_appdata}/pnpm",
+  "{local_appdata}/Volta/bin",
   "{local_appdata}/Programs/Microsoft VS Code/bin",
   "{local_appdata}/Programs/Microsoft VS Code Insiders/bin",
+  "{local_appdata}/Programs/cursor/resources/app/bin",
+  "{local_appdata}/Programs/Antigravity/bin",
+  "{local_appdata}/Programs/Antigravity/resources/app/bin",
   "{program_data}/chocolatey/bin",
   "{home}/scoop/shims",
   "{home}/.local/bin",
   "{home}/.npm-global/bin",
   "{home}/.cargo/bin",
   "{home}/.bun/bin",
+  "{home}/.volta/bin",
   "{program_files}/Microsoft VS Code/bin",
   "{program_files}/Microsoft VS Code Insiders/bin",
+  "{program_files}/Cursor/resources/app/bin",
   "{program_files_x86}/Microsoft VS Code/bin",
   "{program_files_x86}/Microsoft VS Code Insiders/bin",
 ]
@@ -404,8 +410,13 @@ binaries = ["dsh"]
 
 [[agents]]
 id = "devin"
-binaries = [{ path = "{home}/.local/bin" }]
+binaries = [
+  { path = "{home}/.local/bin" },
+  { oses = ["windows"], path = "{local_appdata}/devin/bin" },
+]
 config = [
+  { oses = ["windows"], path = "{appdata}/devin/config.json" },
+  { oses = ["windows"], path = "{local_appdata}/devin/credentials.toml" },
   { oses = ["macos", "linux"], path = "{xdg_config}/devin/config.json" },
   { path = "{home}/.config/devin/config.json" },
   { oses = ["macos", "linux"], path = "{xdg_data}/devin/credentials.toml" },
@@ -417,9 +428,12 @@ apps = [
 ]
 detection = [
   { path = "{home}/.devin" },
+  { oses = ["windows"], path = "{appdata}/devin" },
+  { oses = ["windows"], path = "{local_appdata}/devin" },
 ]
 history = [
   { path = "{home}/.local/share/devin/cli", kind = "devin-cli-sessions" },
+  { oses = ["windows"], path = "{local_appdata}/devin/cli", kind = "devin-cli-sessions" },
 ]
 
 [[agents]]

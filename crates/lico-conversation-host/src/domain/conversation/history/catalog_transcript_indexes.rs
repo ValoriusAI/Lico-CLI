@@ -316,20 +316,78 @@ pub(super) fn antigravity_trajectory_workspace(
 /// neighbouring protobuf field is never absorbed into it.
 pub(super) fn first_file_uri_workspace(record: &[u8]) -> Option<String> {
     const PREFIX: &[u8] = b"file:///";
-    let start = record
+    let uri_start = record
         .windows(PREFIX.len())
-        .position(|window| window == PREFIX)?
-        + PREFIX.len()
-        - 1;
-    let end = record[start..]
+        .position(|window| window == PREFIX)?;
+    let path_start = uri_start + PREFIX.len() - 1;
+    let end = record[path_start..]
         .iter()
         .position(|byte| {
             !matches!(byte, 0x20..=0x7e) || matches!(byte, b'"' | b'<' | b'>' | b'|' | b'?' | b'*')
         })
-        .map(|offset| start + offset)
+        .map(|offset| path_start + offset)
         .unwrap_or(record.len());
-    let candidate = std::str::from_utf8(&record[start..end]).ok()?;
-    bounded_project_workspace(candidate)
+    let raw_uri = std::str::from_utf8(&record[uri_start..end]).ok()?;
+    let decoded = decode_file_uri_workspace_path(raw_uri)?;
+    bounded_project_workspace(&decoded)
+}
+
+fn decode_file_uri_workspace_path(raw_uri: &str) -> Option<String> {
+    if let Ok(parsed) = url::Url::parse(raw_uri) {
+        if let Ok(path) = parsed.to_file_path() {
+            return Some(path.to_string_lossy().into_owned());
+        }
+        // Handle Windows-style `file:///D:/...` or `file:///d%3A/...` even when
+        // parsing cross-OS transcripts on Unix or non-Windows hosts.
+        let path_part = parsed.path();
+        let unescaped = percent_decode_ascii_drive(path_part);
+        if is_leading_slash_windows_drive(&unescaped) {
+            return Some(unescaped[1..].to_owned());
+        }
+        return Some(unescaped);
+    }
+    let fallback = raw_uri.strip_prefix("file://")?;
+    let unescaped = percent_decode_ascii_drive(fallback);
+    if is_leading_slash_windows_drive(&unescaped) {
+        Some(unescaped[1..].to_owned())
+    } else {
+        Some(unescaped)
+    }
+}
+
+fn percent_decode_ascii_drive(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+            && byte.is_ascii()
+            && !byte.is_ascii_control()
+        {
+            out.push(byte as char);
+            i += 3;
+            continue;
+        }
+        if let Some(ch) = raw[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn is_leading_slash_windows_drive(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes.len() == 3 || bytes[3] == b'/' || bytes[3] == b'\\')
 }
 
 pub(super) fn claude_catalog(

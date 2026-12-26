@@ -96,10 +96,9 @@ fn running_process_names_from_params(params: &Value) -> Option<BTreeSet<String>>
 
 #[cfg(windows)]
 fn current_running_process_names() -> BTreeSet<String> {
-    let Ok(output) = Command::new("tasklist")
-        .args(["/fo", "csv", "/nh"])
-        .output()
-    else {
+    let mut command = Command::new("tasklist");
+    lico_foundation::platform::launch::hide_console_window(&mut command);
+    let Ok(output) = command.args(["/fo", "csv", "/nh"]).output() else {
         return BTreeSet::new();
     };
     if !output.status.success() {

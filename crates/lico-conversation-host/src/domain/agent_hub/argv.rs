@@ -55,7 +55,9 @@ pub struct ProcessArgvRunner;
 impl ArgvRunner for ProcessArgvRunner {
     fn run(&self, program: &str, args: &[String]) -> Result<ArgvOutcome> {
         validate_program_args(program, args, ArgvKind::Lifecycle)?;
-        let output = Command::new(program)
+        let mut command = Command::new(program);
+        lico_foundation::platform::launch::hide_console_window(&mut command);
+        let output = command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

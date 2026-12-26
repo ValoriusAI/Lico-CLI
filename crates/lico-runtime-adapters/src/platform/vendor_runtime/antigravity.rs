@@ -39,7 +39,6 @@ use lico_foundation::platform::raw_execution::{
 };
 use serde_json::{Value, json};
 
-#[cfg(unix)]
 use crate::platform::turn_event_emit;
 use crate::platform::user_shell_environment;
 
@@ -298,7 +297,6 @@ pub fn cancel(session_id: &str) -> ControlDisposition {
     }
 }
 
-#[cfg(unix)]
 fn cancel_claimed(session_id: &str) -> bool {
     if session_id.is_empty() {
         return false;
@@ -1428,8 +1426,8 @@ fn run_turn_process(
     max_stdout: Option<usize>,
     max_stderr: usize,
     control_session_id: &str,
-    _event_session_id: &str,
-    _turn_id: &str,
+    event_session_id: &str,
+    turn_id: &str,
 ) -> Result<ProcessOutcome, ProtocolFailure> {
     let mut command = command;
     command.stdin(Stdio::null()).stdout(Stdio::piped());
@@ -1460,10 +1458,28 @@ fn run_turn_process(
     if registered {
         register_active_turn(control_session_id, child.pid());
     }
+    if !event_session_id.is_empty() {
+        turn_event_emit::emit_turn_event(
+            "agent.turn.accepted",
+            event_session_id,
+            turn_id,
+            json!({ "evidenceKind": "native-event" }),
+        );
+    }
     let stdout_observer = RawExecutionObserver::current();
+    let event_sid = event_session_id.to_owned();
+    let control_sid = control_session_id.to_owned();
+    let turn_id_owned = turn_id.to_owned();
     let stdout_handle = thread::spawn(move || {
         let _raw_scope = RawExecutionScope::enter(stdout_observer);
-        read_bounded_pipe(stdout, max_stdout, RawExecutionDirection::Received)
+        read_bounded_pipe_streaming(
+            stdout,
+            max_stdout,
+            RawExecutionDirection::Received,
+            &event_sid,
+            &control_sid,
+            &turn_id_owned,
+        )
     });
     let stderr_observer = RawExecutionObserver::current();
     let stderr_handle = thread::spawn(move || {
@@ -1482,6 +1498,9 @@ fn run_turn_process(
     }
     let timed_out =
         deadline.is_some() && (!stdout_handle.is_finished() || !stderr_handle.is_finished());
+    if !timed_out {
+        let _ = child.wait_for_natural_exit(Some(Instant::now() + Duration::from_secs(2)));
+    }
     let status = child.terminate_tree().ok().flatten();
     if registered {
         clear_active_turn(control_session_id);
@@ -1507,6 +1526,52 @@ fn run_turn_process(
         stderr_truncated: stderr.as_ref().is_some_and(|value| value.truncated),
         timed_out,
     })
+}
+
+#[cfg(not(unix))]
+fn read_bounded_pipe_streaming(
+    mut reader: impl Read,
+    max_output: Option<usize>,
+    direction: RawExecutionDirection,
+    event_session_id: &str,
+    control_session_id: &str,
+    turn_id: &str,
+) -> BoundedRead {
+    let max_output = max_output.unwrap_or(usize::MAX);
+    let mut buffer = vec![0u8; 8192.min(max_output.max(1))];
+    let mut collected = Vec::new();
+    let raw_observer = RawExecutionObserver::current();
+    let mut truncated = false;
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(_) => break,
+        };
+        if let Some(observer) = raw_observer.as_ref() {
+            observer.record_bytes("antigravity.pipe", direction, &buffer[..read]);
+        }
+        let remaining = max_output.saturating_sub(collected.len());
+        let take = read.min(remaining);
+        if take > 0 {
+            let slice = &buffer[..take];
+            collected.extend_from_slice(slice);
+            if !event_session_id.is_empty() && !cancel_claimed(control_session_id) {
+                let text = String::from_utf8_lossy(slice);
+                if !text.is_empty() {
+                    turn_event_emit::emit_agent_message_chunk(event_session_id, turn_id, &text);
+                }
+            }
+        }
+        if take < read {
+            truncated = true;
+            break;
+        }
+    }
+    BoundedRead {
+        text: String::from_utf8_lossy(&collected).into_owned(),
+        truncated,
+    }
 }
 
 #[cfg(not(unix))]

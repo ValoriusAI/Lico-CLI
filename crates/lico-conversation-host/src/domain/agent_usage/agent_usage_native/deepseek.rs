@@ -124,7 +124,9 @@ impl Reader {
             }),
             "DeepSeek Harness reader execution denied"
         );
-        let mut child = Command::new(node)
+        let mut command = Command::new(node);
+        lico_foundation::platform::launch::hide_console_window(&mut command);
+        let mut child = command
             .args([
                 "--input-type=module",
                 "--eval",

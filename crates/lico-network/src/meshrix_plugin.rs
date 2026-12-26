@@ -19,10 +19,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use cordinary::pactium::{
     ENVELOPE_DOMAIN_LEDGER_HEAD, PactiumQuorumMode, PactiumTrustedSigner,
-    compute_rfc6962_merkle_root, verify_pactium_flat_envelope, verify_pactium_flat_receipt,
+    compute_rfc6962_merkle_root, rfc6962_leaf_hash_value, verify_pactium_flat_envelope,
+    verify_pactium_flat_receipt,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -45,6 +47,14 @@ pub struct MeshrixTrustedSignerConfig {
     pub valid_to: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VerifiedPlanHead {
+    seq: u64,
+    root: String,
+    verified_at_unix_ms: u64,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PersistedMeshrixBinding {
@@ -54,6 +64,8 @@ struct PersistedMeshrixBinding {
     account_label: Option<String>,
     #[serde(default)]
     trusted_signers: Vec<MeshrixTrustedSignerConfig>,
+    #[serde(default)]
+    verified_plan_heads: BTreeMap<String, VerifiedPlanHead>,
     bound_at_unix_ms: u64,
     updated_at_unix_ms: u64,
 }
@@ -195,6 +207,29 @@ pub fn verify_meshrix_plan_proof(
     plan_payload: &Value,
     trusted_signers: &[MeshrixTrustedSignerConfig],
 ) -> Result<Value> {
+    let plan_id = plan_payload
+        .get("planId")
+        .or_else(|| plan_payload.pointer("/plan/planId"))
+        .and_then(Value::as_str);
+    verify_meshrix_plan_proof_strict(plan_payload, trusted_signers, plan_id, None, false)
+}
+
+/// Fail-closed `Meshrix` plan-tree `Pactium` proof verification (`P0-4`):
+/// - Pins `ENVELOPE_DOMAIN_LEDGER_HEAD` (`"pactium.v1.ledger-head"`).
+/// - Requires non-empty `trusted_signers` and a valid signed `envelope` (or `receipt`)
+///   unless `allow_unverified_tofu` is explicitly requested.
+/// - Recomputes RFC 6962 leaf hashes directly from `payload["tasks"]` and checks
+///   exact equality with `leafHashes` and `pactiumHead.root`.
+/// - Binds `envelope.planId`, `envelope.root`, `envelope.seq`, and optional
+///   `taskCount`/`treeSize` to the verified head and requested `plan_id`.
+/// - Enforces monotonic `seq >= last_verified_seq` and same-`seq` root immutability.
+pub fn verify_meshrix_plan_proof_strict(
+    plan_payload: &Value,
+    trusted_signers: &[MeshrixTrustedSignerConfig],
+    expected_plan_id: Option<&str>,
+    previous_verified: Option<(u64, Option<&str>)>,
+    allow_unverified_tofu: bool,
+) -> Result<Value> {
     let signers: Vec<PactiumTrustedSigner> = trusted_signers
         .iter()
         .map(|s| -> Result<PactiumTrustedSigner> {
@@ -214,73 +249,56 @@ pub fn verify_meshrix_plan_proof(
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned());
 
+    if let Some(expected_pid) = expected_plan_id
+        && let Some(payload_pid) = plan_payload
+            .get("planId")
+            .or_else(|| plan_payload.pointer("/plan/planId"))
+            .and_then(Value::as_str)
+    {
+        ensure!(
+            payload_pid == expected_pid,
+            "meshrix_pactium_plan_id_mismatch"
+        );
+    }
+
     let head = plan_payload
         .get("pactiumHead")
         .or_else(|| plan_payload.get("head"))
         .or_else(|| plan_payload.pointer("/plan/pactiumHead"))
-        .or_else(|| plan_payload.pointer("/plan/head"));
+        .or_else(|| plan_payload.pointer("/plan/head"))
+        .ok_or_else(|| anyhow!("meshrix_pactium_head_missing"))?;
 
     let head_root = head
-        .and_then(|h| {
-            h.get("root")
-                .or_else(|| h.get("treeRoot"))
-                .or_else(|| h.get("stateRoot"))
-                .and_then(Value::as_str)
-        })
+        .get("root")
+        .or_else(|| head.get("treeRoot"))
+        .or_else(|| head.get("stateRoot"))
+        .and_then(Value::as_str)
         .or_else(|| plan_payload.get("headRoot").and_then(Value::as_str))
-        .map(str::to_owned);
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("meshrix_pactium_head_root_missing"))?;
 
     let head_seq = head
-        .and_then(|h| {
-            h.get("seq")
-                .or_else(|| h.get("sequence"))
-                .and_then(Value::as_u64)
-        })
+        .get("seq")
+        .or_else(|| head.get("sequence"))
+        .and_then(Value::as_u64)
         .or_else(|| plan_payload.get("headSeq").and_then(Value::as_u64))
-        .unwrap_or(0);
+        .ok_or_else(|| anyhow!("meshrix_pactium_head_seq_missing"))?;
 
-    // 1. If a flat Pactium receipt or signed envelope is present, verify it
-    //    fail-closed with `cordinary::pactium`.
-    let mut receipt_verified = false;
-    let mut envelope_verified = false;
-    let mut merkle_verified = false;
-
-    if let Some(receipt) = plan_payload
-        .get("pactiumReceipt")
-        .or_else(|| head.and_then(|h| h.get("receipt")))
-        .filter(|v| v.is_object())
-        && !signers.is_empty()
-    {
-        verify_pactium_flat_receipt(receipt, &signers, &PactiumQuorumMode::Single, &now_iso)
-            .map_err(|e| anyhow!("meshrix_pactium_receipt_invalid: {e}"))?;
-        receipt_verified = true;
+    // 1. Recompute RFC 6962 leaf hashes directly over the returned `tasks` array
+    //    so a compromised relay cannot pair an authentic root with forged tasks.
+    let tasks = plan_payload
+        .get("tasks")
+        .or_else(|| plan_payload.pointer("/plan/tasks"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("meshrix_pactium_tasks_missing"))?;
+    let mut computed_leaf_hashes = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        let leaf = rfc6962_leaf_hash_value(task)
+            .map_err(|e| anyhow!("meshrix_pactium_task_hash_failed: {e}"))?;
+        computed_leaf_hashes.push(leaf);
     }
-
-    if let Some(envelope) = plan_payload
-        .get("pactiumEnvelope")
-        .or_else(|| head.and_then(|h| h.get("envelope")))
-        .filter(|v| v.is_object())
-        && !signers.is_empty()
-    {
-        let domain = envelope
-            .get("domain")
-            .and_then(Value::as_str)
-            .unwrap_or(ENVELOPE_DOMAIN_LEDGER_HEAD);
-        verify_pactium_flat_envelope(
-            envelope,
-            domain,
-            &signers,
-            &PactiumQuorumMode::Single,
-            Some(&now_iso),
-        )
-        .map_err(|e| anyhow!("meshrix_pactium_envelope_invalid: {e}"))?;
-        envelope_verified = true;
-    }
-
-    // 2. If leaf hashes + expected root are supplied, verify the RFC 6962
-    //    Merkle tree root deterministically.
     if let Some(leaves) = head
-        .and_then(|h| h.get("leafHashes"))
+        .get("leafHashes")
         .or_else(|| plan_payload.get("leafHashes"))
         .and_then(Value::as_array)
     {
@@ -292,18 +310,107 @@ pub fn verify_meshrix_plan_proof(
             leaf_strings.len() == leaves.len(),
             "meshrix_pactium_leaf_hashes_invalid"
         );
-        let computed_root = compute_rfc6962_merkle_root(&leaf_strings)
-            .map_err(|e| anyhow!("meshrix_pactium_merkle_failed: {e}"))?;
-        if let Some(ref expected) = head_root {
-            ensure!(&computed_root == expected, "meshrix_pactium_root_mismatch");
+        ensure!(
+            leaf_strings == computed_leaf_hashes,
+            "meshrix_pactium_task_leaf_mismatch"
+        );
+    }
+    let computed_root = compute_rfc6962_merkle_root(&computed_leaf_hashes)
+        .map_err(|e| anyhow!("meshrix_pactium_merkle_failed: {e}"))?;
+    ensure!(computed_root == head_root, "meshrix_pactium_root_mismatch");
+    let merkle_verified = true;
+
+    // 2. Enforce rollback and equivocation protection against last verified head.
+    if let Some((prev_seq, prev_root_opt)) = previous_verified {
+        ensure!(head_seq >= prev_seq, "meshrix_pactium_rollback_detected");
+        if head_seq == prev_seq
+            && let Some(prev_root) = prev_root_opt.filter(|r| !r.is_empty())
+        {
+            ensure!(
+                head_root == prev_root,
+                "meshrix_pactium_equivocation_detected"
+            );
         }
-        merkle_verified = true;
     }
 
-    // Fail closed if trusted signers were configured and the response provided
-    // an envelope/receipt that didn't verify, or if a claimed head root failed
-    // verification.
-    let verified = receipt_verified || envelope_verified || merkle_verified;
+    // 3. Cryptographic authority verification (fail-closed when signers empty or
+    //    envelope stripped).
+    let mut receipt_verified = false;
+    let mut envelope_verified = false;
+
+    if signers.is_empty() {
+        ensure!(allow_unverified_tofu, "meshrix_trusted_signers_required");
+    } else {
+        let receipt_opt = plan_payload
+            .get("pactiumReceipt")
+            .or_else(|| head.get("receipt"))
+            .filter(|v| v.is_object());
+        let envelope_opt = plan_payload
+            .get("pactiumEnvelope")
+            .or_else(|| head.get("envelope"))
+            .filter(|v| v.is_object());
+
+        ensure!(
+            envelope_opt.is_some() || receipt_opt.is_some(),
+            "meshrix_pactium_envelope_required"
+        );
+
+        if let Some(receipt) = receipt_opt {
+            verify_pactium_flat_receipt(receipt, &signers, &PactiumQuorumMode::Single, &now_iso)
+                .map_err(|e| anyhow!("meshrix_pactium_receipt_invalid: {e}"))?;
+            receipt_verified = true;
+        }
+
+        if let Some(envelope) = envelope_opt {
+            ensure!(
+                envelope.get("domain").and_then(Value::as_str) == Some(ENVELOPE_DOMAIN_LEDGER_HEAD),
+                "meshrix_pactium_envelope_domain_mismatch"
+            );
+            verify_pactium_flat_envelope(
+                envelope,
+                ENVELOPE_DOMAIN_LEDGER_HEAD,
+                &signers,
+                &PactiumQuorumMode::Single,
+                Some(&now_iso),
+            )
+            .map_err(|e| anyhow!("meshrix_pactium_envelope_invalid: {e}"))?;
+
+            if let Some(expected_pid) = expected_plan_id {
+                ensure!(
+                    envelope.get("planId").and_then(Value::as_str) == Some(expected_pid),
+                    "meshrix_pactium_envelope_plan_id_mismatch"
+                );
+            }
+            let env_root = envelope
+                .get("root")
+                .or_else(|| envelope.get("stateRoot"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("meshrix_pactium_envelope_root_missing"))?;
+            ensure!(
+                env_root == head_root,
+                "meshrix_pactium_envelope_root_mismatch"
+            );
+            let env_seq = envelope
+                .get("seq")
+                .or_else(|| envelope.get("sequence"))
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow!("meshrix_pactium_envelope_seq_missing"))?;
+            ensure!(env_seq == head_seq, "meshrix_pactium_envelope_seq_mismatch");
+            if let Some(env_count) = envelope
+                .get("treeSize")
+                .or_else(|| envelope.get("taskCount"))
+                .and_then(Value::as_u64)
+            {
+                ensure!(
+                    env_count == computed_leaf_hashes.len() as u64,
+                    "meshrix_pactium_envelope_count_mismatch"
+                );
+            }
+            envelope_verified = true;
+        }
+    }
+
+    let verified = merkle_verified && (envelope_verified || receipt_verified);
 
     Ok(json!({
         "singleAuthoritativeLedger": "meshrix",
@@ -354,14 +461,21 @@ pub fn bind_in(data_home: &Path, input: &Value) -> Result<Value> {
         _ => Vec::new(),
     };
     let now = now_unix_ms();
-    let bound_at_unix_ms = load_binding(data_home)?
+    let existing = load_binding(data_home)?;
+    let bound_at_unix_ms = existing
+        .as_ref()
         .map(|existing| existing.bound_at_unix_ms)
         .unwrap_or(now);
+    let verified_plan_heads = existing
+        .filter(|prev| prev.origin == origin)
+        .map(|prev| prev.verified_plan_heads)
+        .unwrap_or_default();
     let record = PersistedMeshrixBinding {
         origin: origin.clone(),
         bearer_token,
         account_label: account_label.clone(),
         trusted_signers: trusted_signers.clone(),
+        verified_plan_heads,
         bound_at_unix_ms,
         updated_at_unix_ms: now,
     };
@@ -466,7 +580,7 @@ pub fn get_plan(input: &Value) -> Result<Value> {
 }
 
 pub fn get_plan_in(data_home: &Path, input: &Value) -> Result<Value> {
-    let binding = require_binding(data_home)?;
+    let mut binding = require_binding(data_home)?;
     let plan_id = input
         .get("planId")
         .and_then(Value::as_str)
@@ -480,6 +594,11 @@ pub fn get_plan_in(data_home: &Path, input: &Value) -> Result<Value> {
         "meshrix_plan_id_invalid"
     );
 
+    let allow_unverified_tofu = input
+        .get("allowUnverifiedTofu")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
     let payload = if let Some(snapshot) = input.get("offlinePlanSnapshot") {
         snapshot.clone()
     } else {
@@ -491,7 +610,65 @@ pub fn get_plan_in(data_home: &Path, input: &Value) -> Result<Value> {
             ],
         )?
     };
-    let verification = verify_meshrix_plan_proof(&payload, &binding.trusted_signers)?;
+
+    let stored_prev = binding
+        .verified_plan_heads
+        .get(plan_id)
+        .map(|h| (h.seq, Some(h.root.as_str())));
+    let caller_prev = input
+        .get("expectedPrevSeq")
+        .and_then(Value::as_u64)
+        .map(|seq| (seq, input.get("expectedPrevRoot").and_then(Value::as_str)));
+    let previous_verified = match (stored_prev, caller_prev) {
+        (Some(a), Some(b)) => {
+            if b.0 > a.0 {
+                Some(b)
+            } else {
+                Some(a)
+            }
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    let verification = verify_meshrix_plan_proof_strict(
+        &payload,
+        &binding.trusted_signers,
+        Some(plan_id),
+        previous_verified,
+        allow_unverified_tofu,
+    )?;
+    if !allow_unverified_tofu {
+        ensure!(
+            verification["verified"].as_bool() == Some(true),
+            "meshrix_pactium_verification_failed"
+        );
+    }
+    if verification["verified"].as_bool() == Some(true)
+        && let (Some(head_root), Some(head_seq)) = (
+            verification["headRoot"].as_str(),
+            verification["headSeq"].as_u64(),
+        )
+    {
+        let should_update = binding
+            .verified_plan_heads
+            .get(plan_id)
+            .is_none_or(|prev| head_seq > prev.seq || prev.root != head_root);
+        if should_update {
+            binding.verified_plan_heads.insert(
+                plan_id.to_owned(),
+                VerifiedPlanHead {
+                    seq: head_seq,
+                    root: head_root.to_owned(),
+                    verified_at_unix_ms: now_unix_ms(),
+                },
+            );
+            binding.updated_at_unix_ms = now_unix_ms();
+            let _ = write_private_json(&meshrix_binding_path(data_home), &binding);
+        }
+    }
+
     let plan_title = payload
         .get("title")
         .or_else(|| payload.pointer("/plan/title"))
@@ -584,8 +761,10 @@ mod tests {
         let pk = RustCryptoProvider.ml_dsa_87_public(&seed);
         let pk_b64 = BASE64.encode(&pk);
 
-        let leaf1 = rfc6962_leaf_hash_value(&json!({"taskId": "t1", "status": "done"})).unwrap();
-        let leaf2 = rfc6962_leaf_hash_value(&json!({"taskId": "t2", "status": "ready"})).unwrap();
+        let task1 = json!({"id": "t1", "title": "Fix P0", "status": "done"});
+        let task2 = json!({"id": "t2", "title": "Wire A4", "status": "ready"});
+        let leaf1 = rfc6962_leaf_hash_value(&task1).unwrap();
+        let leaf2 = rfc6962_leaf_hash_value(&task2).unwrap();
         let root = compute_rfc6962_merkle_root(&[leaf1.clone(), leaf2.clone()]).unwrap();
 
         let domain = ENVELOPE_DOMAIN_LEDGER_HEAD;
@@ -596,6 +775,7 @@ mod tests {
             "planId": "plan-alpha",
             "seq": 7,
             "root": root,
+            "taskCount": 2,
         });
         let signing_input = envelope_signing_input(domain, &core).unwrap();
         let sig = RustCryptoProvider.ml_dsa_87_sign(&seed, &signing_input);
@@ -609,10 +789,7 @@ mod tests {
         let response_body = json!({
             "planId": "plan-alpha",
             "title": "Track 2 Plan",
-            "tasks": [
-                {"id": "t1", "title": "Fix P0"},
-                {"id": "t2", "title": "Wire A4"}
-            ],
+            "tasks": [task1, task2],
             "pactiumHead": {
                 "seq": 7,
                 "root": root,
@@ -679,5 +856,76 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("meshrix_pactium_root_mismatch"));
+
+        // Tampered task body with original leafHashes must fail closed!
+        let mut forged_task: Value = serde_json::from_str(&response_body).unwrap();
+        forged_task["tasks"][0]["title"] = json!("Malicious Rewritten Task");
+        let err = get_plan_in(
+            tmp.path(),
+            &json!({
+                "planId": "plan-alpha",
+                "offlinePlanSnapshot": forged_task,
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("meshrix_pactium_task_leaf_mismatch")
+        );
+
+        // Stripped envelope must fail closed when trusted_signers is configured!
+        let mut stripped_env: Value = serde_json::from_str(&response_body).unwrap();
+        stripped_env["pactiumHead"]
+            .as_object_mut()
+            .unwrap()
+            .remove("envelope");
+        let err = get_plan_in(
+            tmp.path(),
+            &json!({
+                "planId": "plan-alpha",
+                "offlinePlanSnapshot": stripped_env,
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("meshrix_pactium_envelope_required")
+        );
+
+        // Rollback to lower seq must fail closed!
+        let mut rolled_back: Value = serde_json::from_str(&response_body).unwrap();
+        rolled_back["pactiumHead"]["seq"] = json!(6);
+        let err = get_plan_in(
+            tmp.path(),
+            &json!({
+                "planId": "plan-alpha",
+                "offlinePlanSnapshot": rolled_back,
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("meshrix_pactium_rollback_detected")
+        );
+
+        // Empty trusted_signers must fail closed by default!
+        let tmp_empty = tempfile::tempdir().unwrap();
+        bind_in(
+            tmp_empty.path(),
+            &json!({
+                "origin": format!("http://{addr}"),
+                "bearerToken": "scoped-tok-123",
+            }),
+        )
+        .unwrap();
+        let err = get_plan_in(
+            tmp_empty.path(),
+            &json!({
+                "planId": "plan-alpha",
+                "offlinePlanSnapshot": serde_json::from_str::<Value>(&response_body).unwrap(),
+            }),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("meshrix_trusted_signers_required"));
     }
 }

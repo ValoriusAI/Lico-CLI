@@ -288,7 +288,9 @@ fn extract_failover_agents(response: &Value) -> (Option<String>, Option<String>)
 }
 
 fn git_rev_parse(workspace: &Path, rev: &str) -> Option<String> {
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    lico_foundation::platform::launch::hide_console_window(&mut command);
+    let output = command
         .arg("-C")
         .arg(workspace)
         .args(["rev-parse", "--verify", rev])

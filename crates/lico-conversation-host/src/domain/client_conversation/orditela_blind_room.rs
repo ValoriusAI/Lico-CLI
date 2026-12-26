@@ -10,8 +10,9 @@ use lico_agent_runtime::orditela::{
     OrditelaBridge, OrditelaDispatchRequest, OrditelaPolicyRequest,
 };
 use lico_conversation::{
-    ConversationStore, EventKind, EventPartKind, MembershipAccess, NewEventPart, Principal,
-    PrincipalKind, SectionPatch,
+    Conversation, ConversationEvent, ConversationStore, EventKind, EventPartKind, MembershipAccess,
+    NewEventPart, Principal, PrincipalKind, SectionPatch,
+    store::{WorkspaceCoordinate, derive_workspace_coordinate, normalize_scope_for_workspace},
 };
 use orditela_sdk::host::{EffectIdWire, SupervisionEvent, WakeConditionWire, YieldReasonWire};
 use serde::Deserialize;
@@ -409,6 +410,7 @@ fn dispatch_blind_room_operation(
             lico_network::blind_rooms::status_in(data_home, room_id)
         }
         "create" => lico_network::blind_rooms::create_room_in(data_home, params),
+        "configure" => lico_network::blind_rooms::configure_room_in(data_home, params),
         "join" => lico_network::blind_rooms::join_room_in(data_home, params),
         "append" => lico_network::blind_rooms::append_event_in(data_home, params),
         "sync" => lico_network::blind_rooms::sync_room_in(data_home, params),
@@ -425,11 +427,365 @@ fn dispatch_blind_room_operation(
         "invite_peer" | "invite-peer" => {
             lico_network::blind_rooms::export_peer_invite_in(data_home, params)
         }
+        "revoke_peer" | "revoke-peer" => {
+            lico_network::blind_rooms::revoke_peer_in(data_home, params)
+        }
         "join_peer" | "join-peer" => {
             lico_network::blind_rooms::join_peer_invite_in(data_home, params)
         }
         _ => Err(anyhow!("unsupported_blind_room_operation: {operation}")),
     }
+}
+
+const BLIND_EVENT_KIND: &str = "lico.conversation.event.v1";
+const BLIND_SNAPSHOT_KIND: &str = "lico.blackboard.snapshot.v1";
+const BLIND_PLAN_LINKS_KIND: &str = "lico.room.plan_links.v1";
+const BLIND_EPOCH_TRANSITION_KIND: &str = "lico.blind_room.epoch_transition.v1";
+
+fn event_part_kind_str(kind: EventPartKind) -> &'static str {
+    match kind {
+        EventPartKind::Text => "text",
+        EventPartKind::Reasoning => "reasoning",
+        EventPartKind::ToolCall => "tool_call",
+        EventPartKind::ToolResult => "tool_result",
+        EventPartKind::Artifact => "artifact",
+        EventPartKind::Diagnostic => "diagnostic",
+        EventPartKind::Metadata => "metadata",
+        EventPartKind::Image => "image",
+    }
+}
+
+fn parse_event_part_kind(raw: &str) -> EventPartKind {
+    match raw {
+        "reasoning" => EventPartKind::Reasoning,
+        "tool_call" | "toolCall" => EventPartKind::ToolCall,
+        "tool_result" | "toolResult" => EventPartKind::ToolResult,
+        "artifact" => EventPartKind::Artifact,
+        "diagnostic" => EventPartKind::Diagnostic,
+        "metadata" => EventPartKind::Metadata,
+        "image" => EventPartKind::Image,
+        _ => EventPartKind::Text,
+    }
+}
+
+fn normalize_handoff_metadata_content(raw: &str, room_cwd: Option<&str>) -> String {
+    let Ok(mut parsed) = serde_json::from_str::<Value>(raw) else {
+        return raw.to_owned();
+    };
+    if parsed.get("kind").and_then(Value::as_str) == Some("handoff")
+        && let Some(scope_arr) = parsed
+            .get_mut("handoff")
+            .and_then(|h| h.get_mut("scope"))
+            .and_then(Value::as_array_mut)
+    {
+        for item in scope_arr.iter_mut() {
+            if let Some(s) = item.as_str() {
+                *item = json!(normalize_scope_for_workspace(s, room_cwd));
+            }
+        }
+        if let Ok(serialized) = serde_json::to_string(&parsed) {
+            return serialized;
+        }
+    }
+    raw.to_owned()
+}
+
+fn serialize_event_for_blind_room(
+    conversation: &Conversation,
+    room_cwd: Option<&str>,
+    workspace_coord: Option<&WorkspaceCoordinate>,
+    ev: &ConversationEvent,
+) -> Value {
+    let text = ev
+        .parts
+        .iter()
+        .find(|p| p.kind == EventPartKind::Text)
+        .map(|p| p.content.clone())
+        .unwrap_or_default();
+    let author_principal = ev.author_membership_id.as_deref().and_then(|mid| {
+        conversation
+            .memberships
+            .iter()
+            .find(|m| m.id == mid)
+            .map(|m| {
+                json!({
+                    "id": m.principal.id,
+                    "kind": match m.principal.kind {
+                        PrincipalKind::Human => "human",
+                        PrincipalKind::Agent => "agent",
+                    },
+                    "displayName": m.principal.display_name,
+                    "agentId": m.principal.agent_id,
+                })
+            })
+    });
+    let parts_json: Vec<Value> = ev
+        .parts
+        .iter()
+        .map(|p| {
+            let content = if p.kind == EventPartKind::Metadata {
+                normalize_handoff_metadata_content(&p.content, room_cwd)
+            } else {
+                p.content.clone()
+            };
+            json!({
+                "kind": event_part_kind_str(p.kind),
+                "content": content,
+            })
+        })
+        .collect();
+    json!({
+        "kind": BLIND_EVENT_KIND,
+        "conversationId": conversation.id,
+        "eventId": ev.id,
+        "sequence": ev.sequence,
+        "authorMembershipId": ev.author_membership_id,
+        "authorPrincipal": author_principal,
+        "text": text,
+        "parts": parts_json,
+        "workspaceCoordinate": workspace_coord,
+    })
+}
+
+fn build_room_snapshot_state(store: &ConversationStore, conversation_id: &str) -> Option<Value> {
+    let board = store.room_blackboard(conversation_id).ok();
+    let plan_links = store
+        .list_meshrix_plan_links(conversation_id)
+        .unwrap_or_default();
+    let room_cwd = store.conversation_primary_working_directory(conversation_id);
+    let workspace_coord = room_cwd.as_deref().and_then(derive_workspace_coordinate);
+
+    let has_board = board
+        .as_ref()
+        .is_some_and(|b| b.revision > 0 || !b.content.trim().is_empty() || !b.sections.is_empty());
+    if !has_board && plan_links.is_empty() && workspace_coord.is_none() {
+        return None;
+    }
+
+    let (revision, content, sections) = match board {
+        Some(b) => (
+            b.revision,
+            b.content,
+            serde_json::to_value(&b.sections).unwrap_or(json!([])),
+        ),
+        None => (0, String::new(), json!([])),
+    };
+    Some(json!({
+        "kind": BLIND_SNAPSHOT_KIND,
+        "conversationId": conversation_id,
+        "revision": revision,
+        "content": content,
+        "sections": sections,
+        "meshrixPlanLinks": plan_links,
+        "workspaceCoordinate": workspace_coord,
+    }))
+}
+
+fn resolve_synced_author_membership(
+    store: &ConversationStore,
+    conversation_id: &str,
+    payload: &Value,
+) -> Option<String> {
+    let conv = store.get(conversation_id).ok()?;
+    if let Some(mid) = payload.get("authorMembershipId").and_then(Value::as_str)
+        && conv.memberships.iter().any(|m| m.id == mid)
+    {
+        return Some(mid.to_owned());
+    }
+    let principal_obj = payload.get("authorPrincipal")?.as_object()?;
+    let pid = principal_obj
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if let Some(existing) = conv.memberships.iter().find(|m| m.principal.id == pid) {
+        return Some(existing.id.clone());
+    }
+    let kind = match principal_obj.get("kind").and_then(Value::as_str) {
+        Some("agent") => PrincipalKind::Agent,
+        _ => PrincipalKind::Human,
+    };
+    let agent_id = principal_obj
+        .get("agentId")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| pid.strip_prefix("agent:").map(str::to_owned));
+    let display_name = principal_obj
+        .get("displayName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| agent_id.clone().unwrap_or_else(|| pid.to_owned()));
+    let principal = Principal {
+        id: pid.to_owned(),
+        kind,
+        display_name,
+        agent_id,
+        created_at_unix_ms: 0,
+    };
+    store
+        .add_member(conversation_id, principal, MembershipAccess::Member)
+        .ok()
+        .map(|m| m.id)
+}
+
+fn ingest_synced_meshrix_plan_links(
+    store: &ConversationStore,
+    conversation_id: &str,
+    links_val: &Value,
+    detached_val: Option<&Value>,
+) -> usize {
+    let mut imported = 0_usize;
+    if let Some(detached) = detached_val.and_then(Value::as_array) {
+        for item in detached {
+            if let Some(pid) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let _ = store.detach_meshrix_plan(conversation_id, pid);
+            }
+        }
+    }
+    if let Some(links) = links_val.as_array() {
+        for link in links {
+            let Some(plan_id) = link
+                .get("planId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(origin) = link
+                .get("meshrixOrigin")
+                .or_else(|| link.get("origin"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let title = link
+                .get("planTitle")
+                .or_else(|| link.get("title"))
+                .and_then(Value::as_str);
+            if store
+                .attach_meshrix_plan(conversation_id, plan_id, origin, title)
+                .is_ok()
+            {
+                let head_root = link.get("lastVerifiedHeadRoot").and_then(Value::as_str);
+                let head_seq = link
+                    .get("lastVerifiedSeq")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if head_root.is_some() || head_seq > 0 {
+                    let _ = store.update_meshrix_plan_verification(
+                        conversation_id,
+                        plan_id,
+                        title,
+                        head_root,
+                        head_seq,
+                    );
+                }
+                imported += 1;
+            }
+        }
+    }
+    imported
+}
+
+fn ingest_synced_snapshot_payload(
+    store: &ConversationStore,
+    conversation_id: &str,
+    raw_plaintext: &str,
+) -> (bool, usize) {
+    let Ok(parsed) = serde_json::from_str::<Value>(raw_plaintext) else {
+        return (false, 0);
+    };
+    let mut hydrated_any = false;
+
+    if let Some(sections) = parsed.get("sections").and_then(Value::as_array) {
+        for sec in sections {
+            let Some(key) = sec
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let content = sec
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if store
+                .patch_room_blackboard(&SectionPatch {
+                    conversation_id: conversation_id.to_owned(),
+                    key: key.to_owned(),
+                    content: Some(content),
+                    ..Default::default()
+                })
+                .is_ok()
+            {
+                hydrated_any = true;
+            }
+        }
+    } else if let Some(content) = parsed
+        .get("content")
+        .or_else(|| parsed.get("blackboardContent"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        && store
+            .patch_room_blackboard(&SectionPatch {
+                conversation_id: conversation_id.to_owned(),
+                key: "synced-blackboard".to_owned(),
+                content: Some(content.to_owned()),
+                ..Default::default()
+            })
+            .is_ok()
+    {
+        hydrated_any = true;
+    }
+
+    let imported_links = parsed
+        .get("meshrixPlanLinks")
+        .map(|links| ingest_synced_meshrix_plan_links(store, conversation_id, links, None))
+        .unwrap_or(0);
+    if imported_links > 0 {
+        hydrated_any = true;
+    }
+
+    (hydrated_any, imported_links)
+}
+
+/// Best-effort push of a lightweight `lico.room.plan_links.v1` delta whenever
+/// Meshrix cloud plans are attached/detached/synced on a blind-room-bound room.
+fn push_bound_room_plan_links_best_effort(
+    store: &ConversationStore,
+    data_home: &Path,
+    conversation_id: &str,
+    detached_plan_ids: &[&str],
+) {
+    let Ok(Some(binding)) = store.get_blind_room_binding(conversation_id) else {
+        return;
+    };
+    let links = store
+        .list_meshrix_plan_links(conversation_id)
+        .unwrap_or_default();
+    let payload = json!({
+        "kind": BLIND_PLAN_LINKS_KIND,
+        "conversationId": conversation_id,
+        "meshrixPlanLinks": links,
+        "detachedPlanIds": detached_plan_ids,
+    });
+    let _ = lico_network::blind_rooms::append_event_in(
+        data_home,
+        &json!({
+            "roomId": binding.room_id_hex,
+            "payload": payload,
+            "stationUrl": binding.station_url,
+            "offline": binding.station_url.trim().is_empty(),
+        }),
+    );
 }
 
 // ============================================================================
@@ -453,7 +809,7 @@ pub(super) fn promote_room_to_blind(
     if conversation_id == lico_conversation::DEFAULT_LOCAL_AGENT_GROUP_ID {
         let _ = store.ensure_default_local_group();
     }
-    let _conversation = store.get(conversation_id)?;
+    let conversation = store.get(conversation_id)?;
     let station_url = object
         .get("stationUrl")
         .or_else(|| object.get("station"))
@@ -466,20 +822,22 @@ pub(super) fn promote_room_to_blind(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    // If already bound in place, return or refresh binding without splitting the room.
-    let (room_id_hex, epoch, mut state_root_hex, created_new) =
+    // If already bound in place, refresh incrementally past `last_synced_seq`.
+    let (room_id_hex, epoch, mut state_root_hex, created_new, prior_synced_seq) =
         if let Some(existing) = store.get_blind_room_binding(conversation_id)? {
             (
                 existing.room_id_hex,
                 existing.epoch,
                 existing.last_state_root,
                 false,
+                existing.last_synced_seq,
             )
         } else {
             let mut create_params = Value::Object(object.clone());
             if let Some(obj) = create_params.as_object_mut() {
                 obj.insert("conversationId".to_owned(), json!(conversation_id));
                 obj.insert("stationUrl".to_owned(), json!(station_url));
+                obj.insert("configureStation".to_owned(), json!(!offline));
             }
             let created = lico_network::blind_rooms::create_room_in(&data_home, &create_params)?;
             let room_id = created["roomId"]
@@ -491,52 +849,61 @@ pub(super) fn promote_room_to_blind(
                 .as_str()
                 .unwrap_or_default()
                 .to_owned();
-            (room_id, epoch, root, true)
+            (room_id, epoch, root, true, 0)
         };
 
-    // Seal local conversation events (and blackboard snapshot) into the bound blind room.
+    // Paginate ALL local events incrementally past `prior_synced_seq` (no 100-event cap!)
+    // preserving author principals, HandoffCard, DecisionRequest, and workspaceCoordinate.
+    let room_cwd = store.conversation_primary_working_directory(conversation_id);
+    let workspace_coord = room_cwd.as_deref().and_then(derive_workspace_coordinate);
     let mut pushed_events = 0_usize;
-    let mut max_seq = 0_u64;
-    let page = store.page_events(conversation_id, None, 100)?;
-    for ev in &page.events {
-        let ev_seq = u64::try_from(ev.sequence.max(0)).unwrap_or(0);
-        max_seq = max_seq.max(ev_seq);
-        let text = ev
-            .parts
-            .iter()
-            .find(|p| p.kind == EventPartKind::Text)
-            .map(|p| p.content.clone())
-            .unwrap_or_default();
-        let payload = json!({
-            "kind": "lico.conversation.event.v1",
-            "conversationId": conversation_id,
-            "eventId": ev.id,
-            "sequence": ev.sequence,
-            "authorMembershipId": ev.author_membership_id,
-            "text": text,
-        });
-        let appended = lico_network::blind_rooms::append_event_in(
-            &data_home,
-            &json!({
-                "roomId": room_id_hex,
-                "payload": payload,
-                "offline": offline,
-                "stationUrl": station_url,
-                "bearerToken": object.get("bearerToken"),
-                "allowInsecureLoopback": object.get("allowInsecureLoopback").and_then(Value::as_bool).unwrap_or(false),
-                "caCertPath": object.get("caCertPath"),
-                "extraRoots": object.get("extraRoots"),
-            }),
-        )?;
-        if let Some(root) = appended["stateRootHex"].as_str() {
-            state_root_hex = root.to_owned();
+    let mut max_seq = prior_synced_seq;
+    let mut cursor_seq: i64 = i64::try_from(prior_synced_seq).unwrap_or(0);
+    loop {
+        let page = store.page_events(conversation_id, Some(cursor_seq), 100)?;
+        if page.events.is_empty() {
+            break;
         }
-        pushed_events += 1;
+        let mut advanced = false;
+        for ev in &page.events {
+            if ev.sequence <= cursor_seq {
+                continue;
+            }
+            cursor_seq = ev.sequence;
+            advanced = true;
+            let ev_seq = u64::try_from(ev.sequence.max(0)).unwrap_or(0);
+            max_seq = max_seq.max(ev_seq);
+            let payload = serialize_event_for_blind_room(
+                &conversation,
+                room_cwd.as_deref(),
+                workspace_coord.as_ref(),
+                ev,
+            );
+            let appended = lico_network::blind_rooms::append_event_in(
+                &data_home,
+                &json!({
+                    "roomId": room_id_hex,
+                    "payload": payload,
+                    "offline": offline,
+                    "stationUrl": station_url,
+                    "bearerToken": object.get("bearerToken"),
+                    "allowInsecureLoopback": object.get("allowInsecureLoopback").and_then(Value::as_bool).unwrap_or(false),
+                    "caCertPath": object.get("caCertPath"),
+                    "extraRoots": object.get("extraRoots"),
+                }),
+            )?;
+            if let Some(root) = appended["stateRootHex"].as_str() {
+                state_root_hex = root.to_owned();
+            }
+            pushed_events += 1;
+        }
+        if !advanced || page.events.len() < 100 {
+            break;
+        }
     }
 
-    if let Ok(board) = store.room_blackboard(conversation_id)
-        && (board.revision > 0 || !board.content.trim().is_empty())
-    {
+    // Compact Blackboard + attached Meshrix cloud plan links + workspaceCoordinate!
+    if let Some(snapshot_state) = build_room_snapshot_state(store, conversation_id) {
         let compacted = lico_network::blind_rooms::compact_snapshot_in(
             &data_home,
             &json!({
@@ -545,13 +912,9 @@ pub(super) fn promote_room_to_blind(
                 "stationUrl": station_url,
                 "bearerToken": object.get("bearerToken"),
                 "allowInsecureLoopback": object.get("allowInsecureLoopback").and_then(Value::as_bool).unwrap_or(false),
-                "visualState": {
-                    "kind": "lico.blackboard.snapshot.v1",
-                    "conversationId": conversation_id,
-                    "revision": board.revision,
-                    "content": board.content,
-                    "sections": board.sections,
-                },
+                "caCertPath": object.get("caCertPath"),
+                "extraRoots": object.get("extraRoots"),
+                "visualState": snapshot_state,
             }),
         )?;
         if let Some(root) = compacted["nextStateRootHex"].as_str() {
@@ -627,10 +990,113 @@ pub(super) fn sync_room_blind(
             .or_insert_with(|| json!(binding.station_url));
     }
     let synced = lico_network::blind_rooms::sync_room_in(&data_home, &sync_params)?;
+    // Also push any locally created events since the last sync if caller requested
+    // bidirectional push (default true unless `pullOnly: true` or `offline: true`).
+    let pull_only = object
+        .get("pullOnly")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut pushed_events = 0_usize;
+    let mut pushed_snapshot = false;
+    if !pull_only && let Ok(conv) = store.get(conversation_id) {
+        let room_cwd = store.conversation_primary_working_directory(conversation_id);
+        let workspace_coord = room_cwd.as_deref().and_then(derive_workspace_coordinate);
+        let mut cursor_seq = i64::try_from(binding.last_synced_seq).unwrap_or(0);
+        loop {
+            let Ok(page) = store.page_events(conversation_id, Some(cursor_seq), 100) else {
+                break;
+            };
+            if page.events.is_empty() {
+                break;
+            }
+            let mut advanced = false;
+            for ev in &page.events {
+                if ev.sequence <= cursor_seq {
+                    continue;
+                }
+                cursor_seq = ev.sequence;
+                advanced = true;
+                // Skip events that were originally imported from blind-room sync.
+                if ev
+                    .correlation_id
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with("blind:"))
+                {
+                    continue;
+                }
+                let payload = serialize_event_for_blind_room(
+                    &conv,
+                    room_cwd.as_deref(),
+                    workspace_coord.as_ref(),
+                    ev,
+                );
+                if lico_network::blind_rooms::append_event_in(
+                    &data_home,
+                    &json!({
+                        "roomId": binding.room_id_hex,
+                        "payload": payload,
+                        "offline": false,
+                        "stationUrl": object.get("stationUrl").and_then(Value::as_str).unwrap_or(&binding.station_url),
+                        "bearerToken": object.get("bearerToken"),
+                        "allowInsecureLoopback": object.get("allowInsecureLoopback").and_then(Value::as_bool).unwrap_or(false),
+                        "caCertPath": object.get("caCertPath"),
+                        "extraRoots": object.get("extraRoots"),
+                    }),
+                )
+                .is_ok()
+                {
+                    pushed_events += 1;
+                }
+            }
+            if !advanced || page.events.len() < 100 {
+                break;
+            }
+        }
+        if pushed_events > 0
+            && let Some(snapshot_state) = build_room_snapshot_state(store, conversation_id)
+            && lico_network::blind_rooms::compact_snapshot_in(
+                &data_home,
+                &json!({
+                    "roomId": binding.room_id_hex,
+                    "offline": false,
+                    "stationUrl": object.get("stationUrl").and_then(Value::as_str).unwrap_or(&binding.station_url),
+                    "bearerToken": object.get("bearerToken"),
+                    "allowInsecureLoopback": object.get("allowInsecureLoopback").and_then(Value::as_bool).unwrap_or(false),
+                    "caCertPath": object.get("caCertPath"),
+                    "extraRoots": object.get("extraRoots"),
+                    "visualState": snapshot_state,
+                }),
+            )
+            .is_ok()
+        {
+            pushed_snapshot = true;
+        }
+    }
 
     let mut imported_events = 0_usize;
     let mut undisclosed_events = 0_usize;
+    let mut imported_snapshots = 0_usize;
+    let mut imported_plan_links = 0_usize;
     let mut highest_seq = binding.last_synced_seq;
+
+    // 1. Hydrate synced snapshots (Blackboard + Meshrix cloud `planId` links!) (`WIN-P0-07`).
+    if let Some(snapshots) = synced["syncedSnapshots"].as_array() {
+        for snap in snapshots {
+            if snap["undisclosed"].as_bool() == Some(true) || snap["plaintext"].is_null() {
+                continue;
+            }
+            let raw_plaintext = snap["plaintext"].as_str().unwrap_or_default();
+            let (hydrated, links_count) =
+                ingest_synced_snapshot_payload(store, conversation_id, raw_plaintext);
+            if hydrated {
+                imported_snapshots += 1;
+            }
+            imported_plan_links += links_count;
+        }
+    }
+
+    // 2. Hydrate synced events (preserving authorMembershipId, HandoffCard, DecisionRequest,
+    //    and incremental `lico.room.plan_links.v1` deltas!).
     if let Some(events) = synced["syncedEvents"].as_array() {
         for ev in events {
             let hash = ev["eventHashHex"].as_str().unwrap_or_default();
@@ -643,36 +1109,83 @@ pub(super) fn sync_room_blind(
                 undisclosed_events += 1;
                 continue;
             }
+            let raw_plaintext = ev["plaintext"].as_str().unwrap_or_default();
+            let parsed_payload = serde_json::from_str::<Value>(raw_plaintext).ok();
+            if let Some(ref payload) = parsed_payload {
+                match payload.get("kind").and_then(Value::as_str) {
+                    Some(BLIND_EPOCH_TRANSITION_KIND) => continue,
+                    Some(BLIND_PLAN_LINKS_KIND) => {
+                        if let Some(links) = payload.get("meshrixPlanLinks") {
+                            imported_plan_links += ingest_synced_meshrix_plan_links(
+                                store,
+                                conversation_id,
+                                links,
+                                payload.get("detachedPlanIds"),
+                            );
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
             let corr = format!("blind:{hash}");
             if store.has_event_with_correlation(conversation_id, &corr)? {
                 continue;
             }
-            let raw_plaintext = ev["plaintext"].as_str().unwrap_or_default();
-            let display_text = serde_json::from_str::<Value>(raw_plaintext)
-                .ok()
-                .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_owned))
-                .unwrap_or_else(|| raw_plaintext.to_owned());
-            let parts = [
-                NewEventPart {
+
+            let author_membership_id = parsed_payload
+                .as_ref()
+                .and_then(|p| resolve_synced_author_membership(store, conversation_id, p));
+
+            let mut parts: Vec<NewEventPart> = Vec::new();
+            if let Some(raw_parts) = parsed_payload
+                .as_ref()
+                .and_then(|p| p.get("parts"))
+                .and_then(Value::as_array)
+                && !raw_parts.is_empty()
+            {
+                for part in raw_parts {
+                    let kind = parse_event_part_kind(
+                        part.get("kind").and_then(Value::as_str).unwrap_or("text"),
+                    );
+                    let content = part
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    parts.push(NewEventPart {
+                        id: String::new(),
+                        kind,
+                        content,
+                    });
+                }
+            } else {
+                let display_text = parsed_payload
+                    .as_ref()
+                    .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_owned))
+                    .unwrap_or_else(|| raw_plaintext.to_owned());
+                parts.push(NewEventPart {
                     id: String::new(),
                     kind: EventPartKind::Text,
                     content: display_text,
-                },
-                NewEventPart {
-                    id: String::new(),
-                    kind: EventPartKind::Metadata,
-                    content: json!({
-                        "kind": "blind-room.synced-event",
-                        "roomId": binding.room_id_hex,
-                        "eventHashHex": hash,
-                        "deliverySequence": delivery_seq,
-                    })
-                    .to_string(),
-                },
-            ];
+                });
+            }
+            parts.push(NewEventPart {
+                id: String::new(),
+                kind: EventPartKind::Metadata,
+                content: json!({
+                    "kind": "blind-room.synced-event",
+                    "roomId": binding.room_id_hex,
+                    "eventHashHex": hash,
+                    "deliverySequence": delivery_seq,
+                })
+                .to_string(),
+            });
+
             let _ = store.append_event(
                 conversation_id,
-                None,
+                author_membership_id.as_deref(),
                 EventKind::Message,
                 &parts,
                 Some("blind-room.sync"),
@@ -696,11 +1209,48 @@ pub(super) fn sync_room_blind(
         "ok": true,
         "conversationId": conversation_id,
         "bound": true,
+        "pushedEvents": pushed_events,
+        "pushedSnapshot": pushed_snapshot,
         "importedEvents": imported_events,
+        "importedSnapshots": imported_snapshots,
+        "importedPlanLinks": imported_plan_links,
         "undisclosedEvents": undisclosed_events,
         "binding": updated,
         "sync": synced,
     }))
+}
+
+/// Revoke a peer from a bound blind room and rotate the room epoch (`Carbon P0-2`).
+pub(super) fn revoke_room_peer(
+    store: &ConversationStore,
+    object: &Map<String, Value>,
+) -> Result<Value> {
+    let data_home = blind_room_data_home(Some(store))?;
+    let conversation_id = object
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("conversation_id_required"))?;
+    let binding = store
+        .get_blind_room_binding(conversation_id)?
+        .ok_or_else(|| anyhow!("conversation_blind_room_not_promoted"))?;
+
+    let mut params = Value::Object(object.clone());
+    if let Some(obj) = params.as_object_mut() {
+        obj.insert("roomId".to_owned(), json!(binding.room_id_hex));
+        obj.entry("stationUrl".to_owned())
+            .or_insert_with(|| json!(binding.station_url));
+    }
+    let revoked = lico_network::blind_rooms::revoke_peer_in(&data_home, &params)?;
+    let new_epoch = revoked["epoch"].as_u64().unwrap_or(binding.epoch);
+    let _ = store.update_blind_room_binding_sync(
+        conversation_id,
+        new_epoch,
+        &binding.last_state_root,
+        binding.last_synced_seq,
+    )?;
+    Ok(revoked)
 }
 
 /// Export a self-contained peer `Lico-CLI` invite token (`A2`) for an already
@@ -814,17 +1364,26 @@ pub(super) fn join_room_peer(
     let offline = object
         .get("offline")
         .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let initial_sync = if !offline && !station_url.is_empty() {
+        .unwrap_or(station_url.is_empty());
+    let mut initial_sync = None;
+    let mut initial_sync_error: Option<String> = None;
+    if !offline && !station_url.is_empty() {
         let mut sync_obj = Map::new();
         sync_obj.insert("conversationId".to_owned(), json!(conversation_id));
         if let Some(v) = object.get("allowInsecureLoopback") {
             sync_obj.insert("allowInsecureLoopback".to_owned(), v.clone());
         }
-        sync_room_blind(store, &sync_obj).ok()
-    } else {
-        None
-    };
+        if let Some(v) = object.get("caCertPath") {
+            sync_obj.insert("caCertPath".to_owned(), v.clone());
+        }
+        if let Some(v) = object.get("extraRoots") {
+            sync_obj.insert("extraRoots".to_owned(), v.clone());
+        }
+        match sync_room_blind(store, &sync_obj) {
+            Ok(synced) => initial_sync = Some(synced),
+            Err(err) => initial_sync_error = Some(err.to_string()),
+        }
+    }
 
     Ok(json!({
         "ok": true,
@@ -836,6 +1395,7 @@ pub(super) fn join_room_peer(
         "membershipId": membership.id,
         "binding": binding,
         "initialSync": initial_sync,
+        "initialSyncError": initial_sync_error,
     }))
 }
 
@@ -916,6 +1476,7 @@ pub fn execute_meshrix_plugin_rpc(
             for pid in plan_ids {
                 attached.push(s.attach_meshrix_plan(conversation_id, &pid, origin, title)?);
             }
+            push_bound_room_plan_links_best_effort(s, &data_home, conversation_id, &[]);
             Ok(json!({
                 "ok": true,
                 "conversationId": conversation_id,
@@ -936,6 +1497,9 @@ pub fn execute_meshrix_plugin_rpc(
                 required_str(params, "conversationId", "conversation_id_required")?;
             let plan_id = required_str(params, "planId", "meshrix_plan_id_required")?;
             let removed = s.detach_meshrix_plan(conversation_id, plan_id)?;
+            if removed {
+                push_bound_room_plan_links_best_effort(s, &data_home, conversation_id, &[plan_id]);
+            }
             Ok(json!({
                 "ok": true,
                 "conversationId": conversation_id,
@@ -990,7 +1554,11 @@ pub fn execute_meshrix_plugin_rpc(
                 {
                     continue;
                 }
-                let mut req = json!({ "planId": link.plan_id });
+                let mut req = json!({
+                    "planId": link.plan_id,
+                    "expectedPrevSeq": link.last_verified_seq,
+                    "expectedPrevRoot": link.last_verified_head_root,
+                });
                 if let Some(snap) = params
                     .get("offlinePlanSnapshots")
                     .and_then(|m| m.get(&link.plan_id))
@@ -999,6 +1567,11 @@ pub fn execute_meshrix_plugin_rpc(
                     req["offlinePlanSnapshot"] = snap.clone();
                 }
                 let plan_res = lico_network::meshrix_plugin::get_plan_in(&data_home, &req)?;
+                anyhow::ensure!(
+                    plan_res["pactiumVerification"]["verified"].as_bool() == Some(true),
+                    "meshrix_plan_verification_failed: {}",
+                    link.plan_id
+                );
                 let head_root = plan_res["pactiumVerification"]["headRoot"].as_str();
                 let head_seq = plan_res["pactiumVerification"]["headSeq"]
                     .as_u64()
@@ -1015,15 +1588,12 @@ pub fn execute_meshrix_plugin_rpc(
                     let task_count = plan_res["tasks"].as_array().map(Vec::len).unwrap_or(0);
                     let section_key = format!("meshrix-plan:{}", link.plan_id);
                     let summary = format!(
-                        "Meshrix Plan `{}` ({}) — {} tasks | Pactium head seq={} root={} verified={}",
+                        "Meshrix Plan `{}` ({}) — {} tasks | Pactium head seq={} root={} verified=true",
                         link.plan_id,
                         title.unwrap_or("untitled"),
                         task_count,
                         head_seq,
                         head_root.unwrap_or("none"),
-                        plan_res["pactiumVerification"]["verified"]
-                            .as_bool()
-                            .unwrap_or(false),
                     );
                     let _ = s.patch_room_blackboard(&SectionPatch {
                         conversation_id: conversation_id.to_owned(),
@@ -1039,6 +1609,9 @@ pub fn execute_meshrix_plugin_rpc(
                     "tasks": plan_res["tasks"],
                     "pactiumVerification": plan_res["pactiumVerification"],
                 }));
+            }
+            if !synced.is_empty() {
+                push_bound_room_plan_links_best_effort(s, &data_home, conversation_id, &[]);
             }
             Ok(json!({
                 "ok": true,
@@ -1075,12 +1648,14 @@ fn required_str<'a>(params: &'a Value, key: &str, code: &str) -> Result<&'a str>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::client_conversation::ConversationService;
-    use lico_agent_runtime::orditela::EmbeddedOrditelaShim;
-    use std::time::Duration;
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn conversation_room_orditela_dispatch_writes_result_back_into_room() {
+        use crate::domain::client_conversation::ConversationService;
+        use lico_agent_runtime::orditela::EmbeddedOrditelaShim;
+        use std::time::Duration;
+
         let tmp = tempfile::tempdir().expect("tempdir");
         let lico_home = tmp.path().join("lico-home");
         let ord_home = tmp.path().join("orditela-home");
@@ -1137,5 +1712,151 @@ mod tests {
             items.iter().any(|ev| ev["id"].as_str() == Some(event_id)),
             "recorded Orditela task event MUST appear in Canonical Conversation events"
         );
+    }
+
+    #[test]
+    fn blind_room_snapshot_and_event_continuity_preserves_blackboard_plans_authors_and_handoff() {
+        let mac_tmp = tempfile::tempdir().expect("mac tmp");
+        let win_tmp = tempfile::tempdir().expect("win tmp");
+        let mac_store = ConversationStore::open(mac_tmp.path()).expect("open mac store");
+        let win_store = ConversationStore::open(win_tmp.path()).expect("open win store");
+
+        let owner = Principal {
+            id: "human:mac-owner".to_owned(),
+            kind: PrincipalKind::Human,
+            display_name: "Mac Owner".to_owned(),
+            agent_id: None,
+            created_at_unix_ms: 0,
+        };
+        let conv = mac_store
+            .create_group_with_id("conv-continuity-1", "Continuity Room", owner)
+            .expect("create mac room");
+        let owner_mid = conv.memberships[0].id.clone();
+
+        // Append event carrying both text AND a HandoffCard with a Mac absolute path.
+        let mac_cwd = "/Users/__nonexistent_host__/DevSpace/LicoLand/LicoUp-CLI";
+        let handoff_meta = json!({
+            "kind": "handoff",
+            "handoff": {
+                "owner": "agent:codex",
+                "scope": [format!("{mac_cwd}/crates/lico-network/src/blind_rooms.rs")],
+                "deliverable": "Harden blind-room sync",
+            }
+        });
+        let parts = [
+            NewEventPart {
+                id: String::new(),
+                kind: EventPartKind::Text,
+                content: "Handing off to Windows desktop".to_owned(),
+            },
+            NewEventPart {
+                id: String::new(),
+                kind: EventPartKind::Metadata,
+                content: handoff_meta.to_string(),
+            },
+        ];
+        let appended = mac_store
+            .append_event(
+                "conv-continuity-1",
+                Some(&owner_mid),
+                EventKind::Message,
+                &parts,
+                None,
+                None,
+                true,
+            )
+            .expect("append mac event");
+
+        // Patch Blackboard AND attach a Meshrix cloud plan with verified head!
+        mac_store
+            .patch_room_blackboard(&SectionPatch {
+                conversation_id: "conv-continuity-1".to_owned(),
+                key: "architecture".to_owned(),
+                content: Some("Mac <-> hel1 <-> Windows unified".to_owned()),
+                ..Default::default()
+            })
+            .expect("patch blackboard");
+        mac_store
+            .attach_meshrix_plan(
+                "conv-continuity-1",
+                "plan-cloud-42",
+                "https://hel1-gateway.meshrix.io",
+                Some("Overnight Windows Continuity"),
+            )
+            .expect("attach plan");
+        mac_store
+            .update_meshrix_plan_verification(
+                "conv-continuity-1",
+                "plan-cloud-42",
+                Some("Overnight Windows Continuity"),
+                Some("sha256:abcd"),
+                9,
+            )
+            .expect("update plan verification");
+
+        // Serialize event & snapshot for blind-room transport.
+        let coord = derive_workspace_coordinate(mac_cwd);
+        let serialized_ev =
+            serialize_event_for_blind_room(&conv, Some(mac_cwd), coord.as_ref(), &appended);
+        assert_eq!(
+            serialized_ev["authorPrincipal"]["id"],
+            json!("human:mac-owner")
+        );
+        let meta_part_str = serialized_ev["parts"][1]["content"].as_str().unwrap();
+        let parsed_meta: Value = serde_json::from_str(meta_part_str).unwrap();
+        assert_eq!(
+            parsed_meta["handoff"]["scope"][0],
+            json!("crates/lico-network/src/blind_rooms.rs")
+        );
+
+        let snapshot_val = build_room_snapshot_state(&mac_store, "conv-continuity-1")
+            .expect("snapshot state present");
+        let snapshot_text = snapshot_val.to_string();
+
+        // Hydrate on Windows store!
+        let win_peer = Principal {
+            id: "human:win-device".to_owned(),
+            kind: PrincipalKind::Human,
+            display_name: "Windows Desktop".to_owned(),
+            agent_id: None,
+            created_at_unix_ms: 0,
+        };
+        win_store
+            .create_group_with_id("conv-continuity-1", "Continuity Room", win_peer)
+            .expect("create win room");
+
+        let (hydrated, imported_links) =
+            ingest_synced_snapshot_payload(&win_store, "conv-continuity-1", &snapshot_text);
+        assert!(hydrated);
+        assert_eq!(imported_links, 1);
+
+        let win_board = win_store
+            .room_blackboard("conv-continuity-1")
+            .expect("win blackboard");
+        assert!(win_board.sections.iter().any(|s| {
+            s.key == "architecture"
+                && s.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("Windows unified"))
+        }));
+
+        let win_links = win_store
+            .list_meshrix_plan_links("conv-continuity-1")
+            .expect("win plan links");
+        assert_eq!(win_links.len(), 1);
+        assert_eq!(win_links[0].plan_id, "plan-cloud-42");
+        assert_eq!(
+            win_links[0].meshrix_origin,
+            "https://hel1-gateway.meshrix.io"
+        );
+        assert_eq!(win_links[0].last_verified_seq, 9);
+        assert_eq!(
+            win_links[0].last_verified_head_root.as_deref(),
+            Some("sha256:abcd")
+        );
+
+        let resolved_author =
+            resolve_synced_author_membership(&win_store, "conv-continuity-1", &serialized_ev);
+        assert!(resolved_author.is_some());
     }
 }

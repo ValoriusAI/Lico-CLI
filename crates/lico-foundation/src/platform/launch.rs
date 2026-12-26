@@ -41,6 +41,47 @@ pub const SYSTEM_KEYS: &[&str] = &[
     "LOGNAME",
 ];
 
+/// Win32 creation flag suppressing console window allocation for console children.
+pub const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Win32 creation flag starting a child in its own process group.
+pub const WINDOWS_CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+/// Win32 creation flags for detached background daemons/sidecars without a console window.
+///
+/// NOTE: Never combine `DETACHED_PROCESS (0x0000_0008)` with `CREATE_NO_WINDOW (0x0800_0000)`:
+/// Win32 `CreateProcessW` rejects that combination with `ERROR_INVALID_PARAMETER (87)`.
+pub const WINDOWS_DETACHED_NO_WINDOW_FLAGS: u32 =
+    WINDOWS_CREATE_NO_WINDOW | WINDOWS_CREATE_NEW_PROCESS_GROUP;
+
+/// Suppress console window flashing when spawning a child process on Windows.
+/// No-op on non-Windows targets.
+pub fn hide_console_window(command: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(WINDOWS_CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+    }
+}
+
+/// Configure a Windows child process to run detached in its own process group
+/// without allocating or flashing a console window. No-op on non-Windows targets.
+pub fn configure_detached_no_window(command: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(WINDOWS_DETACHED_NO_WINDOW_FLAGS);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+    }
+}
+
 /// Keep the same locator and lease directory without forwarding launch overrides.
 pub fn configure_child(command: &mut std::process::Command) {
     command.env_clear();
@@ -182,5 +223,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(args, ["agent", "run", "--", "--owner-pid", "1"]);
+    }
+
+    #[test]
+    fn windows_detached_flags_never_combine_detached_process_with_create_no_window() {
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        assert_eq!(WINDOWS_DETACHED_NO_WINDOW_FLAGS, 0x0800_0200);
+        assert_eq!(WINDOWS_DETACHED_NO_WINDOW_FLAGS & DETACHED_PROCESS, 0);
+        assert_ne!(
+            WINDOWS_DETACHED_NO_WINDOW_FLAGS & WINDOWS_CREATE_NO_WINDOW,
+            0
+        );
+        assert_ne!(
+            WINDOWS_DETACHED_NO_WINDOW_FLAGS & WINDOWS_CREATE_NEW_PROCESS_GROUP,
+            0
+        );
     }
 }

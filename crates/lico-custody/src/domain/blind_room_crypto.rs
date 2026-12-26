@@ -16,7 +16,8 @@ use cordinary::pactium::{
     DagNode, DagVerdict, HashDagVerifier, KeyResolver, encode_hex, sign_envelope,
 };
 use cordinary::provider::{
-    AgreementProvider, DigestProvider, PqSignatureProvider, RustCryptoProvider,
+    AeadProvider, AgreementProvider, DigestProvider, KdfProvider, PqSignatureProvider,
+    RustCryptoProvider,
 };
 use cordinary::threshold::{
     combine_shares, derive_epoch_blind_token, sign_quorum_receipt, split_secret_seeded,
@@ -238,6 +239,180 @@ pub fn rotate_room_epoch(
         .map_err(|e| anyhow!("blind_room_rotate_failed: {e}"));
     entropy.zeroize();
     res
+}
+
+/// Re-wrap a historical epoch's secret (held by `sender_identity` via
+/// `sender_wrapped`) to `recipient` using hybrid `X25519 + ML-KEM-768`,
+/// preserving the historical epoch's exact `tree_root_digest` so the recipient
+/// can call [`join_room_epoch`] for historical Epoch `0..=E` events and snapshots
+/// (same-owner multi-device handoff with `includeHistory: true`).
+pub fn rewrap_epoch_key_for_recipient(
+    room_id: [u8; 32],
+    epoch: u64,
+    historical_members: Vec<RoomMemberKey>,
+    sender_identity: &EndpointPqIdentity,
+    sender_wrapped: &WrappedEpochKey,
+    recipient: &RoomMemberKey,
+) -> Result<WrappedEpochKey> {
+    const D_EPOCH_WRAP_KEY: &[u8] = b"CORDINARY-V1/ROOM/EPOCH-WRAP-KEY\0";
+    const D_EPOCH_WRAP_AAD: &[u8] = b"CORDINARY-V1/ROOM/EPOCH-WRAP-AAD\0";
+
+    // Validate & recover canonical `tree_root_digest` via Cordinary's own verifier.
+    let state = join_room_epoch(
+        room_id,
+        epoch,
+        historical_members,
+        sender_identity,
+        sender_wrapped,
+    )?;
+
+    // Unwrap sender's historical epoch secret using identical hybrid KDF + AAD.
+    let mut x25519_shared = RustCryptoProvider
+        .x25519(
+            sender_identity.x25519_secret(),
+            &sender_wrapped.sender_x25519_public,
+        )
+        .map_err(|e| anyhow!("blind_room_rewrap_x25519_failed: {e}"))?;
+    let mut ml_kem_shared = RustCryptoProvider
+        .ml_kem_768_decapsulate(
+            sender_identity.ml_kem_768_seed(),
+            &sender_wrapped.ml_kem_ciphertext,
+        )
+        .map_err(|e| anyhow!("blind_room_rewrap_kem_decaps_failed: {e}"))?;
+    let mut unwrap_ikm = [0_u8; 64];
+    unwrap_ikm[..32].copy_from_slice(&x25519_shared);
+    unwrap_ikm[32..].copy_from_slice(&ml_kem_shared);
+    x25519_shared.zeroize();
+    ml_kem_shared.zeroize();
+
+    let mut unwrap_info = Vec::with_capacity(D_EPOCH_WRAP_KEY.len() + 32 + 8 + 32);
+    unwrap_info.extend_from_slice(D_EPOCH_WRAP_KEY);
+    unwrap_info.extend_from_slice(&room_id);
+    unwrap_info.extend_from_slice(&epoch.to_be_bytes());
+    unwrap_info.extend_from_slice(&sender_wrapped.recipient_endpoint);
+    let mut unwrap_key = [0_u8; 32];
+    RustCryptoProvider
+        .hkdf_sha256(&room_id, &unwrap_ikm, &unwrap_info, &mut unwrap_key)
+        .map_err(|e| anyhow!("blind_room_rewrap_hkdf_failed: {e}"))?;
+    unwrap_ikm.zeroize();
+
+    let mut unwrap_aad = Vec::with_capacity(D_EPOCH_WRAP_AAD.len() + 32 + 8 + 32 + 32);
+    unwrap_aad.extend_from_slice(D_EPOCH_WRAP_AAD);
+    unwrap_aad.extend_from_slice(&room_id);
+    unwrap_aad.extend_from_slice(&epoch.to_be_bytes());
+    unwrap_aad.extend_from_slice(&state.tree_root_digest);
+    unwrap_aad.extend_from_slice(&sender_wrapped.recipient_endpoint);
+    let mut epoch_secret_vec = RustCryptoProvider
+        .open(
+            &unwrap_key,
+            &sender_wrapped.nonce,
+            &unwrap_aad,
+            &sender_wrapped.wrapped_epoch_secret,
+        )
+        .map_err(|e| anyhow!("blind_room_rewrap_open_failed: {e}"))?;
+    unwrap_key.zeroize();
+    if epoch_secret_vec.len() != 32 {
+        epoch_secret_vec.zeroize();
+        return Err(anyhow!("blind_room_rewrap_secret_len_invalid"));
+    }
+
+    // Wrap the exact historical epoch secret to `recipient`.
+    let mut eph_x25519 = random_32();
+    let mut kem_entropy = random_32();
+    let nonce = random_12();
+    let sender_x25519_public = RustCryptoProvider.x25519_public(&eph_x25519);
+    let mut recip_x25519_shared = RustCryptoProvider
+        .x25519(&eph_x25519, &recipient.x25519_public)
+        .map_err(|e| anyhow!("blind_room_rewrap_recip_x25519_failed: {e}"))?;
+    let (ml_kem_ciphertext, mut recip_kem_shared) = RustCryptoProvider
+        .ml_kem_768_encapsulate(&recipient.ml_kem_768_public, &kem_entropy)
+        .map_err(|e| anyhow!("blind_room_rewrap_kem_encaps_failed: {e}"))?;
+    eph_x25519.zeroize();
+    kem_entropy.zeroize();
+
+    let mut wrap_ikm = [0_u8; 64];
+    wrap_ikm[..32].copy_from_slice(&recip_x25519_shared);
+    wrap_ikm[32..].copy_from_slice(&recip_kem_shared);
+    recip_x25519_shared.zeroize();
+    recip_kem_shared.zeroize();
+
+    let mut wrap_info = Vec::with_capacity(D_EPOCH_WRAP_KEY.len() + 32 + 8 + 32);
+    wrap_info.extend_from_slice(D_EPOCH_WRAP_KEY);
+    wrap_info.extend_from_slice(&room_id);
+    wrap_info.extend_from_slice(&epoch.to_be_bytes());
+    wrap_info.extend_from_slice(&recipient.endpoint_id);
+    let mut wrap_key = [0_u8; 32];
+    RustCryptoProvider
+        .hkdf_sha256(&room_id, &wrap_ikm, &wrap_info, &mut wrap_key)
+        .map_err(|e| anyhow!("blind_room_rewrap_wrap_hkdf_failed: {e}"))?;
+    wrap_ikm.zeroize();
+
+    let mut wrap_aad = Vec::with_capacity(D_EPOCH_WRAP_AAD.len() + 32 + 8 + 32 + 32);
+    wrap_aad.extend_from_slice(D_EPOCH_WRAP_AAD);
+    wrap_aad.extend_from_slice(&room_id);
+    wrap_aad.extend_from_slice(&epoch.to_be_bytes());
+    wrap_aad.extend_from_slice(&state.tree_root_digest);
+    wrap_aad.extend_from_slice(&recipient.endpoint_id);
+    let wrapped_epoch_secret = RustCryptoProvider
+        .seal(&wrap_key, &nonce, &wrap_aad, &epoch_secret_vec)
+        .map_err(|e| anyhow!("blind_room_rewrap_seal_failed: {e}"))?;
+    wrap_key.zeroize();
+    epoch_secret_vec.zeroize();
+
+    Ok(WrappedEpochKey {
+        recipient_endpoint: recipient.endpoint_id,
+        sender_x25519_public,
+        ml_kem_ciphertext,
+        nonce,
+        wrapped_epoch_secret,
+    })
+}
+
+/// Seal a local blind-room custody secret (PQ seeds or bearer token) under a
+/// 32-byte data-home custody key using HKDF-SHA256 + ChaCha20-Poly1305 AEAD.
+pub fn seal_local_custody_blob(
+    master_key: &[u8; 32],
+    context: &[u8],
+    plaintext: &[u8],
+) -> Result<([u8; 12], Vec<u8>)> {
+    let mut subkey = [0_u8; 32];
+    RustCryptoProvider
+        .hkdf_sha256(
+            b"LICO-V1/BLIND-ROOM-CUSTODY-SALT\0",
+            master_key,
+            context,
+            &mut subkey,
+        )
+        .map_err(|e| anyhow!("blind_room_custody_kdf_failed: {e}"))?;
+    let nonce = random_12();
+    let sealed = RustCryptoProvider
+        .seal(&subkey, &nonce, context, plaintext)
+        .map_err(|e| anyhow!("blind_room_custody_seal_failed: {e}"))?;
+    subkey.zeroize();
+    Ok((nonce, sealed))
+}
+
+/// Open a local blind-room custody secret sealed by [`seal_local_custody_blob`].
+pub fn open_local_custody_blob(
+    master_key: &[u8; 32],
+    context: &[u8],
+    nonce: &[u8; 12],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>> {
+    let mut subkey = [0_u8; 32];
+    RustCryptoProvider
+        .hkdf_sha256(
+            b"LICO-V1/BLIND-ROOM-CUSTODY-SALT\0",
+            master_key,
+            context,
+            &mut subkey,
+        )
+        .map_err(|e| anyhow!("blind_room_custody_kdf_failed: {e}"))?;
+    let opened = RustCryptoProvider
+        .open(&subkey, nonce, context, ciphertext)
+        .map_err(|e| anyhow!("blind_room_custody_open_failed: {e}"))?;
+    subkey.zeroize();
+    Ok(opened)
 }
 
 /// Seal one room event with an independent per-event `DEK` (`D-03-92`).
@@ -629,5 +804,49 @@ mod tests {
             combine_threshold_secret(&shares[..1], &commit).is_err(),
             "1-of-3 share MUST NOT reconstruct 2-of-3 secret"
         );
+    }
+
+    #[test]
+    fn rewrap_historical_epoch_lets_new_device_decrypt_epoch_zero_events_and_snapshots() {
+        let mac = EndpointPqIdentity::generate();
+        let win = EndpointPqIdentity::generate();
+        let room_id = [0xAB_u8; 32];
+        let epoch0_members = vec![mac.to_room_member_key(MemberRole::StateAuthority)];
+        let (mac_e0, wrapped_e0) =
+            create_room_genesis(room_id, epoch0_members.clone()).expect("genesis");
+        let ev0 = seal_event(&mac_e0, &[], b"mac epoch 0 message").expect("seal ev0");
+        let snap0 = seal_snapshot(&mac_e0, [0_u8; 32], &[ev0.payload_cid], b"mac blackboard")
+            .expect("seal snap0");
+
+        let win_member = win.to_room_member_key(MemberRole::Member);
+        let rewrapped_e0 = rewrap_epoch_key_for_recipient(
+            room_id,
+            0,
+            epoch0_members.clone(),
+            &mac,
+            &wrapped_e0[0],
+            &win_member,
+        )
+        .expect("rewrap e0");
+
+        let win_e0 =
+            join_room_epoch(room_id, 0, epoch0_members, &win, &rewrapped_e0).expect("win join e0");
+        assert_eq!(
+            open_room_event(&win_e0, &ev0).expect("win open ev0"),
+            b"mac epoch 0 message"
+        );
+        assert_eq!(
+            open_room_snapshot(&win_e0, &snap0).expect("win open snap0"),
+            b"mac blackboard"
+        );
+
+        let master_key = [0x55_u8; 32];
+        let (nonce, ct) =
+            seal_local_custody_blob(&master_key, b"ctx:identity", b"secret-seed-material")
+                .expect("seal custody");
+        assert_ne!(ct, b"secret-seed-material");
+        let pt = open_local_custody_blob(&master_key, b"ctx:identity", &nonce, &ct).expect("open");
+        assert_eq!(pt, b"secret-seed-material");
+        assert!(open_local_custody_blob(&master_key, b"ctx:wrong", &nonce, &ct).is_err());
     }
 }

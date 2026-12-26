@@ -65,7 +65,10 @@ pub use recovery::{ColdRecoverableConversationStore, ColdRecoveryReport};
 pub use telostate_bridge::{
     AgentWakeContext, ConciseTimelineEntry, DOC_BLACKBOARD, DOC_BLIND_ROOM_BINDING,
     DOC_MESHRIX_PLAN_LINKS, DOC_ROSTER, DOC_RUNTIME_BINDINGS, DOC_WRITE_SCOPES, DecisionOption,
-    DecisionRequest, HandoffCard, ScopeCollision, WriteScopeClaim, strip_blob_handle,
+    DecisionRequest, HandoffCard, ScopeCollision, WorkspaceCoordinate, WriteScopeClaim,
+    default_local_workspace_roots, derive_workspace_coordinate, is_cross_os_absolute_path,
+    is_posix_absolute_path, is_windows_drive_path, normalize_scope_for_workspace,
+    normalize_scope_path, resolve_portable_working_directory, scopes_overlap, strip_blob_handle,
 };
 
 pub const DEFAULT_EVENT_PAGE_SIZE: usize = 20;

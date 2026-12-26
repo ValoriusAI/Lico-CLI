@@ -798,12 +798,11 @@ fn marketplace_full_lifecycle_hot_update_consent_gate_rollback_and_isolation() {
     // Re-check file:// catalog support and purge cleanup.
     let file_cat_path = tmp.path().join("local-catalog.json");
     fs::write(&file_cat_path, serde_json::to_vec(&cat_v1).unwrap()).unwrap();
+    let file_cat_url = url::Url::from_file_path(&file_cat_path)
+        .expect("file catalog url")
+        .to_string();
     market
-        .add_source(
-            "local-file",
-            &format!("file://{}", file_cat_path.display()),
-            true,
-        )
+        .add_source("local-file", &file_cat_url, true)
         .unwrap();
     let _ = fs::remove_dir_all(&sandbox_data_dir);
     let _ = PermissionDecisionKind::AllowAlways;

@@ -62,6 +62,7 @@ impl CliClient {
             .ok_or_else(|| anyhow!("mcp_cli_binary_required"))?;
         let root = lico_foundation::platform::paths::portable_data_dir()?;
         let mut command = Command::new(binary);
+        lico_foundation::platform::launch::hide_console_window(&mut command);
         command.env_clear().arg("--data-home").arg(root);
         // The CLI's admission lease is next to the locator, not the selected root.
         for key in ["PATH", "HOME", "USERPROFILE", "APPDATA", "XDG_CONFIG_HOME"] {

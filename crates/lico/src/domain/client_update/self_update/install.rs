@@ -179,7 +179,9 @@ pub(super) fn installed_version(path: &Path) -> Result<semver::Version> {
     super::super::workspace::mac_acl::reject_write_grants(path)?;
     #[cfg(windows)]
     crate::platform::windows_update_security::trusted_path(path)?;
-    let mut child = Command::new(path)
+    let mut command = Command::new(path);
+    lico_foundation::platform::launch::hide_console_window(&mut command);
+    let mut child = command
         .arg("--version")
         .stdin(Stdio::null())
         .stderr(Stdio::null())

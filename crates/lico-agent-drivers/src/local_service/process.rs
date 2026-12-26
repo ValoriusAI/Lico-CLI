@@ -51,11 +51,7 @@ pub fn spawn_detached(command: &mut Command) -> Result<u32, SpawnFailure> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as WindowsCommandExt;
-        command.creation_flags(0x0000_0008 | 0x0000_0200 | 0x0800_0000);
-    }
+    lico_foundation::platform::launch::configure_detached_no_window(command);
     command
         .spawn()
         .map(|child| child.id())
@@ -135,17 +131,7 @@ pub fn alive(pid: Option<u32>) -> bool {
     }
     #[cfg(windows)]
     {
-        Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {}", pid)])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .map(|output| {
-                output.status.success()
-                    && output.stdout.len() <= 64 * 1024
-                    && String::from_utf8_lossy(&output.stdout).contains(&pid.to_string())
-            })
-            .unwrap_or(false)
+        lico_foundation::platform::process_supervisor::process_is_alive(pid)
     }
 }
 
@@ -171,7 +157,9 @@ fn terminate(pid: u32, force: bool) -> Result<()> {
         if force {
             args.push("/F".to_string());
         }
-        let status = Command::new("taskkill")
+        let mut command = Command::new("taskkill");
+        lico_foundation::platform::launch::hide_console_window(&mut command);
+        let status = command
             .args(args)
             .stdout(Stdio::null())
             .stderr(Stdio::null())

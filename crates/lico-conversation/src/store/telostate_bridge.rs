@@ -123,8 +123,194 @@ pub struct AgentWakeContext {
     pub active_write_scopes: Vec<WriteScopeClaim>,
 }
 
-fn normalize_scope_path(raw: &str) -> String {
-    let trimmed = raw.trim().replace('\\', "/");
+/// Portable cross-OS repository coordinate derived from a host-local workspace
+/// directory (`/Users/.../DevSpace/<Org>/<Repo>` <-> `D:\DevSpace\<Org>\<Repo>`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceCoordinate {
+    pub repo_slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_relative_subpath: Option<String>,
+}
+
+/// Returns `true` when `raw` looks like a Windows drive path (`C:\...`, `D:/...`, `\\?\D:\...`).
+pub fn is_windows_drive_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let bytes = rest.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Returns `true` when `raw` is a POSIX absolute path (`/Users/...`).
+pub fn is_posix_absolute_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with('/') && !trimmed.starts_with("//")
+}
+
+/// Returns `true` when `raw` is an absolute path on either POSIX or Windows.
+pub fn is_cross_os_absolute_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    Path::new(trimmed).is_absolute()
+        || is_windows_drive_path(trimmed)
+        || is_posix_absolute_path(trimmed)
+}
+
+/// Strip Win32 verbatim prefix and normalize path separators to forward slashes.
+fn canonical_slashes(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!("//{rest}"))
+        .unwrap_or_else(|| trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed).to_owned());
+    stripped.replace('\\', "/")
+}
+
+/// Derive a portable `<Org>/<Repo>` + optional subpath coordinate from a host
+/// working directory so Mac (`/Users/.../DevSpace/LicoLand/LicoUp`) and Windows
+/// (`D:\DevSpace\LicoLand\LicoUp`) rooms resolve to the same logical repository.
+pub fn derive_workspace_coordinate(raw_dir: &str) -> Option<WorkspaceCoordinate> {
+    let normalized = canonical_slashes(raw_dir);
+    let segments: Vec<&str> = normalized
+        .split('/')
+        .filter(|s| !s.is_empty() && !(s.len() == 2 && s.ends_with(':')))
+        .collect();
+    if segments.is_empty() {
+        return None;
+    }
+    const MARKERS: &[&str] = &[
+        "devspace",
+        "workspaces",
+        "workspace",
+        "projects",
+        "repos",
+        "src",
+    ];
+    for marker in MARKERS {
+        if let Some(pos) = segments
+            .iter()
+            .position(|seg| seg.eq_ignore_ascii_case(marker))
+        {
+            let tail = &segments[pos + 1..];
+            if tail.len() >= 2 {
+                let repo_slug = format!("{}/{}", tail[0], tail[1]);
+                let sub = if tail.len() > 2 {
+                    Some(tail[2..].join("/"))
+                } else {
+                    None
+                };
+                return Some(WorkspaceCoordinate {
+                    repo_slug,
+                    repo_relative_subpath: sub,
+                });
+            }
+            if tail.len() == 1 {
+                return Some(WorkspaceCoordinate {
+                    repo_slug: tail[0].to_owned(),
+                    repo_relative_subpath: None,
+                });
+            }
+        }
+    }
+    if segments.len() >= 2 {
+        let n = segments.len();
+        return Some(WorkspaceCoordinate {
+            repo_slug: format!("{}/{}", segments[n - 2], segments[n - 1]),
+            repo_relative_subpath: None,
+        });
+    }
+    Some(WorkspaceCoordinate {
+        repo_slug: segments[0].to_owned(),
+        repo_relative_subpath: None,
+    })
+}
+
+/// Default local workspace search roots used when rebinding a cross-OS synced
+/// `working_directory` onto the current host.
+pub fn default_local_workspace_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for var in ["LICO_WORKSPACE_ROOT", "DEVSPACE_ROOT"] {
+        if let Some(val) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            let pb = PathBuf::from(val);
+            if !roots.contains(&pb) {
+                roots.push(pb);
+            }
+        }
+    }
+    if let Some(home) = lico_foundation::platform::paths::user_home_from_env() {
+        for sub in ["DevSpace", "devspace", "workspace", "projects"] {
+            let pb = home.join(sub);
+            if !roots.contains(&pb) {
+                roots.push(pb);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        for candidate in [r"D:\DevSpace", r"C:\DevSpace", r"D:\lico-win-stage\src"] {
+            let pb = PathBuf::from(candidate);
+            if !roots.contains(&pb) {
+                roots.push(pb);
+            }
+        }
+    }
+    roots
+}
+
+/// Resolve a potentially foreign-OS `working_directory` against `local_roots`
+/// using `coordinate` (or a derived coordinate from `raw_dir`). Returns the
+/// original path immediately if it already exists locally.
+pub fn resolve_portable_working_directory(
+    raw_dir: &str,
+    coordinate: Option<&WorkspaceCoordinate>,
+    local_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    let trimmed = raw_dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let direct = PathBuf::from(trimmed);
+    if direct.is_dir() {
+        return Some(direct);
+    }
+    let derived;
+    let coord = match coordinate {
+        Some(c) if !c.repo_slug.trim().is_empty() => c,
+        _ => {
+            derived = derive_workspace_coordinate(trimmed)?;
+            &derived
+        }
+    };
+    let repo_tail = coord
+        .repo_slug
+        .rsplit('/')
+        .next()
+        .unwrap_or(&coord.repo_slug);
+    for root in local_roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut candidates = vec![root.join(&coord.repo_slug)];
+        if repo_tail != coord.repo_slug {
+            candidates.push(root.join(repo_tail));
+        }
+        for mut candidate in candidates {
+            if let Some(sub) = coord
+                .repo_relative_subpath
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                candidate = candidate.join(sub);
+            }
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+pub fn normalize_scope_path(raw: &str) -> String {
+    let trimmed = canonical_slashes(raw);
     let stripped = trimmed
         .trim_start_matches("./")
         .trim_end_matches('/')
@@ -136,15 +322,72 @@ fn normalize_scope_path(raw: &str) -> String {
     }
 }
 
-fn scopes_overlap(a: &str, b: &str) -> bool {
-    let na = normalize_scope_path(a);
-    let nb = normalize_scope_path(b);
-    if na == "." || nb == "." || na == "*" || nb == "*" || na == nb {
+/// Normalize a `HandoffCard` or `WriteScopeClaim` path relative to `workspace_root`
+/// (producing portable forward-slash repo-relative coordinates across Mac & Windows).
+pub fn normalize_scope_for_workspace(raw: &str, workspace_root: Option<&str>) -> String {
+    let norm_raw = normalize_scope_path(raw);
+    if let Some(root) = workspace_root.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm_root = normalize_scope_path(root);
+        let case_insensitive =
+            cfg!(windows) || is_windows_drive_path(&norm_raw) || is_windows_drive_path(&norm_root);
+        if norm_raw == norm_root || (case_insensitive && norm_raw.eq_ignore_ascii_case(&norm_root))
+        {
+            return ".".to_owned();
+        }
+        let prefix = format!("{norm_root}/");
+        if let Some(rest) = norm_raw.strip_prefix(&prefix) {
+            return normalize_scope_path(rest);
+        }
+        if case_insensitive
+            && norm_raw.len() > prefix.len()
+            && norm_raw[..prefix.len()].eq_ignore_ascii_case(&prefix)
+        {
+            return normalize_scope_path(&norm_raw[prefix.len()..]);
+        }
+    }
+    norm_raw
+}
+
+fn scope_key_for_compare(raw: &str, case_insensitive: bool) -> String {
+    let norm = normalize_scope_path(raw);
+    if case_insensitive {
+        norm.to_ascii_lowercase()
+    } else {
+        norm
+    }
+}
+
+fn path_segments_overlap(a: &str, b: &str) -> bool {
+    if a == "." || b == "." || a == "*" || b == "*" || a == b {
         return true;
     }
-    let pa = Path::new(&na);
-    let pb = Path::new(&nb);
+    let pa = Path::new(a);
+    let pb = Path::new(b);
     pa.starts_with(pb) || pb.starts_with(pa)
+}
+
+pub fn scopes_overlap(a: &str, b: &str) -> bool {
+    let case_insensitive = cfg!(windows) || is_windows_drive_path(a) || is_windows_drive_path(b);
+    let na = scope_key_for_compare(a, case_insensitive);
+    let nb = scope_key_for_compare(b, case_insensitive);
+    if path_segments_overlap(&na, &nb) {
+        return true;
+    }
+    // Cross-OS absolute path check: if one claim came from Mac (`/Users/.../DevSpace/Org/Repo/sub`)
+    // and the other from Windows (`D:\DevSpace\Org\Repo\sub`), compare their portable coordinates.
+    if is_cross_os_absolute_path(a)
+        && is_cross_os_absolute_path(b)
+        && let (Some(ca), Some(cb)) = (
+            derive_workspace_coordinate(a),
+            derive_workspace_coordinate(b),
+        )
+        && ca.repo_slug.eq_ignore_ascii_case(&cb.repo_slug)
+    {
+        let sub_a = scope_key_for_compare(ca.repo_relative_subpath.as_deref().unwrap_or("."), true);
+        let sub_b = scope_key_for_compare(cb.repo_relative_subpath.as_deref().unwrap_or("."), true);
+        return path_segments_overlap(&sub_a, &sub_b);
+    }
+    false
 }
 
 fn format_blob_handle(digest: &str) -> String {
@@ -697,10 +940,11 @@ impl ConversationStore {
         block_on_collision: bool,
     ) -> StoreResult<Vec<ScopeCollision>> {
         self.ensure_telostate_dialogue(conversation_id)?;
+        let room_cwd = self.conversation_primary_working_directory(conversation_id);
         claim.scope = claim
             .scope
             .iter()
-            .map(|s| normalize_scope_path(s))
+            .map(|s| normalize_scope_for_workspace(s, room_cwd.as_deref()))
             .collect();
         let collisions =
             self.check_write_scope_collisions(conversation_id, &claim.task_id, &claim.scope)?;
@@ -995,6 +1239,47 @@ impl ConversationStore {
         })
     }
 
+    /// Return the primary configured working directory for `conversation_id`,
+    /// preferring the room's active assistant binding and falling back to any
+    /// runtime binding or `prism_room_sessions.handoff_cwd`.
+    pub fn conversation_primary_working_directory(&self, conversation_id: &str) -> Option<String> {
+        self.with_connection(|db| {
+            let from_binding: Option<String> = db
+                .query_row(
+                    "SELECT rb.working_directory
+                     FROM runtime_bindings rb
+                     LEFT JOIN conversations c ON c.id = rb.conversation_id
+                     WHERE rb.conversation_id = ?1
+                       AND rb.working_directory IS NOT NULL
+                       AND TRIM(rb.working_directory) != ''
+                     ORDER BY (rb.membership_id = c.assistant_membership_id) DESC, rb.rowid DESC
+                     LIMIT 1",
+                    [conversation_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if from_binding.is_some() {
+                return Ok(from_binding);
+            }
+            if table_exists(db, "prism_room_sessions")? {
+                let from_prism: Option<String> = db
+                    .query_row(
+                        "SELECT handoff_cwd FROM prism_room_sessions
+                         WHERE conversation_id = ?1
+                           AND handoff_cwd IS NOT NULL
+                           AND TRIM(handoff_cwd) != ''",
+                        [conversation_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                return Ok(from_prism);
+            }
+            Ok(None)
+        })
+        .ok()
+        .flatten()
+    }
+
     /// List `Telostate` entries directly for a dialogue (used by `lico tail` & `lico_tail`).
     pub fn telostate_entries(
         &self,
@@ -1053,5 +1338,72 @@ fn entry_to_concise_timeline(entry: Entry) -> ConciseTimelineEntry {
         summary,
         blob_handles,
         handoff,
+    }
+}
+
+#[cfg(test)]
+mod cross_os_scope_tests {
+    use super::*;
+
+    #[test]
+    fn derives_identical_workspace_coordinate_for_mac_and_windows_paths() {
+        let mac = derive_workspace_coordinate("/Users/__nonexistent_host__/DevSpace/LicoLand/LicoUp-CLI").unwrap();
+        let win = derive_workspace_coordinate(r"D:\DevSpace\LicoLand\LicoUp-CLI").unwrap();
+        let win_verbatim =
+            derive_workspace_coordinate(r"\\?\D:\DevSpace\LicoLand\LicoUp-CLI").unwrap();
+        assert_eq!(mac.repo_slug, "LicoLand/LicoUp-CLI");
+        assert_eq!(mac, win);
+        assert_eq!(mac, win_verbatim);
+
+        let sub_win =
+            derive_workspace_coordinate(r"D:\DevSpace\LicoLand\LicoUp-CLI\crates\lico-network")
+                .unwrap();
+        assert_eq!(sub_win.repo_slug, "LicoLand/LicoUp-CLI");
+        assert_eq!(
+            sub_win.repo_relative_subpath.as_deref(),
+            Some("crates/lico-network")
+        );
+    }
+
+    #[test]
+    fn normalizes_and_matches_scopes_across_macos_and_windows() {
+        assert_eq!(
+            normalize_scope_for_workspace(
+                r"D:\DevSpace\LicoLand\LicoUp-CLI\crates\lico-network\src\blind_rooms.rs",
+                Some(r"d:\devspace\licoland\licoup-cli"),
+            ),
+            "crates/lico-network/src/blind_rooms.rs"
+        );
+        assert_eq!(
+            normalize_scope_for_workspace(
+                "/Users/__nonexistent_host__/DevSpace/LicoLand/LicoUp-CLI/crates/lico-network/src/blind_rooms.rs",
+                Some("/Users/__nonexistent_host__/DevSpace/LicoLand/LicoUp-CLI"),
+            ),
+            "crates/lico-network/src/blind_rooms.rs"
+        );
+        // Direct cross-OS collision detection even if raw absolute paths were persisted.
+        assert!(scopes_overlap(
+            "/Users/__nonexistent_host__/DevSpace/LicoLand/LicoUp-CLI/crates/lico-network/src/blind_rooms.rs",
+            r"D:\DevSpace\LicoLand\LicoUp-CLI\Crates\Lico-Network",
+        ));
+        assert!(!scopes_overlap(
+            "/Users/__nonexistent_host__/DevSpace/LicoLand/LicoUp-CLI/crates/lico-network",
+            r"D:\DevSpace\LicoLand\LicoUp-CLI\crates\lico-foundation",
+        ));
+    }
+
+    #[test]
+    fn resolves_foreign_os_working_directory_against_local_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local_repo = tmp.path().join("LicoLand").join("LicoUp-CLI");
+        std::fs::create_dir_all(&local_repo).unwrap();
+
+        let resolved = resolve_portable_working_directory(
+            r"D:\DevSpace\LicoLand\LicoUp-CLI",
+            None,
+            &[tmp.path().to_path_buf()],
+        )
+        .unwrap();
+        assert_eq!(resolved, local_repo);
     }
 }

@@ -205,7 +205,7 @@ where
 /// temporary file into place. Every failure path removes the temporary file with a
 /// checked outcome and reports a retained temporary instead of relying on `Drop`.
 pub struct AtomicPrivateFile {
-    file: fs::File,
+    file: Option<fs::File>,
     temp: PathBuf,
     destination: PathBuf,
     committed: bool,
@@ -218,19 +218,26 @@ impl AtomicPrivateFile {
 
     /// The open private temporary file. It stays valid until `commit` consumes the writer.
     pub fn file_mut(&mut self) -> &mut fs::File {
-        &mut self.file
+        self.file
+            .as_mut()
+            .expect("atomic private file handle already closed")
     }
 
     /// Sync, validate and commit the temporary file as a transaction over the
     /// destination: a reported failure leaves the previous destination in place, and a
     /// published artifact whose final directory sync failed is reported as unconfirmed.
     pub fn commit(mut self) -> Result<CommitDurability, AtomicWriteFailure> {
-        if let Err(error) = sync::file(&mut self.file) {
-            return Err(self.abort(error));
+        if let Some(file) = self.file.as_mut() {
+            if let Err(error) = sync::file(file) {
+                return Err(self.abort(error));
+            }
+            if let Err(error) = validation::validate_open_state_marker(&self.temp, file) {
+                return Err(self.abort(error));
+            }
         }
-        if let Err(error) = validation::validate_open_state_marker(&self.temp, &self.file) {
-            return Err(self.abort(error));
-        }
+        // Explicitly close the write handle before renaming on NTFS so Windows
+        // never rejects the rename with ERROR_SHARING_VIOLATION (32).
+        drop(self.file.take());
         match commit_with_sync(&self.temp, &self.destination, sync::parent) {
             Ok(durability) => {
                 self.committed = true;
@@ -244,6 +251,7 @@ impl AtomicPrivateFile {
     /// checked outcome.
     pub fn discard(mut self) -> CleanupOutcome {
         self.committed = true;
+        drop(self.file.take());
         remove_checked(&self.temp)
     }
 
@@ -251,6 +259,7 @@ impl AtomicPrivateFile {
     /// failure, so a retained temporary is reported instead of silently dropped.
     fn abort(mut self, error: anyhow::Error) -> AtomicWriteFailure {
         self.committed = true;
+        drop(self.file.take());
         AtomicWriteFailure::from_cleanup(error, remove_checked(&self.temp))
     }
 }
@@ -283,7 +292,7 @@ fn create_private_file(destination: &Path) -> Result<AtomicPrivateFile, AtomicWr
         ));
     }
     Ok(AtomicPrivateFile {
-        file,
+        file: Some(file),
         temp,
         destination: destination.to_path_buf(),
         committed: false,
@@ -292,6 +301,7 @@ fn create_private_file(destination: &Path) -> Result<AtomicPrivateFile, AtomicWr
 
 impl Drop for AtomicPrivateFile {
     fn drop(&mut self) {
+        drop(self.file.take());
         if !self.committed {
             // Last resort for panics only; every normal path removes the temporary file
             // with a checked outcome before returning.

@@ -186,7 +186,8 @@ fn canonical(path: &Path, field: &str, expect: Expect) -> Result<PathBuf, Applic
     if text.is_empty() || text.chars().any(char::is_control) {
         return Err(invalid(field));
     }
-    let resolved = std::fs::canonicalize(path).map_err(|_| invalid(field))?;
+    let resolved = lico_foundation::platform::paths::canonicalize_normalized(path)
+        .map_err(|_| invalid(field))?;
     let metadata = std::fs::metadata(&resolved).map_err(|_| invalid(field))?;
     match expect {
         Expect::Directory if !metadata.is_dir() => return Err(invalid(field)),
@@ -262,20 +263,21 @@ pub(crate) fn validate_program(
     if !program.write_root.is_absolute() {
         return Err(invalid("writeRoot"));
     }
-    let write_root = match std::fs::canonicalize(&program.write_root) {
-        Ok(path) => path,
-        Err(_) => {
-            let parent = program
-                .write_root
-                .parent()
-                .ok_or_else(|| invalid("writeRoot"))?;
-            let name = program
-                .write_root
-                .file_name()
-                .ok_or_else(|| invalid("writeRoot"))?;
-            canonical(parent, "writeRoot", Expect::Directory)?.join(name)
-        }
-    };
+    let write_root =
+        match lico_foundation::platform::paths::canonicalize_normalized(&program.write_root) {
+            Ok(path) => path,
+            Err(_) => {
+                let parent = program
+                    .write_root
+                    .parent()
+                    .ok_or_else(|| invalid("writeRoot"))?;
+                let name = program
+                    .write_root
+                    .file_name()
+                    .ok_or_else(|| invalid("writeRoot"))?;
+                canonical(parent, "writeRoot", Expect::Directory)?.join(name)
+            }
+        };
     if write_root == root || !write_root.starts_with(&root) {
         return Err(out_of_bounds("writeRoot", &write_root));
     }
@@ -320,6 +322,7 @@ pub(crate) fn build_command(
     let (mut command, support) = match mode {
         IsolationMode::TrustedLocal => {
             let mut command = Command::new(&program.executable);
+            lico_foundation::platform::launch::hide_console_window(&mut command);
             command.args(&program.args);
             // The canonical executable is executed, but `argv[0]` keeps the
             // declared path — identical to an ordinary `Command::new(path)`

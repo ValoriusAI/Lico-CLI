@@ -5,13 +5,13 @@ use lico_foundation::platform::paths;
 
 pub fn configure_reader() -> Result<()> {
     let home = paths::portable_data_dir_read_only()?;
-    install(home.canonicalize().unwrap_or(home))
+    install(paths::canonicalize_normalized(&home).unwrap_or(home))
 }
 
 /// Only the digest-approved serving process prepares directories. In
 /// particular, a missing volume named by the saved locator is not recreated.
 pub(crate) fn configure_writer() -> Result<()> {
-    let home = paths::portable_data_dir()?.canonicalize()?;
+    let home = paths::canonicalize_normalized(&paths::portable_data_dir()?)?;
     ensure_private_dir(&home.join("client-state"))?;
     install(home)
 }

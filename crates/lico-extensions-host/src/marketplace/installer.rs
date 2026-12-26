@@ -92,7 +92,7 @@ impl PluginMarketplace {
             ));
         }
         ensure_private_directory(data_home)?;
-        let canonical = fs::canonicalize(data_home)
+        let canonical = lico_foundation::platform::paths::canonicalize_normalized(data_home)
             .map_err(|_| refusal("marketplace_data_home_unavailable", Some("dataHome")))?;
         Ok(Self {
             layout: MarketplaceLayout::new(canonical),

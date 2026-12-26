@@ -10,8 +10,8 @@
 //! durable `yield` / `resume`, single-ledger `InDoubt` effect reconciliation,
 //! and bounded `GraphPolicy` / `WasmPolicy` evaluation.
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-mod unix_impl {
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+mod bridge_impl {
     use anyhow::{Context, Result, anyhow};
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64;
@@ -20,6 +20,7 @@ mod unix_impl {
         SupervisionEventKind, SupervisionPolicy, TaskSnapshot, TaskSpec, WriteBoundary,
         rights as host_rights,
     };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use orditela_sdk::ipc::{
         DrainStatus, EventsPage, LocalShimClient, LocalShimServer, ORDITELA_HOME_ENV,
         ORDITELA_SHIM_BIN_ENV, ShimConnectConfig, ShimInfo,
@@ -32,6 +33,30 @@ mod unix_impl {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
+
+    #[cfg(target_os = "windows")]
+    const ORDITELA_HOME_ENV: &str = "ORDITELA_HOME";
+    #[cfg(target_os = "windows")]
+    const ORDITELA_SHIM_BIN_ENV: &str = "ORDITELA_SHIM_BIN";
+
+    #[cfg(target_os = "windows")]
+    #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct ShimInfo {}
+
+    #[cfg(target_os = "windows")]
+    fn default_orditela_home() -> PathBuf {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join(".orditela"))
+            .unwrap_or_else(|| PathBuf::from(".orditela"))
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn default_orditela_home() -> PathBuf {
+        orditela_sdk::ipc::default_home()
+    }
 
     /// Transport mode used by a bridge operation.
     #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -68,13 +93,13 @@ mod unix_impl {
                         .map(PathBuf::from)
                 })
                 .or_else(|| lico_data_home.map(|root| root.join("client-state").join("orditela")))
-                .unwrap_or_else(orditela_sdk::ipc::default_home);
+                .unwrap_or_else(default_orditela_home);
             Self {
                 home,
                 shim_binary: std::env::var_os(ORDITELA_SHIM_BIN_ENV)
                     .filter(|v| !v.is_empty())
                     .map(PathBuf::from),
-                prefer_shim: true,
+                prefer_shim: cfg!(any(target_os = "macos", target_os = "linux")),
                 idle_timeout: Duration::from_secs(300),
                 connect_timeout: Duration::from_secs(5),
             }
@@ -228,10 +253,12 @@ mod unix_impl {
 
     /// Embedded in-process persistent UDS shim handle (useful for host daemons
     /// and integration tests when no standalone `orditela-shim` binary is on PATH).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub struct EmbeddedOrditelaShim {
         server: LocalShimServer,
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     impl EmbeddedOrditelaShim {
         pub fn start(home: impl Into<PathBuf>, idle_timeout: Duration) -> Result<Self> {
             let server = LocalShimServer::start(home, idle_timeout)
@@ -270,6 +297,7 @@ mod unix_impl {
             &self.config.home
         }
 
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         fn discover_shim_binary(&self) -> Option<PathBuf> {
             if let Some(ref bin) = self.config.shim_binary
                 && bin.is_file()
@@ -306,10 +334,16 @@ mod unix_impl {
             None
         }
 
+        #[cfg(target_os = "windows")]
+        fn discover_shim_binary(&self) -> Option<PathBuf> {
+            None
+        }
+
         /// Try attaching to an already running shim, or auto-starting one if
         /// configured and `orditela-shim` is available. Returns `None` if no
         /// live shim or binary is available so callers can fall back to the
         /// shared `LocalKernel` WAL ledger.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         fn try_connect_shim(&self, allow_autostart: bool) -> Result<Option<LocalShimClient>> {
             if let Ok(client) = LocalShimClient::connect(&self.config.home) {
                 return Ok(Some(client));
@@ -332,6 +366,7 @@ mod unix_impl {
         /// Inspect local `Orditela` shim and WAL ledger status without mutating state.
         pub fn status(&self) -> Result<OrditelaStatus> {
             let shim_binary_available = self.discover_shim_binary().is_some();
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let Ok(client) = LocalShimClient::connect(&self.config.home) {
                 let info = client
                     .ping()
@@ -380,9 +415,11 @@ mod unix_impl {
             request: OrditelaDispatchRequest,
             mut on_event: impl FnMut(&SupervisionEvent),
         ) -> Result<OrditelaDispatchOutcome> {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             let await_completion = request.await_completion;
             let spec = request.into_task_spec();
 
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let Some(client) = self.try_connect_shim(true)? {
                 let submitted = client
                     .submit_task(spec)
@@ -458,6 +495,7 @@ mod unix_impl {
         }
 
         pub fn task_status(&self, task_id: &str) -> Result<(OrditelaTransport, TaskSnapshot)> {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let Some(client) = self.try_connect_shim(false)? {
                 let snap = client
                     .task_status(task_id)
@@ -473,6 +511,7 @@ mod unix_impl {
         }
 
         pub fn list_tasks(&self) -> Result<(OrditelaTransport, Vec<TaskSnapshot>)> {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let Some(client) = self.try_connect_shim(false)? {
                 let tasks = client
                     .list_tasks()
@@ -494,6 +533,7 @@ mod unix_impl {
             limit: usize,
         ) -> Result<OrditelaEventsView> {
             let limit = limit.clamp(1, 1024);
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let Some(client) = self.try_connect_shim(false)? {
                 let EventsPage {
                     events,
@@ -548,6 +588,7 @@ mod unix_impl {
             after_seq: u64,
             mut on_event: impl FnMut(&SupervisionEvent),
         ) -> Result<OrditelaDispatchOutcome> {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let Some(client) = self.try_connect_shim(false)? {
                 let mut collected = Vec::new();
                 let (snap, next_cursor) = client
@@ -600,6 +641,7 @@ mod unix_impl {
             wake: orditela_sdk::host::WakeConditionWire,
             continuation: Vec<u8>,
         ) -> Result<(OrditelaTransport, TaskSnapshot)> {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let Some(client) = self.try_connect_shim(false)? {
                 let snap = client
                     .yield_task(task_id, reason.into(), wake.into(), continuation)
@@ -619,6 +661,7 @@ mod unix_impl {
             task_id: &str,
             wake: orditela_sdk::host::WakeConditionWire,
         ) -> Result<(OrditelaTransport, TaskSnapshot)> {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let Some(client) = self.try_connect_shim(false)? {
                 let snap = client
                     .resume_task(task_id, wake.into())
@@ -635,6 +678,7 @@ mod unix_impl {
         }
 
         pub fn cancel_task(&self, task_id: &str) -> Result<(OrditelaTransport, TaskSnapshot)> {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let Some(client) = self.try_connect_shim(false)? {
                 let snap = client
                     .cancel_task(task_id)
@@ -657,6 +701,7 @@ mod unix_impl {
             settled_outcome: Option<Vec<u8>>,
         ) -> Result<(OrditelaTransport, EffectState)> {
             let core_id = effect_id.into();
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let Some(client) = self.try_connect_shim(false)? {
                 let state = client
                     .reconcile_effect(task_id, &core_id, settled_outcome)
@@ -678,6 +723,7 @@ mod unix_impl {
         ) -> Result<OrditelaPolicyOutcome> {
             match (request.graph_json.as_deref(), request.wasm_b64.as_deref()) {
                 (Some(graph_json), None) => {
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     if let Some(client) = self.try_connect_shim(false)? {
                         let res = client
                             .evaluate_graph_policy(
@@ -738,6 +784,7 @@ mod unix_impl {
         }
 
         pub fn drain(&self, force: bool) -> Result<Value> {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let Some(client) = self.try_connect_shim(false)? {
                 let DrainStatus {
                     draining,
@@ -752,6 +799,8 @@ mod unix_impl {
                     "activeTasks": active_tasks,
                 }));
             }
+            #[cfg(target_os = "windows")]
+            let _ = force;
             Ok(json!({
                 "ok": true,
                 "transport": OrditelaTransport::LocalKernel,
@@ -778,7 +827,7 @@ mod unix_impl {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     mod tests {
         use super::*;
         use orditela_sdk::host::{TaskState, WakeConditionWire, YieldReasonWire};
@@ -901,5 +950,5 @@ mod unix_impl {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use unix_impl::*;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub use bridge_impl::*;

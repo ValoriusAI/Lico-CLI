@@ -240,7 +240,9 @@ fn binding_belongs_to_agent(binding: &Path, agent: &AgentRecipe) -> bool {
 }
 
 fn run_probe(program: &Path, args: &[String]) -> Option<ProbeOutput> {
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    lico_foundation::platform::launch::hide_console_window(&mut command);
+    let mut child = command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

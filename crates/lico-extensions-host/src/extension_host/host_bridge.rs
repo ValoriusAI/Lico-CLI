@@ -357,9 +357,10 @@ impl HostBridgeSupervisor {
             );
         }
         ensure_private_directory(data_home)?;
-        let canonical = fs::canonicalize(data_home).map_err(|_| {
-            refusal("extension_data_root_unavailable", STAGE).with_field("dataRoot")
-        })?;
+        let canonical = lico_foundation::platform::paths::canonicalize_normalized(data_home)
+            .map_err(|_| {
+                refusal("extension_data_root_unavailable", STAGE).with_field("dataRoot")
+            })?;
         Ok(Self {
             custody: HostCustodyBroker::open(&canonical),
             peer: HostPeerBroker::open(&canonical),

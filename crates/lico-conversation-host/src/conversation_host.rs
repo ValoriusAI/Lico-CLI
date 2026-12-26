@@ -531,31 +531,16 @@ fn process_liveness(pid: u32) -> ProcessLiveness {
 
 #[cfg(windows)]
 fn windows_process_liveness(pid: u32) -> ProcessLiveness {
-    let filter = format!("PID eq {pid}");
-    let output = Command::new("tasklist")
-        .args(["/FI", &filter, "/FO", "CSV", "/NH"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-    let Ok(output) = output else {
-        return ProcessLiveness::Unknown;
-    };
-    if !output.status.success() {
-        return ProcessLiveness::Unknown;
-    }
-    let Ok(stdout) = String::from_utf8(output.stdout) else {
-        return ProcessLiveness::Unknown;
-    };
-    let expected = pid.to_string();
-    if stdout.lines().any(|line| {
-        line.split("\",\"")
-            .nth(1)
-            .map(|value| value.trim_matches('"'))
-            == Some(expected.as_str())
-    }) {
-        ProcessLiveness::Alive
-    } else {
-        ProcessLiveness::Dead
+    match lico_foundation::platform::process_supervisor::probe_process_liveness(pid) {
+        lico_foundation::platform::process_supervisor::ProcessLivenessState::Alive => {
+            ProcessLiveness::Alive
+        }
+        lico_foundation::platform::process_supervisor::ProcessLivenessState::Dead => {
+            ProcessLiveness::Dead
+        }
+        lico_foundation::platform::process_supervisor::ProcessLivenessState::Unknown => {
+            ProcessLiveness::Unknown
+        }
     }
 }
 
@@ -580,6 +565,7 @@ fn spawn_host() -> Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    lico_foundation::platform::launch::configure_detached_no_window(&mut command);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

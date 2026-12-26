@@ -1043,6 +1043,9 @@ impl ConversationService {
             "conversation.room.invite_peer" => {
                 super::orditela_blind_room::invite_room_peer(&self.store, object)
             }
+            "conversation.room.revoke_peer" => {
+                super::orditela_blind_room::revoke_room_peer(&self.store, object)
+            }
             "conversation.room.join_peer" => {
                 super::orditela_blind_room::join_room_peer(&self.store, object)
             }
@@ -2672,6 +2675,7 @@ fn ensure_allowed_fields(action: &str, object: &serde_json::Map<String, Value>) 
         | "conversation.room.blind_binding"
         | "conversation.room.sync_blind"
         | "conversation.room.invite_peer"
+        | "conversation.room.revoke_peer"
         | "conversation.room.join_peer" => return Ok(()),
         a if a.starts_with("conversation.room.orditela.")
             || a.starts_with("conversation.room.blind.")

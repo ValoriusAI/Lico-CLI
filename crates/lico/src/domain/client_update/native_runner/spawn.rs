@@ -48,17 +48,14 @@ pub(super) fn spawn_apply_script(plan: &ApplyPlan, argv: &[String]) -> Result<()
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-
         let mut command = Command::new(resolve_powershell()?);
         command
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(&plan.script_path)
             .current_dir(std::env::temp_dir())
             .stdout(Stdio::from(log))
-            .stderr(Stdio::from(stderr))
-            // CREATE_NO_WINDOW | DETACHED_PROCESS
-            .creation_flags(0x0800_0008);
+            .stderr(Stdio::from(stderr));
+        lico_foundation::platform::launch::configure_detached_no_window(&mut command);
         for value in argv {
             command.arg(value);
         }

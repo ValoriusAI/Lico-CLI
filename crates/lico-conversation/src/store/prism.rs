@@ -391,7 +391,25 @@ struct Authority {
 }
 
 fn binding(tx: &Connection, room: &str, seat: &str) -> StoreResult<PrismBinding> {
-    Ok(tx.query_row("SELECT runtime_session_id,working_directory FROM runtime_bindings WHERE conversation_id=?1 AND membership_id=?2 AND lane='conversation'",params![room,seat],|r|Ok(PrismBinding{session:r.get(0)?,cwd:r.get(1)?})).optional()?.unwrap_or_default())
+    let mut b = tx
+        .query_row(
+            "SELECT runtime_session_id,working_directory FROM runtime_bindings WHERE conversation_id=?1 AND membership_id=?2 AND lane='conversation'",
+            params![room, seat],
+            |r| Ok(PrismBinding { session: r.get(0)?, cwd: r.get(1)? }),
+        )
+        .optional()?
+        .unwrap_or_default();
+    if let Some(ref raw_cwd) = b.cwd
+        && !Path::new(raw_cwd).is_dir()
+        && let Some(resolved) = telostate_bridge::resolve_portable_working_directory(
+            raw_cwd,
+            None,
+            &telostate_bridge::default_local_workspace_roots(),
+        )
+    {
+        b.cwd = Some(resolved.to_string_lossy().into_owned());
+    }
+    Ok(b)
 }
 
 fn authority(tx: &Connection, room: &str, actor: &PrismActor) -> StoreResult<Authority> {

@@ -169,9 +169,26 @@ pub(super) fn update_binding(
     session_id: Option<&str>,
     working_directory: Option<&str>,
 ) -> StoreResult<()> {
-    if working_directory.is_some_and(|cwd| !Path::new(cwd).is_absolute()) {
-        return Err(anyhow!("invalid_working_directory"));
-    }
+    let resolved_cwd = match working_directory {
+        Some(cwd) => {
+            if !super::telostate_bridge::is_cross_os_absolute_path(cwd) {
+                return Err(anyhow!("invalid_working_directory"));
+            }
+            if Path::new(cwd).is_dir() {
+                Some(cwd.to_owned())
+            } else {
+                super::telostate_bridge::resolve_portable_working_directory(
+                    cwd,
+                    None,
+                    &super::telostate_bridge::default_local_workspace_roots(),
+                )
+                .map(|p| p.to_string_lossy().into_owned())
+                .or_else(|| Some(cwd.to_owned()))
+            }
+        }
+        None => None,
+    };
+    let working_directory = resolved_cwd.as_deref();
     if let Some(session) = session_id {
         native_sessions::record_native_session(tx, conversation_id, membership_id, session)?;
     }

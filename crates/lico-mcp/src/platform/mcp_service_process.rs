@@ -892,6 +892,7 @@ fn run_service(
     )?;
     let mut command = Command::new(binary);
     lico_foundation::platform::launch::configure_child(&mut command);
+    lico_foundation::platform::launch::hide_console_window(&mut command);
     command.args(["service", action]);
     if data_home_transition {
         command.arg("--data-home-transition");

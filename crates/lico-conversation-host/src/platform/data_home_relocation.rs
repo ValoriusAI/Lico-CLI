@@ -27,8 +27,7 @@ pub fn relocate(params: &Value) -> Result<Value> {
     let selected = paths::selected_data_home()?;
     ensure_user_selectable_root(&selected)?;
     let source_spelling = selected.path.clone();
-    let source = source_spelling
-        .canonicalize()
+    let source = paths::canonicalize_normalized(&source_spelling)
         .map_err(|_| anyhow!("data_home_source_unavailable"))?;
     if !source.is_dir() {
         bail!("data_home_source_unavailable");
@@ -42,8 +41,7 @@ pub fn relocate(params: &Value) -> Result<Value> {
     if !parent.is_absolute() {
         bail!("data_home_destination_invalid");
     }
-    let parent = parent
-        .canonicalize()
+    let parent = paths::canonicalize_normalized(&parent)
         .map_err(|_| anyhow!("data_home_destination_invalid"))?;
     if !parent.is_dir() {
         bail!("data_home_destination_invalid");
@@ -66,7 +64,10 @@ pub fn relocate(params: &Value) -> Result<Value> {
     let current = paths::selected_data_home()?;
     ensure_user_selectable_root(&current)?;
     if current.path != source_spelling
-        || current.path.canonicalize().ok().as_deref() != Some(source.as_path())
+        || paths::canonicalize_normalized(&current.path)
+            .ok()
+            .as_deref()
+            != Some(source.as_path())
     {
         bail!("data_home_selection_changed");
     }
@@ -109,7 +110,8 @@ pub fn relocate(params: &Value) -> Result<Value> {
                 // the locator may already refer to it; deleting it would turn a
                 // durability warning into a broken selection.
                 let source_remains_selected = paths::selected_data_home().is_ok_and(|active| {
-                    active.path.canonicalize().ok().as_deref() == Some(source.as_path())
+                    paths::canonicalize_normalized(&active.path).ok().as_deref()
+                        == Some(source.as_path())
                 });
                 if source_remains_selected {
                     remove_published_copy(&destination)?;

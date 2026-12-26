@@ -364,6 +364,7 @@ fn capture_processes() -> Vec<ProcessEntry> {
 #[cfg(windows)]
 fn capture_processes() -> Vec<ProcessEntry> {
     let mut command = Command::new("tasklist");
+    lico_foundation::platform::launch::hide_console_window(&mut command);
     command.args(["/fo", "csv", "/nh"]);
     run_capture(&mut command)
         .map(|output| parse_tasklist_entries(&output))
@@ -400,6 +401,7 @@ fn capture_listen_ports() -> BTreeMap<u32, Vec<u16>> {
 #[cfg(windows)]
 fn capture_listen_ports() -> BTreeMap<u32, Vec<u16>> {
     let mut command = Command::new("netstat");
+    lico_foundation::platform::launch::hide_console_window(&mut command);
     command.args(["-ano", "-p", "tcp"]);
     run_capture(&mut command)
         .map(|output| parse_netstat_listen_ports(&output))
