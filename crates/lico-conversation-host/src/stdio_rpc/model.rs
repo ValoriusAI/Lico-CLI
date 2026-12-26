@@ -90,6 +90,7 @@ pub enum StdioRpcMethod {
         portable_data_dir: Option<PathBuf>,
     },
     ConversationObserve {
+        #[allow(dead_code)]
         params: Value,
         portable_data_dir: Option<PathBuf>,
     },

@@ -17,7 +17,8 @@ use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD as BAS
 use cordinary::blind_room::{EventDisclosureGrant, SealedRoomEvent, SealedRoomSnapshot};
 use cordinary::pactium::{SnapshotConsistencyProof, compute_dag_event_hash, encode_hex};
 use cordinary_client::room::{
-    BlindRoomClient, BlindRoomCompactor, RoomInbound, RoomTransportConfig,
+    BlindRoomClient, BlindRoomCompactor, RoomError, RoomInbound, RoomInboundEvent,
+    RoomTransportConfig,
 };
 use fs2::FileExt as _;
 use lico_custody::domain::blind_room_crypto::{
@@ -301,6 +302,8 @@ struct PersistedEventRecord {
     state_root_hex: String,
     sealed_event_b64: String,
     plaintext_utf8: String,
+    #[serde(default)]
+    undisclosed: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -419,6 +422,107 @@ fn reconstruct_epoch_state(
     join_room_epoch(room_id, room.epoch, members, identity, &wrapped)
 }
 
+enum AdmittedRoomEvent {
+    Opened(Vec<u8>),
+    PriorEpochSealed,
+}
+
+fn admit_event_for_compactor(
+    compactor: &mut BlindRoomCompactor,
+    event_hash: [u8; 32],
+    sequence: u64,
+    sealed: &SealedRoomEvent,
+    claimed_state_root: [u8; 32],
+    enforce_event_hash: bool,
+) -> Result<AdmittedRoomEvent> {
+    ensure!(
+        sealed.room_id == compactor.epoch_state().room_id,
+        "blind_room_event_room_id_mismatch"
+    );
+    match compactor.admit_and_open_event(
+        event_hash,
+        sequence,
+        sealed,
+        claimed_state_root,
+        enforce_event_hash,
+    ) {
+        Ok(plaintext) => Ok(AdmittedRoomEvent::Opened(plaintext)),
+        Err(RoomError::Crypto(_)) if sealed.epoch < compactor.epoch_state().epoch => {
+            // Forward/backward secrecy: `BlindRoomCompactor::admit_and_open_event`
+            // already verified Hash-DAG parent linkage and fork-freedom before
+            // attempting decryption. Without an explicit `EventDisclosureGrant`,
+            // prior-epoch commits stay sealed while advancing the verified DAG frontier.
+            Ok(AdmittedRoomEvent::PriorEpochSealed)
+        }
+        Err(err) => Err(anyhow!("{err}")),
+    }
+}
+
+fn apply_inbound_room_event(
+    room: &mut PersistedRoom,
+    compactor: &mut BlindRoomCompactor,
+    ev: &RoomInboundEvent,
+) -> Result<(Value, bool)> {
+    let sealed = SealedRoomEvent::decode(&ev.encrypted_event)
+        .map_err(|e| anyhow!("blind_room_remote_event_decode_failed: {e}"))?;
+    ensure!(
+        sealed.room_id == compactor.epoch_state().room_id
+            && sealed.epoch == ev.epoch
+            && sealed.payload_cid == ev.payload_cid
+            && sealed.parent_hashes == ev.parent_hashes,
+        "blind_room_remote_event_header_mismatch"
+    );
+    let admitted = admit_event_for_compactor(
+        compactor,
+        ev.event_hash,
+        ev.delivery_sequence,
+        &sealed,
+        ev.state_root,
+        false,
+    )
+    .map_err(|e| anyhow!("blind_room_remote_event_rejected: {e}"))?;
+    let ev_hash_hex = encode_hex(&ev.event_hash);
+    let payload_cid_hex = encode_hex(&ev.payload_cid);
+    let (undisclosed, plaintext_utf8, plaintext_json) = match admitted {
+        AdmittedRoomEvent::Opened(plaintext) => {
+            let text = String::from_utf8_lossy(&plaintext).into_owned();
+            (false, text.clone(), json!(text))
+        }
+        AdmittedRoomEvent::PriorEpochSealed => (true, String::new(), Value::Null),
+    };
+    let mut is_new = false;
+    if !room.events.iter().any(|e| e.event_hash_hex == ev_hash_hex) {
+        room.last_sequence = room.last_sequence.max(ev.delivery_sequence);
+        if !undisclosed {
+            room.pending_delta_cids_hex.push(payload_cid_hex.clone());
+        }
+        room.events.push(PersistedEventRecord {
+            event_id_hex: encode_hex(&sealed.event_id),
+            event_hash_hex: ev_hash_hex.clone(),
+            epoch: ev.epoch,
+            sequence: ev.delivery_sequence,
+            parent_hashes_hex: ev.parent_hashes.iter().map(|h| encode_hex(h)).collect(),
+            payload_cid_hex: payload_cid_hex.clone(),
+            state_root_hex: encode_hex(&ev.state_root),
+            sealed_event_b64: BASE64.encode(&ev.encrypted_event),
+            plaintext_utf8,
+            undisclosed,
+        });
+        is_new = true;
+    }
+    Ok((
+        json!({
+            "deliverySequence": ev.delivery_sequence,
+            "eventHashHex": ev_hash_hex,
+            "payloadCidHex": payload_cid_hex,
+            "epoch": ev.epoch,
+            "undisclosed": undisclosed,
+            "plaintext": plaintext_json,
+        }),
+        is_new,
+    ))
+}
+
 fn reconstruct_compactor(
     room: &PersistedRoom,
     identity: &EndpointPqIdentity,
@@ -459,9 +563,15 @@ fn reconstruct_compactor(
             .map_err(|e| anyhow!("blind_room_event_decode_failed: {e}"))?;
         let event_hash = decode_hex_fixed::<32>(&ev.event_hash_hex, "eventHashHex")?;
         let state_root = decode_hex_fixed::<32>(&ev.state_root_hex, "stateRootHex")?;
-        let _ = compactor
-            .admit_and_open_event(event_hash, ev.sequence, &sealed, state_root, false)
-            .map_err(|e| anyhow!("blind_room_event_replay_failed: {e}"))?;
+        let _ = admit_event_for_compactor(
+            &mut compactor,
+            event_hash,
+            ev.sequence,
+            &sealed,
+            state_root,
+            false,
+        )
+        .map_err(|e| anyhow!("blind_room_event_replay_failed: {e}"))?;
     }
     Ok(compactor)
 }
@@ -932,6 +1042,7 @@ pub fn append_event_in(data_home: &Path, input: &Value) -> Result<Value> {
         state_root_hex: state_root_hex.clone(),
         sealed_event_b64: sealed_event_b64.clone(),
         plaintext_utf8: String::from_utf8_lossy(&plaintext).into_owned(),
+        undisclosed: false,
     });
     save_room(data_home, &room)?;
 
@@ -1047,48 +1158,13 @@ pub fn sync_room_in(data_home: &Path, input: &Value) -> Result<Value> {
             for item in inbound_items {
                 match item {
                     RoomInbound::Event(ev) => {
-                        let sealed = SealedRoomEvent::decode(&ev.encrypted_event)
-                            .map_err(|e| anyhow!("blind_room_remote_event_decode_failed: {e}"))?;
-                        let plaintext = compactor
-                            .admit_and_open_event(
-                                ev.event_hash,
-                                ev.delivery_sequence,
-                                &sealed,
-                                ev.state_root,
-                                false,
-                            )
-                            .map_err(|e| anyhow!("blind_room_remote_event_rejected: {e}"))?;
-                        let ev_hash_hex = encode_hex(&ev.event_hash);
-                        let payload_cid_hex = encode_hex(&ev.payload_cid);
-                        let plaintext_utf8 = String::from_utf8_lossy(&plaintext).into_owned();
-                        if !room.events.iter().any(|e| e.event_hash_hex == ev_hash_hex) {
-                            room.last_sequence = room.last_sequence.max(ev.delivery_sequence);
-                            room.pending_delta_cids_hex.push(payload_cid_hex.clone());
-                            room.events.push(PersistedEventRecord {
-                                event_id_hex: encode_hex(&sealed.event_id),
-                                event_hash_hex: ev_hash_hex.clone(),
-                                epoch: ev.epoch,
-                                sequence: ev.delivery_sequence,
-                                parent_hashes_hex: ev
-                                    .parent_hashes
-                                    .iter()
-                                    .map(|h| encode_hex(h))
-                                    .collect(),
-                                payload_cid_hex: payload_cid_hex.clone(),
-                                state_root_hex: encode_hex(&ev.state_root),
-                                sealed_event_b64: BASE64.encode(&ev.encrypted_event),
-                                plaintext_utf8: plaintext_utf8.clone(),
-                            });
+                        let (event_json, is_new) =
+                            apply_inbound_room_event(&mut room, &mut compactor, &ev)?;
+                        if is_new {
                             page_new_events += 1;
                         }
                         page_ack_seqs.push(ev.delivery_sequence);
-                        synced_events.push(json!({
-                            "deliverySequence": ev.delivery_sequence,
-                            "eventHashHex": ev_hash_hex,
-                            "payloadCidHex": payload_cid_hex,
-                            "epoch": ev.epoch,
-                            "plaintext": plaintext_utf8,
-                        }));
+                        synced_events.push(event_json);
                     }
                     RoomInbound::Snapshot(snap) => {
                         let sealed =
@@ -1618,19 +1694,26 @@ pub fn verify_remote_event_in(data_home: &Path, input: &Value) -> Result<Value> 
         .get("enforceEventHash")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let plaintext = compactor
-        .admit_and_open_event(
-            event_hash,
-            sequence,
-            &sealed,
-            state_root,
-            enforce_event_hash,
-        )
-        .map_err(|e| anyhow!("blind_room_dag_verification_failed: {e}"))?;
+    let admitted = admit_event_for_compactor(
+        &mut compactor,
+        event_hash,
+        sequence,
+        &sealed,
+        state_root,
+        enforce_event_hash,
+    )
+    .map_err(|e| anyhow!("blind_room_dag_verification_failed: {e}"))?;
+    let (undisclosed, plaintext) = match admitted {
+        AdmittedRoomEvent::Opened(bytes) => {
+            (false, json!(String::from_utf8_lossy(&bytes).into_owned()))
+        }
+        AdmittedRoomEvent::PriorEpochSealed => (true, Value::Null),
+    };
     Ok(json!({
         "ok": true,
         "verified": true,
-        "plaintext": String::from_utf8_lossy(&plaintext),
+        "undisclosed": undisclosed,
+        "plaintext": plaintext,
     }))
 }
 
@@ -2249,5 +2332,188 @@ mod tests {
         )
         .expect("peer verifies host sealed event");
         assert_eq!(verified["plaintext"], "hello cloud peer");
+    }
+
+    #[test]
+    fn cross_epoch_sync_advances_dag_past_prior_epoch_and_exchanges_new_epoch_messages() {
+        let host_home = tempfile::tempdir().expect("host home");
+        let peer_home = tempfile::tempdir().expect("peer home");
+
+        // 1. Home-A creates room at epoch 0 and appends an epoch-0 message before inviting Home-B.
+        let created = create_room_in(
+            host_home.path(),
+            &json!({
+                "conversationId": "lico-group-default",
+                "stationUrl": "wss://hel1-station.badtower.com/room",
+                "bearerToken": "station-inv-cross-epoch",
+            }),
+        )
+        .expect("create room");
+        let room_id = created["roomId"].as_str().unwrap();
+
+        let ev0 = append_event_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "plaintext": "SECRET-EPOCH-0-BEFORE-INVITE",
+                "offline": true,
+            }),
+        )
+        .expect("append epoch-0 event");
+        assert_eq!(ev0["epoch"], 0);
+
+        // 2. Home-A rotates to epoch 1 via peer invite; Home-B joins at epoch 1.
+        let invite = export_peer_invite_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "conversationId": "lico-group-default",
+                "principal": "agent:chatgpt-bot",
+            }),
+        )
+        .expect("export peer invite");
+        assert_eq!(invite["epoch"], 1);
+        let token = invite["inviteToken"].as_str().unwrap();
+
+        let joined = join_peer_invite_in(peer_home.path(), &json!({ "invite": token }))
+            .expect("peer joins at epoch 1");
+        assert_eq!(joined["epoch"], 1);
+
+        let to_inbound = |ev: &Value| -> RoomInboundEvent {
+            RoomInboundEvent {
+                delivery_sequence: ev["sequence"].as_u64().unwrap(),
+                event_hash: decode_hex_fixed::<32>(ev["eventHashHex"].as_str().unwrap(), "hash")
+                    .unwrap(),
+                epoch: ev["epoch"].as_u64().unwrap(),
+                parent_hashes: ev["parentHashes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| decode_hex_fixed::<32>(p.as_str().unwrap(), "parent").unwrap())
+                    .collect(),
+                payload_cid: decode_hex_fixed::<32>(ev["payloadCidHex"].as_str().unwrap(), "cid")
+                    .unwrap(),
+                encrypted_event: BASE64
+                    .decode(ev["sealedEventB64"].as_str().unwrap())
+                    .unwrap(),
+                state_root: decode_hex_fixed::<32>(ev["stateRootHex"].as_str().unwrap(), "root")
+                    .unwrap(),
+                pactium_envelope_json: None,
+            }
+        };
+
+        // 3. Home-B syncs epoch-0 event from station: MUST advance Hash-DAG as undisclosed commit.
+        let peer_id = load_or_create_identity(peer_home.path()).expect("peer identity");
+        let mut peer_room = load_room(peer_home.path(), room_id).expect("peer room");
+        let mut peer_compactor =
+            reconstruct_compactor(&peer_room, &peer_id).expect("peer compactor");
+        let inbound_ev0 = to_inbound(&ev0);
+        let (ev0_summary, ev0_is_new) =
+            apply_inbound_room_event(&mut peer_room, &mut peer_compactor, &inbound_ev0)
+                .expect("epoch-0 event must advance DAG as undisclosed commit");
+        assert!(ev0_is_new);
+        assert_eq!(ev0_summary["undisclosed"], true);
+        assert!(ev0_summary["plaintext"].is_null());
+        peer_room.head_hashes_hex = peer_compactor
+            .heads()
+            .iter()
+            .map(|h| encode_hex(h))
+            .collect();
+        save_room(peer_home.path(), &peer_room).expect("save peer room after epoch-0 sync");
+        assert_eq!(
+            peer_room.head_hashes_hex,
+            vec![ev0["eventHashHex"].as_str().unwrap().to_owned()]
+        );
+
+        // 4. Home-A appends epoch-1 message (parent = ev0); Home-B reloads compactor & decrypts it.
+        let ev1 = append_event_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "plaintext": "HELLO-FROM-A-IN-EPOCH-1",
+                "offline": true,
+            }),
+        )
+        .expect("append epoch-1 event from A");
+        assert_eq!(ev1["epoch"], 1);
+        assert_eq!(ev1["parentHashes"], json!([ev0["eventHashHex"]]));
+
+        let mut peer_room = load_room(peer_home.path(), room_id).expect("reload peer room");
+        let mut peer_compactor = reconstruct_compactor(&peer_room, &peer_id)
+            .expect("peer compactor replays undisclosed epoch-0 commit cleanly");
+        let (ev1_summary, ev1_is_new) =
+            apply_inbound_room_event(&mut peer_room, &mut peer_compactor, &to_inbound(&ev1))
+                .expect("peer must open epoch-1 event chained to undisclosed epoch-0 parent");
+        assert!(ev1_is_new);
+        assert_eq!(ev1_summary["undisclosed"], false);
+        assert_eq!(ev1_summary["plaintext"], "HELLO-FROM-A-IN-EPOCH-1");
+        peer_room.head_hashes_hex = peer_compactor
+            .heads()
+            .iter()
+            .map(|h| encode_hex(h))
+            .collect();
+        save_room(peer_home.path(), &peer_room).expect("save peer room after ev1");
+
+        // 5. Home-B replies in epoch 1 (parent = ev1); Home-A reloads compactor (replaying epoch-0
+        //    + epoch-1) and decrypts Home-B's message cleanly!
+        let ev2 = append_event_in(
+            peer_home.path(),
+            &json!({
+                "roomId": room_id,
+                "plaintext": "REPLY-FROM-B-IN-EPOCH-1",
+                "offline": true,
+            }),
+        )
+        .expect("append epoch-1 reply from B");
+        assert_eq!(ev2["epoch"], 1);
+        assert_eq!(ev2["parentHashes"], json!([ev1["eventHashHex"]]));
+
+        let host_id = load_or_create_identity(host_home.path()).expect("host identity");
+        let mut host_room = load_room(host_home.path(), room_id).expect("reload host room");
+        let mut host_compactor = reconstruct_compactor(&host_room, &host_id)
+            .expect("host compactor replays own epoch-0 + epoch-1 events cleanly");
+        let (ev2_summary, ev2_is_new) =
+            apply_inbound_room_event(&mut host_room, &mut host_compactor, &to_inbound(&ev2))
+                .expect("host must decrypt B's epoch-1 reply");
+        assert!(ev2_is_new);
+        assert_eq!(ev2_summary["undisclosed"], false);
+        assert_eq!(ev2_summary["plaintext"], "REPLY-FROM-B-IN-EPOCH-1");
+        // Verify host's own locally stored epoch-0 plaintext remained intact.
+        assert_eq!(
+            host_room.events[0].plaintext_utf8,
+            "SECRET-EPOCH-0-BEFORE-INVITE"
+        );
+        assert!(!host_room.events[0].undisclosed);
+
+        // 6. Fail-closed checks:
+        // (a) Tampered current-epoch (epoch 1) ciphertext MUST still fail closed!
+        let mut tampered_ev2 = to_inbound(&ev2);
+        tampered_ev2.delivery_sequence = 99;
+        tampered_ev2.event_hash = [0xAB; 32];
+        tampered_ev2.parent_hashes =
+            vec![decode_hex_fixed::<32>(ev2["eventHashHex"].as_str().unwrap(), "ev2").unwrap()];
+        let mut sealed_ev2 = SealedRoomEvent::decode(&tampered_ev2.encrypted_event).unwrap();
+        sealed_ev2.parent_hashes = tampered_ev2.parent_hashes.clone();
+        if let Some(last) = sealed_ev2.ciphertext.last_mut() {
+            *last ^= 0xFF;
+        }
+        tampered_ev2.encrypted_event = sealed_ev2.encode().unwrap();
+        assert!(
+            apply_inbound_room_event(&mut host_room, &mut host_compactor, &tampered_ev2).is_err(),
+            "tampered current-epoch ciphertext must fail closed"
+        );
+
+        // (b) Prior-epoch (epoch 0) event with missing parent MUST still fail closed!
+        let mut orphan_ev0 = inbound_ev0.clone();
+        orphan_ev0.delivery_sequence = 77;
+        orphan_ev0.event_hash = [0xCD; 32];
+        orphan_ev0.parent_hashes = vec![[0xEE; 32]];
+        let mut sealed_orphan = SealedRoomEvent::decode(&orphan_ev0.encrypted_event).unwrap();
+        sealed_orphan.parent_hashes = orphan_ev0.parent_hashes.clone();
+        orphan_ev0.encrypted_event = sealed_orphan.encode().unwrap();
+        assert!(
+            apply_inbound_room_event(&mut host_room, &mut host_compactor, &orphan_ev0).is_err(),
+            "prior-epoch event with missing parent must fail closed"
+        );
     }
 }

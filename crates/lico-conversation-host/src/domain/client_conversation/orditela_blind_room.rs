@@ -629,6 +629,7 @@ pub(super) fn sync_room_blind(
     let synced = lico_network::blind_rooms::sync_room_in(&data_home, &sync_params)?;
 
     let mut imported_events = 0_usize;
+    let mut undisclosed_events = 0_usize;
     let mut highest_seq = binding.last_synced_seq;
     if let Some(events) = synced["syncedEvents"].as_array() {
         for ev in events {
@@ -636,6 +637,10 @@ pub(super) fn sync_room_blind(
             let delivery_seq = ev["deliverySequence"].as_u64().unwrap_or(0);
             highest_seq = highest_seq.max(delivery_seq);
             if hash.is_empty() {
+                continue;
+            }
+            if ev["undisclosed"].as_bool() == Some(true) || ev["plaintext"].is_null() {
+                undisclosed_events += 1;
                 continue;
             }
             let corr = format!("blind:{hash}");
@@ -692,6 +697,7 @@ pub(super) fn sync_room_blind(
         "conversationId": conversation_id,
         "bound": true,
         "importedEvents": imported_events,
+        "undisclosedEvents": undisclosed_events,
         "binding": updated,
         "sync": synced,
     }))
