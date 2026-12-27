@@ -20,9 +20,9 @@ use cordinary::blind_room::{
 use cordinary::pactium::{
     EpochTransitionPayload, EpochTransitionQuorumPolicy, EpochTransitionQuorumSigner,
     RoomConfigPayload, SnapshotApplyStatus, SnapshotConsistencyProof, compute_dag_event_hash,
-    encode_hex, hash_write_token_key, parse_snapshot_compacted_anchors,
-    parse_snapshot_proof_with_chain, sign_epoch_transition_envelope, sign_room_config_envelope,
-    verify_epoch_transition_envelope, verify_snapshot_header_chain,
+    encode_hex, hash_write_token_key, parse_snapshot_proof_with_chain,
+    sign_epoch_transition_envelope, sign_room_config_envelope, verify_epoch_transition_envelope,
+    verify_snapshot_compacted_anchors, verify_snapshot_header_chain,
 };
 use cordinary_client::room::{
     BlindRoomClient, BlindRoomCompactor, RoomError, RoomInboundEvent, RoomInboundSnapshot,
@@ -270,6 +270,8 @@ impl PersistedIdentity {
 struct PersistedHistoricalEpoch {
     members: Vec<MemberDescriptor>,
     wrapped_epoch_key: WrappedEpochKeyWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quorum_policy: Option<EpochTransitionQuorumPolicy>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -279,6 +281,12 @@ struct PendingEpochTransition {
     next_epoch: u64,
     envelope_json: Value,
     transition_payload: Value,
+    #[serde(default)]
+    bundle_appended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bundle_event_hash_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bundle_state_root_hex: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -413,12 +421,8 @@ struct PersistedEventRecord {
     plaintext_utf8: String,
     #[serde(default)]
     undisclosed: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     synced_to_station: bool,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -436,6 +440,8 @@ struct PersistedSnapshotRecord {
     plaintext_utf8: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     compacted_parent_hashes_hex: Vec<String>,
+    #[serde(default)]
+    synced_to_station: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -459,6 +465,8 @@ struct PersistedRoom {
     extra_roots: Vec<PathBuf>,
     #[serde(default = "default_quorum_threshold")]
     quorum_threshold: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quorum_policy: Option<EpochTransitionQuorumPolicy>,
     members: Vec<MemberDescriptor>,
     self_wrapped_epoch_key: WrappedEpochKeyWire,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -619,11 +627,16 @@ fn reconstruct_historical_epoch_states(
 }
 
 fn record_current_epoch_in_history(room: &mut PersistedRoom) {
+    let policy = room
+        .quorum_policy
+        .clone()
+        .or_else(|| build_station_quorum_policy(&room.members, room.quorum_threshold).ok());
     room.historical_epoch_keys
         .entry(room.epoch)
         .or_insert_with(|| PersistedHistoricalEpoch {
             members: room.members.clone(),
             wrapped_epoch_key: room.self_wrapped_epoch_key.clone(),
+            quorum_policy: policy,
         });
 }
 
@@ -688,29 +701,79 @@ fn compute_key_bundle_cid(
     Ok(format!("cid:sha256:{}", encode_hex(&digest)))
 }
 
-fn build_member_key_map(room: &PersistedRoom) -> BTreeMap<String, Vec<u8>> {
+fn build_authority_key_map(policy: &EpochTransitionQuorumPolicy) -> BTreeMap<String, Vec<u8>> {
     let mut key_map = BTreeMap::new();
-    for hist_entry in room.historical_epoch_keys.values() {
-        for m in &hist_entry.members {
-            if let Ok(pk) = BASE64.decode(&m.ml_dsa_87_public_b64) {
-                let kid = m
-                    .key_id
-                    .clone()
-                    .unwrap_or_else(|| m.endpoint_id_hex.clone());
-                key_map.entry(kid).or_insert(pk);
-            }
-        }
-    }
-    for m in &room.members {
-        if let Ok(pk) = BASE64.decode(&m.ml_dsa_87_public_b64) {
-            let kid = m
-                .key_id
-                .clone()
-                .unwrap_or_else(|| m.endpoint_id_hex.clone());
-            key_map.insert(kid, pk);
+    for signer in &policy.eligible_signers {
+        if let Ok(pk) = cordinary::pactium::decode_hex(&signer.pubkey_hex)
+            && !pk.is_empty()
+        {
+            key_map.insert(signer.key_id.clone(), pk);
         }
     }
     key_map
+}
+
+fn validate_and_match_quorum_policy(
+    policy: &EpochTransitionQuorumPolicy,
+    members: &[MemberDescriptor],
+) -> bool {
+    if policy.eligible_signers.is_empty()
+        || policy.min_signers == 0
+        || policy.min_signers > policy.eligible_signers.len()
+    {
+        return false;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for signer in &policy.eligible_signers {
+        let kid = signer.key_id.trim();
+        if kid.is_empty() || !seen.insert(kid.to_owned()) {
+            return false;
+        }
+        let Ok(signer_pk) = cordinary::pactium::decode_hex(&signer.pubkey_hex) else {
+            return false;
+        };
+        if signer_pk.is_empty() {
+            return false;
+        }
+        let matched = members.iter().any(|m| {
+            let member_kid = m.key_id.as_deref().unwrap_or(&m.endpoint_id_hex);
+            member_kid == kid
+                && BASE64
+                    .decode(&m.ml_dsa_87_public_b64)
+                    .is_ok_and(|pk| pk == signer_pk)
+        });
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+fn effective_quorum_policy(room: &PersistedRoom) -> Result<EpochTransitionQuorumPolicy> {
+    if let Some(ref policy) = room.quorum_policy
+        && validate_and_match_quorum_policy(policy, &room.members)
+    {
+        return Ok(policy.clone());
+    }
+    build_station_quorum_policy(&room.members, room.quorum_threshold)
+}
+
+fn effective_epoch_quorum_policy(
+    room: &PersistedRoom,
+    epoch: u64,
+) -> Result<EpochTransitionQuorumPolicy> {
+    if epoch == room.epoch {
+        return effective_quorum_policy(room);
+    }
+    if let Some(hist) = room.historical_epoch_keys.get(&epoch) {
+        if let Some(ref policy) = hist.quorum_policy
+            && validate_and_match_quorum_policy(policy, &hist.members)
+        {
+            return Ok(policy.clone());
+        }
+        return build_station_quorum_policy(&hist.members, room.quorum_threshold);
+    }
+    effective_quorum_policy(room)
 }
 
 fn try_apply_inband_epoch_transition(
@@ -741,28 +804,23 @@ fn try_apply_inband_epoch_transition(
         return false;
     };
 
-    // Verify `pactium.v1.epoch-transition` envelope strictly against `prev_epoch`
-    // (`room.members`) quorum BEFORE mutating any local membership or epoch state!
-    let prev_key_map: BTreeMap<String, Vec<u8>> = room
-        .members
-        .iter()
-        .filter_map(|m| {
-            let pk = BASE64.decode(&m.ml_dsa_87_public_b64).ok()?;
-            let kid = m
-                .key_id
-                .clone()
-                .unwrap_or_else(|| m.endpoint_id_hex.clone());
-            Some((kid, pk))
-        })
-        .collect();
+    // Verify `pactium.v1.epoch-transition` envelope strictly against `prevEpoch`'s
+    // authoritative `quorum_policy` (`eligibleSigners` + `minSigners`), NOT
+    // arbitrary room members or a lowered default threshold (`R4-P0-02`).
+    let Ok(prev_policy) = effective_quorum_policy(room) else {
+        return false;
+    };
+    let prev_key_map = build_authority_key_map(&prev_policy);
+    if prev_policy.min_signers == 0 || prev_policy.min_signers > prev_key_map.len() {
+        return false;
+    }
     let resolver = |key_id: &str| prev_key_map.get(key_id).cloned();
-    let min_signers = room.quorum_threshold.clamp(1, prev_key_map.len().max(1));
     let Ok(verified_payload) = verify_epoch_transition_envelope(
         envelope_json,
         &room_id,
         room.epoch,
         &resolver,
-        min_signers,
+        prev_policy.min_signers,
     ) else {
         return false;
     };
@@ -777,20 +835,34 @@ fn try_apply_inband_epoch_transition(
     ) else {
         return false;
     };
-    if let Some(ref expected_cid) = verified_payload.key_bundle_cid {
-        let Ok(computed_cid) = compute_key_bundle_cid(
-            &room.room_id_hex,
-            room.epoch,
-            next_epoch,
-            &next_members,
-            &wrapped_keys,
-        ) else {
-            return false;
-        };
-        if &computed_cid != expected_cid {
-            return false;
-        }
+    // Require non-empty `key_bundle_cid` for all in-band transitions (`R4-P0-02`).
+    let Some(ref expected_cid) = verified_payload.key_bundle_cid else {
+        return false;
+    };
+    if expected_cid.trim().is_empty() {
+        return false;
     }
+    let Ok(computed_cid) = compute_key_bundle_cid(
+        &room.room_id_hex,
+        room.epoch,
+        next_epoch,
+        &next_members,
+        &wrapped_keys,
+    ) else {
+        return false;
+    };
+    if &computed_cid != expected_cid {
+        return false;
+    }
+
+    // Require and validate `next_quorum_policy` for `nextEpoch` (`R4-P0-02`).
+    let Some(next_policy) = verified_payload.next_quorum_policy else {
+        return false;
+    };
+    if !validate_and_match_quorum_policy(&next_policy, &next_members) {
+        return false;
+    }
+
     let self_hex = identity.endpoint_id_hex();
     let Some(my_wrapped) = wrapped_keys
         .into_iter()
@@ -815,14 +887,17 @@ fn try_apply_inband_epoch_transition(
     };
 
     // Bind unwrapped epoch key to the signed envelope's public write-token-key hash
-    // and tree root digest (`P0-01`, `P0-02`).
+    // and mandatory non-empty `next_tree_root_hex` (`R4-P0-01`, `R4-P0-02`).
     if hash_write_token_key(next_state.write_token_key())
         != verified_payload.next_write_token_key_hash
     {
         return false;
     }
-    if let Some(ref expected_tree_root) = verified_payload.next_tree_root_hex
-        && encode_hex(&next_state.tree_root_digest) != *expected_tree_root
+    let Some(ref expected_tree_root) = verified_payload.next_tree_root_hex else {
+        return false;
+    };
+    if expected_tree_root.trim().is_empty()
+        || encode_hex(&next_state.tree_root_digest) != *expected_tree_root
     {
         return false;
     }
@@ -834,6 +909,8 @@ fn try_apply_inband_epoch_transition(
     room.epoch = next_epoch;
     room.members = next_members;
     room.self_wrapped_epoch_key = my_wrapped;
+    room.quorum_threshold = next_policy.min_signers;
+    room.quorum_policy = Some(next_policy);
     record_current_epoch_in_history(room);
     historical_epochs.insert(next_epoch, next_state.clone());
     compactor.advance_epoch(next_state);
@@ -934,23 +1011,58 @@ fn apply_inbound_room_snapshot(
     snap: &RoomInboundSnapshot,
 ) -> Result<Option<Value>> {
     let snap_cid_hex = encode_hex(&snap.snapshot_cid);
-    if room
+    let (proof, chain) = parse_snapshot_proof_with_chain(&snap.pactium_proof_json)
+        .map_err(|e| anyhow!("blind_room_remote_snapshot_proof_json_invalid: {e}"))?;
+    let min_signers = effective_snapshot_min_signers(room, &proof);
+    // Authenticate `compactedParentHashes` strictly against signature-verified
+    // `proof.envelope` + `header_chain` envelopes (`R4-P0-03`).
+    let compacted_anchors = verify_snapshot_compacted_anchors(
+        &snap.pactium_proof_json,
+        &proof,
+        &chain,
+        Some(&resolver),
+        min_signers,
+    )
+    .map_err(|e| anyhow!("blind_room_remote_snapshot_anchors_invalid: {e}"))?;
+    let compacted_parent_hashes_hex: Vec<String> =
+        compacted_anchors.iter().map(|h| encode_hex(h)).collect();
+    if let Some(existing_idx) = room
         .snapshots
         .iter()
-        .any(|s| s.snapshot_cid_hex == snap_cid_hex)
+        .position(|s| s.snapshot_cid_hex == snap_cid_hex)
     {
+        // Verified duplicate snapshot may supplement missing causal anchors (`R4-P0-03`).
+        if !compacted_anchors.is_empty() {
+            let local_root = compactor.current_state_root();
+            let _ = verify_snapshot_header_chain(
+                &chain,
+                &proof,
+                &local_root,
+                Some(&resolver),
+                min_signers,
+            )
+            .map_err(|e| anyhow!("blind_room_remote_snapshot_rejected: {e}"))?;
+            let existing = &mut room.snapshots[existing_idx];
+            existing.synced_to_station = true;
+            let mut added = Vec::new();
+            for (h, h_hex) in compacted_anchors
+                .iter()
+                .zip(compacted_parent_hashes_hex.iter())
+            {
+                if !existing.compacted_parent_hashes_hex.contains(h_hex) {
+                    existing.compacted_parent_hashes_hex.push(h_hex.clone());
+                    added.push(*h);
+                }
+            }
+            if !added.is_empty() {
+                compactor.add_compacted_anchors(&added);
+            }
+        }
         return Ok(None);
     }
 
     let sealed = SealedRoomSnapshot::decode(&snap.encrypted_snapshot)
         .map_err(|e| anyhow!("blind_room_remote_snapshot_decode_failed: {e}"))?;
-    let (proof, chain) = parse_snapshot_proof_with_chain(&snap.pactium_proof_json)
-        .map_err(|e| anyhow!("blind_room_remote_snapshot_proof_json_invalid: {e}"))?;
-    let compacted_anchors = parse_snapshot_compacted_anchors(&snap.pactium_proof_json)
-        .map_err(|e| anyhow!("blind_room_remote_snapshot_anchors_invalid: {e}"))?;
-    let compacted_parent_hashes_hex: Vec<String> =
-        compacted_anchors.iter().map(|h| encode_hex(h)).collect();
-    let min_signers = effective_snapshot_min_signers(room, &proof);
 
     // Try standard current-epoch verify & open (handles direct transition,
     // idempotent AlreadyApplied, AND chained SnapshotTransitionHeader).
@@ -983,6 +1095,7 @@ fn apply_inbound_room_snapshot(
                 proof,
                 plaintext_utf8: plaintext_utf8.clone(),
                 compacted_parent_hashes_hex,
+                synced_to_station: true,
             });
             Ok(Some(json!({
                 "epoch": snap.epoch,
@@ -1056,6 +1169,7 @@ fn apply_inbound_room_snapshot(
                 proof,
                 plaintext_utf8,
                 compacted_parent_hashes_hex,
+                synced_to_station: true,
             });
             Ok(Some(json!({
                 "epoch": snap.epoch,
@@ -1314,12 +1428,61 @@ fn configure_room_on_station(
 ///    reaches `BadTower.js`'s `ENVELOPE_DOMAIN_EPOCH_TRANSITION` verifier,
 ///    `R2B-P0-01` / `Carbon P0-2`).
 fn publish_epoch_transition_on_station(
+    data_home: &Path,
     cfg: &RoomTransportConfig,
     room: &mut PersistedRoom,
     prev_epoch_state: &BlindRoomEpochState,
     next_epoch_state: &BlindRoomEpochState,
-    transition: &PendingEpochTransition,
+    transition: &mut PendingEpochTransition,
 ) -> Result<()> {
+    let origin = station_http_origin(&cfg.station_url)?;
+    let epochs_url = format!("{origin}/v1/rooms/{}/epochs", room.room_id_hex);
+    let http_body = json!({
+        "prevEpoch": transition.prev_epoch,
+        "nextEpoch": transition.next_epoch,
+        "nextWriteTokenKeyHex": encode_hex(next_epoch_state.write_token_key()),
+        "envelope": transition.envelope_json,
+    });
+    let try_http_epochs = || -> Result<bool> {
+        // Returns `Ok(true)` if committed/confirmed, `Ok(false)` ONLY if
+        // station explicitly lacks HTTP `/epochs` (404/405).
+        let mut last_transport_err = None;
+        for attempt in 0..3 {
+            let mut req = station_http_agent()
+                .post(&epochs_url)
+                .set("Content-Type", "application/json")
+                .set("Accept", "application/json");
+            if !cfg.bearer_token.is_empty() {
+                req = req.set("Authorization", &format!("Bearer {}", cfg.bearer_token));
+            }
+            match req.send_json(http_body.clone()) {
+                Ok(_) => return Ok(true),
+                Err(ureq::Error::Status(404 | 405, _)) => return Ok(false),
+                Err(ureq::Error::Status(code, _)) => {
+                    bail!("blind_room_epoch_transition_http_error: {code}")
+                }
+                Err(err) => {
+                    last_transport_err = Some(err.to_string());
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(150 * (attempt + 1) as u64));
+                    }
+                }
+            }
+        }
+        bail!(
+            "blind_room_epoch_transition_http_transport_error: {}",
+            last_transport_err.unwrap_or_else(|| "unknown".to_owned())
+        )
+    };
+
+    // If a prior attempt already appended the in-band `EpochKeyBundle` (or
+    // suffered an ambiguous HTTP `/epochs` timeout after server commit),
+    // reconcile via idempotent HTTP `/epochs` FIRST so we never strand on
+    // read-only old-epoch WS append (`R4-P0-02`).
+    if transition.bundle_appended && try_http_epochs()? {
+        return Ok(());
+    }
+
     let current_root = decode_hex_fixed::<32>(&room.current_state_root_hex, "currentStateRootHex")?;
     let mut parent_hashes: Vec<[u8; 32]> = room
         .head_hashes_hex
@@ -1329,100 +1492,92 @@ fn publish_epoch_transition_on_station(
     parent_hashes.sort();
     parent_hashes.dedup();
     let payload_bytes = serde_json::to_vec(&transition.transition_payload)?;
-    let sealed_bundle = seal_event(prev_epoch_state, &parent_hashes, &payload_bytes)?;
-    let bundle_payload_cid_hex = encode_hex(&sealed_bundle.payload_cid);
     let rt = build_tokio_runtime()?;
 
-    // Step 1: Append the in-band `EpochKeyBundle` event under `prev_epoch_state`
-    // while the station is still at `prev_epoch`, so continuing devices on
-    // `prev_epoch` receive their wrapped keys for `next_epoch` (`R2B-P0-02`).
-    let bundle_receipt = rt.block_on(async {
-        let client = BlindRoomClient::connect(cfg, prev_epoch_state, current_root)
-            .await
-            .map_err(|e| anyhow!("blind_room_epoch_bundle_ws_connect_failed: {e}"))?;
-        client
-            .append_event(prev_epoch_state, &sealed_bundle, &current_root, None)
-            .await
-            .map_err(|e| anyhow!("blind_room_epoch_bundle_ws_append_failed: {e}"))
-    })?;
-    let bundle_seq = bundle_receipt
-        .delivery_sequence
-        .unwrap_or_else(|| room.last_sequence.saturating_add(1));
-    let bundle_hash = bundle_receipt.event_hash.unwrap_or_else(|| {
-        compute_dag_event_hash(
-            sealed_bundle.epoch,
-            bundle_seq,
-            &sealed_bundle.parent_hashes,
-            &sealed_bundle.payload_cid,
+    let (bundle_hash, bundle_root) = if transition.bundle_appended
+        && let (Some(h_hex), Some(r_hex)) = (
+            transition.bundle_event_hash_hex.as_deref(),
+            transition.bundle_state_root_hex.as_deref(),
         )
-    });
-    let bundle_root = bundle_receipt.state_root.unwrap_or(current_root);
-    let bundle_hash_hex = encode_hex(&bundle_hash);
-    let bundle_root_hex = encode_hex(&bundle_root);
-    let sealed_bundle_bytes = sealed_bundle
-        .encode()
-        .map_err(|e| anyhow!("blind_room_encode_event_failed: {e}"))?;
-    room.last_sequence = room.last_sequence.max(bundle_seq);
-    room.current_state_root_hex = bundle_root_hex.clone();
-    room.head_hashes_hex = vec![bundle_hash_hex.clone()];
-    room.pending_delta_cids_hex
-        .push(bundle_payload_cid_hex.clone());
-    room.events.push(PersistedEventRecord {
-        event_id_hex: encode_hex(&sealed_bundle.event_id),
-        event_hash_hex: bundle_hash_hex,
-        epoch: sealed_bundle.epoch,
-        sequence: bundle_seq,
-        parent_hashes_hex: parent_hashes.iter().map(|h| encode_hex(h)).collect(),
-        payload_cid_hex: bundle_payload_cid_hex.clone(),
-        state_root_hex: bundle_root_hex,
-        sealed_event_b64: BASE64.encode(&sealed_bundle_bytes),
-        plaintext_utf8: String::from_utf8_lossy(&payload_bytes).into_owned(),
-        undisclosed: false,
-        synced_to_station: true,
-    });
+        && let (Ok(h), Ok(r)) = (
+            decode_hex_fixed::<32>(h_hex, "bundleEventHashHex"),
+            decode_hex_fixed::<32>(r_hex, "bundleStateRootHex"),
+        ) {
+        (h, r)
+    } else {
+        // Step 1: Append the in-band `EpochKeyBundle` event under `prev_epoch_state`
+        // while the station is still at `prev_epoch`, so continuing devices on
+        // `prev_epoch` receive their wrapped keys for `next_epoch` (`R2B-P0-02`).
+        let sealed_bundle = seal_event(prev_epoch_state, &parent_hashes, &payload_bytes)?;
+        let bundle_payload_cid_hex = encode_hex(&sealed_bundle.payload_cid);
+        let ws_res = rt.block_on(async {
+            let client = BlindRoomClient::connect(cfg, prev_epoch_state, current_root)
+                .await
+                .map_err(|e| anyhow!("blind_room_epoch_bundle_ws_connect_failed: {e}"))?;
+            client
+                .append_event(prev_epoch_state, &sealed_bundle, &current_root, None)
+                .await
+                .map_err(|e| anyhow!("blind_room_epoch_bundle_ws_append_failed: {e}"))
+        });
+        let bundle_receipt = match ws_res {
+            Ok(r) => r,
+            Err(ws_err) => {
+                // Reconcile via idempotent HTTP `/epochs` before returning: if an
+                // earlier lost HTTP response already advanced the station to
+                // `nextEpoch`, old-epoch WS append fails with read-only rejection
+                // while HTTP `/epochs` confirms commit cleanly (`R4-P0-02`).
+                if matches!(try_http_epochs(), Ok(true)) {
+                    return Ok(());
+                }
+                return Err(ws_err);
+            }
+        };
+        let bundle_seq = bundle_receipt
+            .delivery_sequence
+            .unwrap_or_else(|| room.last_sequence.saturating_add(1));
+        let bundle_hash = bundle_receipt.event_hash.unwrap_or_else(|| {
+            compute_dag_event_hash(
+                sealed_bundle.epoch,
+                bundle_seq,
+                &sealed_bundle.parent_hashes,
+                &sealed_bundle.payload_cid,
+            )
+        });
+        let bundle_root = bundle_receipt.state_root.unwrap_or(current_root);
+        let bundle_hash_hex = encode_hex(&bundle_hash);
+        let bundle_root_hex = encode_hex(&bundle_root);
+        let sealed_bundle_bytes = sealed_bundle
+            .encode()
+            .map_err(|e| anyhow!("blind_room_encode_event_failed: {e}"))?;
+        room.last_sequence = room.last_sequence.max(bundle_seq);
+        room.current_state_root_hex = bundle_root_hex.clone();
+        room.head_hashes_hex = vec![bundle_hash_hex.clone()];
+        room.pending_delta_cids_hex
+            .push(bundle_payload_cid_hex.clone());
+        room.events.push(PersistedEventRecord {
+            event_id_hex: encode_hex(&sealed_bundle.event_id),
+            event_hash_hex: bundle_hash_hex.clone(),
+            epoch: sealed_bundle.epoch,
+            sequence: bundle_seq,
+            parent_hashes_hex: parent_hashes.iter().map(|h| encode_hex(h)).collect(),
+            payload_cid_hex: bundle_payload_cid_hex,
+            state_root_hex: bundle_root_hex.clone(),
+            sealed_event_b64: BASE64.encode(&sealed_bundle_bytes),
+            plaintext_utf8: String::from_utf8_lossy(&payload_bytes).into_owned(),
+            undisclosed: false,
+            synced_to_station: true,
+        });
+        transition.bundle_appended = true;
+        transition.bundle_event_hash_hex = Some(bundle_hash_hex);
+        transition.bundle_state_root_hex = Some(bundle_root_hex);
+        room.pending_epoch_transition = Some(transition.clone());
+        save_room(data_home, room)?;
+        (bundle_hash, bundle_root)
+    };
 
-    // Step 2: Advance the station epoch via HTTP `/epochs` (`Carbon P0-2`, `P0-01`).
-    // Private `nextWriteTokenKeyHex` is transmitted ONLY in a separate top-level
-    // request field outside the public signed `envelope` (which commits only
-    // `nextWriteTokenKeyHash`). On ambiguous transport failure, retry HTTP
-    // idempotently (`BadTower.js` returns 200 on identical retries) instead of
-    // forcing a WS fallback into read-only historical admission (`P0-02`).
-    let origin = station_http_origin(&cfg.station_url)?;
-    let url = format!("{origin}/v1/rooms/{}/epochs", room.room_id_hex);
-    let http_body = json!({
-        "prevEpoch": transition.prev_epoch,
-        "nextEpoch": transition.next_epoch,
-        "nextWriteTokenKeyHex": encode_hex(next_epoch_state.write_token_key()),
-        "envelope": transition.envelope_json,
-    });
-    let mut use_ws_fallback = false;
-    for attempt in 0..2 {
-        let mut req = station_http_agent()
-            .post(&url)
-            .set("Content-Type", "application/json")
-            .set("Accept", "application/json");
-        if !cfg.bearer_token.is_empty() {
-            req = req.set("Authorization", &format!("Bearer {}", cfg.bearer_token));
-        }
-        match req.send_json(http_body.clone()) {
-            Ok(_) => return Ok(()),
-            Err(ureq::Error::Status(404 | 405, _)) => {
-                use_ws_fallback = true;
-                break;
-            }
-            Err(ureq::Error::Status(code, _)) => {
-                bail!("blind_room_epoch_transition_http_error: {code}")
-            }
-            Err(err) if attempt == 1 => {
-                bail!("blind_room_epoch_transition_http_transport_error: {err}")
-            }
-            Err(_) => {
-                // Retry once idempotently before failing.
-            }
-        }
-    }
-    if !use_ws_fallback {
-        bail!("blind_room_epoch_transition_http_failed");
+    // Step 2: Advance the station epoch via idempotent HTTP `/epochs` (`R4-P0-02`).
+    if try_http_epochs()? {
+        return Ok(());
     }
 
     // Step 3 (WS fallback): Connect at `prev_epoch_state` (matching station
@@ -1716,12 +1871,14 @@ pub fn create_room_in(data_home: &Path, input: &Value) -> Result<Value> {
     let epoch_auth_key_hex = encode_hex(&epoch_auth_key);
 
     let bearer_token_sealed = seal_bearer_token(data_home, &room_id_hex, bearer_token.clone())?;
+    let quorum_policy = build_station_quorum_policy(&members, quorum_threshold)?;
     let mut historical_epoch_keys = BTreeMap::new();
     historical_epoch_keys.insert(
         epoch_state.epoch,
         PersistedHistoricalEpoch {
             members: members.clone(),
             wrapped_epoch_key: self_wrapped.clone(),
+            quorum_policy: Some(quorum_policy.clone()),
         },
     );
 
@@ -1736,6 +1893,7 @@ pub fn create_room_in(data_home: &Path, input: &Value) -> Result<Value> {
         allow_insecure_loopback,
         extra_roots,
         quorum_threshold,
+        quorum_policy: Some(quorum_policy),
         members: members.clone(),
         self_wrapped_epoch_key: self_wrapped,
         seat_identity_sealed: None,
@@ -1869,6 +2027,16 @@ pub fn join_room_in(data_home: &Path, input: &Value) -> Result<Value> {
         .collect::<Result<Vec<_>>>()?;
     let epoch_state = join_room_epoch(room_id, epoch, core_members, &id, &wrapped_wire.to_core()?)?;
 
+    let quorum_threshold = input
+        .get("quorumThreshold")
+        .and_then(Value::as_u64)
+        .map(|v| v.max(1) as usize)
+        .unwrap_or(1);
+    let quorum_policy = input
+        .get("quorumPolicy")
+        .and_then(|v| serde_json::from_value::<EpochTransitionQuorumPolicy>(v.clone()).ok())
+        .filter(|p| validate_and_match_quorum_policy(p, &members))
+        .unwrap_or(build_station_quorum_policy(&members, quorum_threshold)?);
     let mut historical_epoch_keys: BTreeMap<u64, PersistedHistoricalEpoch> = if let Some(hist_val) =
         input.get("historicalEpochKeys")
         && !hist_val.is_null()
@@ -1883,6 +2051,7 @@ pub fn join_room_in(data_home: &Path, input: &Value) -> Result<Value> {
         .or_insert_with(|| PersistedHistoricalEpoch {
             members: members.clone(),
             wrapped_epoch_key: wrapped_wire.clone(),
+            quorum_policy: Some(quorum_policy.clone()),
         });
 
     let initial_state_root_hex = input
@@ -1923,11 +2092,8 @@ pub fn join_room_in(data_home: &Path, input: &Value) -> Result<Value> {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         extra_roots: parse_extra_roots(input),
-        quorum_threshold: input
-            .get("quorumThreshold")
-            .and_then(Value::as_u64)
-            .map(|v| v.max(1) as usize)
-            .unwrap_or(1),
+        quorum_threshold: quorum_policy.min_signers,
+        quorum_policy: Some(quorum_policy),
         members,
         self_wrapped_epoch_key: wrapped_wire,
         seat_identity_sealed,
@@ -1990,13 +2156,18 @@ pub fn append_event_in(data_home: &Path, input: &Value) -> Result<Value> {
             configure_room_on_station(cfg, &room, &epoch_state, &id)?;
             room.station_configured = true;
         }
-        if let Some(pending) = room.pending_epoch_transition.clone() {
+        if let Some(mut pending) = room.pending_epoch_transition.clone() {
             let hist = reconstruct_historical_epoch_states(&room, &id);
             if let (Some(prev_state), Some(next_state)) =
                 (hist.get(&pending.prev_epoch), hist.get(&pending.next_epoch))
             {
                 publish_epoch_transition_on_station(
-                    cfg, &mut room, prev_state, next_state, &pending,
+                    data_home,
+                    cfg,
+                    &mut room,
+                    prev_state,
+                    next_state,
+                    &mut pending,
                 )?;
                 room.pending_epoch_transition = None;
             }
@@ -2114,6 +2285,137 @@ pub fn sync_room(input: &Value) -> Result<Value> {
     sync_room_in(&data_home()?, input)
 }
 
+fn run_transition_prepass(
+    room: &mut PersistedRoom,
+    compactor: &mut BlindRoomCompactor,
+    identity: &EndpointPqIdentity,
+    historical_epochs: &mut BTreeMap<u64, BlindRoomEpochState>,
+    events: &[RoomInboundEvent],
+) -> bool {
+    let mut ordered_ev_indices: Vec<usize> = (0..events.len()).collect();
+    ordered_ev_indices.sort_by_key(|&i| (events[i].epoch, events[i].delivery_sequence));
+    let mut transitioned = false;
+    loop {
+        let mut progressed_this_round = false;
+        for &idx in &ordered_ev_indices {
+            let ev = &events[idx];
+            if let Ok(sealed) = SealedRoomEvent::decode(&ev.encrypted_event) {
+                let pt_opt = if sealed.epoch == compactor.epoch_state().epoch {
+                    open_room_event(compactor.epoch_state(), &sealed).ok()
+                } else {
+                    historical_epochs
+                        .get(&sealed.epoch)
+                        .and_then(|st| open_room_event(st, &sealed).ok())
+                };
+                if let Some(pt) = pt_opt
+                    && let Ok(text) = std::str::from_utf8(&pt)
+                    && try_apply_inband_epoch_transition(
+                        room,
+                        compactor,
+                        identity,
+                        historical_epochs,
+                        text,
+                    )
+                {
+                    transitioned = true;
+                    progressed_this_round = true;
+                }
+            }
+        }
+        if !progressed_this_round {
+            break;
+        }
+    }
+    transitioned
+}
+
+struct SyncApplyOutput {
+    ack_seqs: Vec<u64>,
+    new_events: usize,
+    new_snapshots: usize,
+    event_jsons: Vec<Value>,
+    snapshot_jsons: Vec<Value>,
+}
+
+/// Apply all downloaded sync pages with strict cross-page epoch ordering
+/// (`R4-P0-02`): ALL in-band `E -> E+1` epoch transitions across every page are
+/// verified & applied in ascending epoch order BEFORE verifying/applying any
+/// `E+1` snapshot or event from earlier pages!
+fn apply_collected_sync_batches(
+    room: &mut PersistedRoom,
+    compactor: &mut BlindRoomCompactor,
+    identity: &EndpointPqIdentity,
+    historical_epochs: &mut BTreeMap<u64, BlindRoomEpochState>,
+    events: &[RoomInboundEvent],
+    snapshots: &[RoomInboundSnapshot],
+) -> Result<SyncApplyOutput> {
+    let _ = run_transition_prepass(room, compactor, identity, historical_epochs, events);
+
+    let mut out = SyncApplyOutput {
+        ack_seqs: Vec::new(),
+        new_events: 0,
+        new_snapshots: 0,
+        event_jsons: Vec::new(),
+        snapshot_jsons: Vec::new(),
+    };
+
+    // 1. Admit genesis & pre-snapshot events BEFORE applying snapshots so
+    //    `HashDagVerifier::admit` never sees `!nodes.is_empty() && parents.is_empty()`
+    //    when a catch-up spans genesis + later compacted snapshots. Events whose
+    //    parent is a not-yet-applied snapshot CID are deferred to step 3.
+    let mut ordered_evs: Vec<&RoomInboundEvent> = events.iter().collect();
+    ordered_evs.sort_by_key(|e| (e.epoch, e.delivery_sequence));
+    let mut deferred_evs: Vec<&RoomInboundEvent> = Vec::new();
+    for ev in ordered_evs {
+        match apply_inbound_room_event(room, compactor, identity, historical_epochs, ev) {
+            Ok((event_json, is_new)) => {
+                if is_new {
+                    out.new_events += 1;
+                }
+                out.ack_seqs.push(ev.delivery_sequence);
+                out.event_jsons.push(event_json);
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("missing ") && msg.contains(" parent hashes") {
+                    deferred_evs.push(ev);
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    // 2. Apply snapshots in ascending epoch order (using each epoch's
+    //    authoritative quorum policy).
+    let mut ordered_snaps: Vec<&RoomInboundSnapshot> = snapshots.iter().collect();
+    ordered_snaps.sort_by_key(|s| s.epoch);
+    for snap in ordered_snaps {
+        let policy = effective_epoch_quorum_policy(room, snap.epoch)?;
+        let key_map = build_authority_key_map(&policy);
+        let resolver = |key_id: &str| key_map.get(key_id).cloned();
+        if let Some(snap_json) =
+            apply_inbound_room_snapshot(room, compactor, historical_epochs, &resolver, snap)?
+        {
+            out.new_snapshots += 1;
+            out.snapshot_jsons.push(snap_json);
+        }
+    }
+
+    // 3. Admit deferred post-snapshot events; any remaining error fails closed.
+    for ev in deferred_evs {
+        let (event_json, is_new) =
+            apply_inbound_room_event(room, compactor, identity, historical_epochs, ev)?;
+        if is_new {
+            out.new_events += 1;
+        }
+        out.ack_seqs.push(ev.delivery_sequence);
+        out.event_jsons.push(event_json);
+    }
+
+    Ok(out)
+}
+
 fn sync_request_cursor(
     compactor: &BlindRoomCompactor,
     room: &PersistedRoom,
@@ -2163,18 +2465,23 @@ pub fn sync_room_in(data_home: &Path, input: &Value) -> Result<Value> {
         .unwrap_or(15_000)
         .max(5_000);
 
-    if let Some(pending) = room.pending_epoch_transition.clone()
+    if let Some(mut pending) = room.pending_epoch_transition.clone()
         && let (Some(prev_state), Some(next_state)) = (
             historical_epochs.get(&pending.prev_epoch),
             historical_epochs.get(&pending.next_epoch),
         )
     {
-        publish_epoch_transition_on_station(&cfg, &mut room, prev_state, next_state, &pending)?;
+        publish_epoch_transition_on_station(
+            data_home,
+            &cfg,
+            &mut room,
+            prev_state,
+            next_state,
+            &mut pending,
+        )?;
         room.pending_epoch_transition = None;
         save_room(data_home, &room)?;
     }
-
-    let mut key_map = build_member_key_map(&room);
 
     let mut synced_events = Vec::new();
     let mut synced_snapshots = Vec::new();
@@ -2187,124 +2494,98 @@ pub fn sync_room_in(data_home: &Path, input: &Value) -> Result<Value> {
             .await
             .map_err(|e| anyhow!("blind_room_connect_failed: {e}"))?;
 
+        let (mut cursor_heads, from_epoch) = sync_request_cursor(&compactor, &room);
+        let mut collected_events: Vec<RoomInboundEvent> = Vec::new();
+        let mut collected_snapshots: Vec<RoomInboundSnapshot> = Vec::new();
+        let mut seen_event_hashes = std::collections::BTreeSet::new();
+        let mut seen_snap_cids = std::collections::BTreeSet::new();
+        let mut last_remote_heads: Vec<String> = Vec::new();
+        let mut last_page_state_root = [0_u8; 32];
+        let mut last_has_more = false;
+
+        // Fetch ALL paginated `sync_page` batches FIRST before verifying
+        // snapshots so an `E+1` snapshot on page 1 never fails before page 2's
+        // `E -> E+1` epoch transition arrives (`R4-P0-02`).
         for _ in 0..max_pages {
-            let (known_heads, from_epoch) = sync_request_cursor(&compactor, &room);
-            // Deterministic frame-bounded `sync_page` (drains all frames emitted
-            // before `ROOM_SYNC_DONE` with WAN-safe timeout, zero 250ms truncation!).
             let page = tokio::time::timeout(
                 Duration::from_millis(sync_page_timeout_ms),
-                client.sync_page(known_heads, from_epoch, limit),
+                client.sync_page(cursor_heads.clone(), from_epoch, limit),
             )
             .await
             .map_err(|_| anyhow!("blind_room_sync_page_timeout"))?
             .map_err(|e| anyhow!("blind_room_sync_req_failed: {e}"))?;
             pages_fetched += 1;
+            last_has_more = page.has_more;
+            last_page_state_root = page.state_root;
+            last_remote_heads = page.head_hashes.iter().map(|h| encode_hex(h)).collect();
+            last_remote_heads.sort();
 
-            let mut page_ack_seqs = Vec::new();
-            let mut page_new_events = 0_usize;
-            let mut page_new_snapshots = 0_usize;
-
-            // Pre-pass (`P0-02`): verify & apply any in-band epoch transitions in
-            // ascending epoch order BEFORE applying snapshots so `E+1` snapshots
-            // on the same page decrypt and verify immediately!
-            let mut ordered_ev_indices: Vec<usize> = (0..page.events.len()).collect();
-            ordered_ev_indices
-                .sort_by_key(|&i| (page.events[i].epoch, page.events[i].delivery_sequence));
-            let mut transitioned_in_prepass = false;
-            for idx in ordered_ev_indices {
-                let ev = &page.events[idx];
-                if let Ok(sealed) = SealedRoomEvent::decode(&ev.encrypted_event) {
-                    let pt_opt = if sealed.epoch == compactor.epoch_state().epoch {
-                        open_room_event(compactor.epoch_state(), &sealed).ok()
-                    } else {
-                        historical_epochs
-                            .get(&sealed.epoch)
-                            .and_then(|st| open_room_event(st, &sealed).ok())
-                    };
-                    if let Some(pt) = pt_opt
-                        && let Ok(text) = std::str::from_utf8(&pt)
-                        && try_apply_inband_epoch_transition(
-                            &mut room,
-                            &mut compactor,
-                            &id,
-                            &mut historical_epochs,
-                            text,
-                        )
-                    {
-                        transitioned_in_prepass = true;
-                    }
+            let mut new_on_page = 0_usize;
+            for snap in page.snapshots {
+                if seen_snap_cids.insert(snap.snapshot_cid) {
+                    collected_snapshots.push(snap);
+                    new_on_page += 1;
                 }
             }
-            if transitioned_in_prepass {
-                key_map = build_member_key_map(&room);
-            }
-            let resolver = |key_id: &str| key_map.get(key_id).cloned();
-
-            // Apply snapshots BEFORE post-snapshot events so the compactor holds
-            // the snapshot checkpoint root & parent anchor when admitting deltas!
-            for snap in &page.snapshots {
-                if let Some(snap_json) = apply_inbound_room_snapshot(
-                    &mut room,
-                    &mut compactor,
-                    &historical_epochs,
-                    &resolver,
-                    snap,
-                )? {
-                    page_new_snapshots += 1;
-                    synced_snapshots.push(snap_json);
+            for ev in page.events {
+                if seen_event_hashes.insert(ev.event_hash) {
+                    collected_events.push(ev);
+                    new_on_page += 1;
                 }
             }
 
-            for ev in &page.events {
-                let (event_json, is_new) = apply_inbound_room_event(
-                    &mut room,
-                    &mut compactor,
-                    &id,
-                    &mut historical_epochs,
-                    ev,
-                )?;
-                if is_new {
-                    page_new_events += 1;
-                }
-                page_ack_seqs.push(ev.delivery_sequence);
-                synced_events.push(event_json);
-            }
-
-            // Compute verified local frontier from compactor rather than blindly
-            // trusting station global heads when a page was truncated (`Astra B-P0-01`).
-            let mut local_heads: Vec<String> =
-                compactor.heads().iter().map(|h| encode_hex(h)).collect();
-            local_heads.sort();
-            let mut remote_heads: Vec<String> =
-                page.head_hashes.iter().map(|h| encode_hex(h)).collect();
-            remote_heads.sort();
-
-            let page_received = page_ack_seqs.len() + page_new_snapshots;
-            let heads_match = !remote_heads.is_empty() && local_heads == remote_heads;
-            let reached_end = !page.has_more && (page_received == 0 || heads_match);
-
-            if !local_heads.is_empty() {
-                room.head_hashes_hex = local_heads;
-            }
-            if reached_end && synced_snapshots.is_empty() && page.state_root != [0_u8; 32] {
-                room.current_state_root_hex = encode_hex(&page.state_root);
-            }
-
-            // Persist verified room state BEFORE sending ROOM_ACK (`P1-5`).
-            save_room(data_home, &room)?;
-            for seq in page_ack_seqs {
-                let _ = client.ack(seq).await;
-            }
-
-            if reached_end || (!page.has_more && page_new_events == 0 && page_new_snapshots == 0) {
-                converged = !page.has_more && (heads_match || page_received == 0);
+            if !page.has_more {
                 break;
             }
-            if page.has_more && page_new_events == 0 && page_new_snapshots == 0 {
-                converged = false;
+            if new_on_page == 0 {
                 break;
             }
+            let mut next_heads = page.head_hashes.clone();
+            next_heads.sort();
+            next_heads.dedup();
+            if next_heads.is_empty() || next_heads == cursor_heads {
+                break;
+            }
+            cursor_heads = next_heads;
         }
+
+        let applied = apply_collected_sync_batches(
+            &mut room,
+            &mut compactor,
+            &id,
+            &mut historical_epochs,
+            &collected_events,
+            &collected_snapshots,
+        )?;
+        synced_snapshots.extend(applied.snapshot_jsons);
+        synced_events.extend(applied.event_jsons);
+
+        // Compute verified local frontier from compactor rather than blindly
+        // trusting station global heads when a page was truncated (`Astra B-P0-01`).
+        let mut local_heads: Vec<String> =
+            compactor.heads().iter().map(|h| encode_hex(h)).collect();
+        local_heads.sort();
+        let total_received = applied.ack_seqs.len() + applied.new_snapshots;
+        let heads_match = !last_remote_heads.is_empty() && local_heads == last_remote_heads;
+
+        if !local_heads.is_empty() {
+            room.head_hashes_hex = local_heads;
+        }
+        if !last_has_more
+            && (total_received == 0 || heads_match)
+            && synced_snapshots.is_empty()
+            && last_page_state_root != [0_u8; 32]
+        {
+            room.current_state_root_hex = encode_hex(&last_page_state_root);
+        }
+
+        // Persist verified room state BEFORE sending ROOM_ACK (`P1-5`).
+        save_room(data_home, &room)?;
+        for seq in applied.ack_seqs {
+            let _ = client.ack(seq).await;
+        }
+
+        converged = !last_has_more && (heads_match || total_received == 0);
         Ok::<_, anyhow::Error>(())
     })?;
 
@@ -2344,15 +2625,64 @@ pub fn compact_snapshot_in(data_home: &Path, input: &Value) -> Result<Value> {
     let folded_plaintext = match (input.get("foldedPlaintext"), input.get("visualState")) {
         (Some(Value::String(s)), _) => s.as_bytes().to_vec(),
         (_, Some(v)) if !v.is_null() => serde_json::to_vec(v)?,
-        _ => serde_json::to_vec(&json!({
-            "roomId": room.room_id_hex,
-            "epoch": room.epoch,
-            "foldedEvents": room.events.iter().map(|e| json!({
-                "eventIdHex": e.event_id_hex,
-                "sequence": e.sequence,
-                "plaintext": e.plaintext_utf8,
-            })).collect::<Vec<_>>(),
-        }))?,
+        _ => {
+            // Direct `blind_room.compact` MUST enforce per-epoch disclosure
+            // boundaries (`R4-P0-04`): NEVER emit prior-epoch or undisclosed
+            // events in plaintext inside `foldedEvents`.
+            let mut folded_events = Vec::new();
+            let mut prior_epoch_groups: BTreeMap<u64, Vec<Value>> = BTreeMap::new();
+            for e in &room.events {
+                if e.undisclosed {
+                    continue;
+                }
+                let entry = json!({
+                    "eventIdHex": e.event_id_hex,
+                    "eventHashHex": e.event_hash_hex,
+                    "sequence": e.sequence,
+                    "sourceEpoch": e.epoch,
+                    "plaintext": e.plaintext_utf8,
+                });
+                if e.epoch < room.epoch {
+                    prior_epoch_groups.entry(e.epoch).or_default().push(entry);
+                } else {
+                    folded_events.push(entry);
+                }
+            }
+            let hist_states = reconstruct_historical_epoch_states(&room, &id);
+            let mut folded_epoch_chunks = Vec::new();
+            for (ep, events) in prior_epoch_groups {
+                let state = hist_states.get(&ep).ok_or_else(|| {
+                    anyhow!("blind_room_missing_historical_epoch_key: epoch={ep}")
+                })?;
+                let packed_chunks = pack_folded_epoch_chunks_json(
+                    ep,
+                    &events,
+                    MAX_FOLDED_EPOCH_CHUNK_PLAINTEXT_BYTES,
+                )?;
+                for (part_index, chunk_bytes) in packed_chunks.into_iter().enumerate() {
+                    let sealed = seal_event(state, &[], &chunk_bytes)?;
+                    let encoded = sealed
+                        .encode()
+                        .map_err(|e| anyhow!("blind_room_encode_folded_chunk_failed: {e}"))?;
+                    folded_epoch_chunks.push(json!({
+                        "epoch": ep,
+                        "partIndex": part_index,
+                        "sealedB64": BASE64.encode(encoded),
+                    }));
+                }
+            }
+            let mut doc = json!({
+                "roomId": room.room_id_hex,
+                "epoch": room.epoch,
+                "foldedEvents": folded_events,
+            });
+            if !folded_epoch_chunks.is_empty()
+                && let Some(obj) = doc.as_object_mut()
+            {
+                obj.insert("foldedEpochChunks".to_owned(), json!(folded_epoch_chunks));
+            }
+            serde_json::to_vec(&doc)?
+        }
     };
 
     let self_key_id = self_member_key_id(&room, &id);
@@ -2404,6 +2734,33 @@ pub fn compact_snapshot_in(data_home: &Path, input: &Value) -> Result<Value> {
         synced_to_station = true;
     }
 
+    // Capture non-empty causal compaction parent anchors BEFORE committing so
+    // local restarts & concurrent uncompacted events remain anchored (`R4-P0-03`).
+    let mut compacted_parent_hashes: Vec<[u8; 32]> = compactor.heads();
+    for ev in &room.events {
+        if let Ok(h) = decode_hex_fixed::<32>(&ev.event_hash_hex, "eventHashHex")
+            && let Ok(cid) = decode_hex_fixed::<32>(&ev.payload_cid_hex, "payloadCidHex")
+            && (prepared.covered_delta_cids.contains(&cid)
+                || room
+                    .head_hashes_hex
+                    .iter()
+                    .any(|hh| hh == &ev.event_hash_hex))
+        {
+            compacted_parent_hashes.push(h);
+        }
+    }
+    for hh in &room.head_hashes_hex {
+        if let Ok(h) = decode_hex_fixed::<32>(hh, "headHash") {
+            compacted_parent_hashes.push(h);
+        }
+    }
+    compacted_parent_hashes.sort();
+    compacted_parent_hashes.dedup();
+    let compacted_parent_hashes_hex: Vec<String> = compacted_parent_hashes
+        .iter()
+        .map(|h| encode_hex(h))
+        .collect();
+
     let snapshot = prepared.snapshot.clone();
     let proof = prepared.proof.clone();
     if let Some(ref receipt) = station_receipt {
@@ -2414,6 +2771,9 @@ pub fn compact_snapshot_in(data_home: &Path, input: &Value) -> Result<Value> {
         compactor
             .commit_prepared_snapshot(&prepared)
             .map_err(|e| anyhow!("blind_room_compact_commit_failed: {e}"))?;
+    }
+    if !compacted_parent_hashes.is_empty() {
+        compactor.add_compacted_anchors(&compacted_parent_hashes);
     }
 
     let sealed_snapshot_b64 = BASE64.encode(
@@ -2434,7 +2794,8 @@ pub fn compact_snapshot_in(data_home: &Path, input: &Value) -> Result<Value> {
         sealed_snapshot_b64: sealed_snapshot_b64.clone(),
         proof: proof.clone(),
         plaintext_utf8: String::from_utf8_lossy(&folded_plaintext).into_owned(),
-        compacted_parent_hashes_hex: Vec::new(),
+        compacted_parent_hashes_hex: compacted_parent_hashes_hex.clone(),
+        synced_to_station,
     };
 
     room.current_state_root_hex = next_state_root_hex.clone();
@@ -2455,6 +2816,7 @@ pub fn compact_snapshot_in(data_home: &Path, input: &Value) -> Result<Value> {
         "nextStateRootHex": next_state_root_hex,
         "snapshotCidHex": snapshot_cid_hex,
         "foldedEventCount": snapshot.folded_event_count,
+        "compactedParentHashes": compacted_parent_hashes_hex,
         "sealedSnapshotB64": sealed_snapshot_b64,
         "proof": proof,
         "syncedToStation": synced_to_station,
@@ -2831,19 +3193,7 @@ pub fn verify_remote_snapshot_in(data_home: &Path, input: &Value) -> Result<Valu
         .and_then(Value::as_u64)
         .map(|v| v as usize)
         .unwrap_or_else(|| effective_snapshot_min_signers(&room, &proof));
-    let key_map: BTreeMap<String, Vec<u8>> = room
-        .members
-        .iter()
-        .filter_map(|m| {
-            let pk = BASE64.decode(&m.ml_dsa_87_public_b64).ok()?;
-            Some((
-                m.key_id
-                    .clone()
-                    .unwrap_or_else(|| m.endpoint_id_hex.clone()),
-                pk,
-            ))
-        })
-        .collect();
+    let key_map = build_authority_key_map(&effective_quorum_policy(&room)?);
     let resolver = |key_id: &str| key_map.get(key_id).cloned();
     let plaintext = compactor
         .verify_and_apply_remote_snapshot(&sealed, &proof, Some(&resolver), min_signers)
@@ -2871,6 +3221,8 @@ struct PeerInviteBundle {
     station_invitation: Option<String>,
     #[serde(default = "default_quorum_threshold")]
     quorum_threshold: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quorum_policy: Option<EpochTransitionQuorumPolicy>,
     state_root_hex: String,
     members: Vec<MemberDescriptor>,
     wrapped_epoch_key: WrappedEpochKeyWire,
@@ -3004,6 +3356,7 @@ pub fn export_peer_invite_in(data_home: &Path, input: &Value) -> Result<Value> {
                 PersistedHistoricalEpoch {
                     members: hist_entry.members.clone(),
                     wrapped_epoch_key: WrappedEpochKeyWire::from_core(&rewrapped),
+                    quorum_policy: hist_entry.quorum_policy.clone(),
                 },
             );
         }
@@ -3052,7 +3405,7 @@ pub fn export_peer_invite_in(data_home: &Path, input: &Value) -> Result<Value> {
         next_epoch: next_epoch_state.epoch,
         next_write_token_key_hash: hash_write_token_key(next_epoch_state.write_token_key()),
         next_tree_root_hex: Some(encode_hex(&next_epoch_state.tree_root_digest)),
-        next_quorum_policy: Some(next_quorum_policy),
+        next_quorum_policy: Some(next_quorum_policy.clone()),
         key_bundle_cid: Some(key_bundle_cid),
         payload_cid: None,
         parent_hashes: None,
@@ -3073,11 +3426,14 @@ pub fn export_peer_invite_in(data_home: &Path, input: &Value) -> Result<Value> {
         "wrappedKeys": wrapped_wire,
         "pactiumEnvelope": transition_envelope_json,
     });
-    let pending_transition = PendingEpochTransition {
+    let mut pending_transition = PendingEpochTransition {
         prev_epoch,
         next_epoch: next_epoch_state.epoch,
         envelope_json: transition_envelope_json.clone(),
         transition_payload: transition_event_payload,
+        bundle_appended: false,
+        bundle_event_hash_hex: None,
+        bundle_state_root_hex: None,
     };
 
     let push_transition = input
@@ -3092,11 +3448,12 @@ pub fn export_peer_invite_in(data_home: &Path, input: &Value) -> Result<Value> {
     let mut transition_pushed = false;
     if push_transition && let Some(cfg) = transport_config_for(data_home, &room, input)? {
         publish_epoch_transition_on_station(
+            data_home,
             &cfg,
             &mut room,
             &current_epoch,
             &next_epoch_state,
-            &pending_transition,
+            &mut pending_transition,
         )?;
         transition_pushed = true;
     }
@@ -3104,6 +3461,8 @@ pub fn export_peer_invite_in(data_home: &Path, input: &Value) -> Result<Value> {
     room.epoch = next_epoch_state.epoch;
     room.members = next_members.clone();
     room.self_wrapped_epoch_key = self_wrapped;
+    room.quorum_threshold = next_quorum_policy.min_signers;
+    room.quorum_policy = Some(next_quorum_policy.clone());
     record_current_epoch_in_history(&mut room);
     room.pending_epoch_transition = if transition_pushed {
         None
@@ -3123,6 +3482,7 @@ pub fn export_peer_invite_in(data_home: &Path, input: &Value) -> Result<Value> {
         station_url: station_url.clone(),
         station_invitation,
         quorum_threshold: room.quorum_threshold,
+        quorum_policy: Some(next_quorum_policy),
         state_root_hex: room.current_state_root_hex.clone(),
         members: next_members,
         wrapped_epoch_key: peer_wrapped,
@@ -3242,7 +3602,7 @@ pub fn revoke_peer_in(data_home: &Path, input: &Value) -> Result<Value> {
         next_epoch: next_epoch_state.epoch,
         next_write_token_key_hash: hash_write_token_key(next_epoch_state.write_token_key()),
         next_tree_root_hex: Some(encode_hex(&next_epoch_state.tree_root_digest)),
-        next_quorum_policy: Some(next_quorum_policy),
+        next_quorum_policy: Some(next_quorum_policy.clone()),
         key_bundle_cid: Some(key_bundle_cid),
         payload_cid: None,
         parent_hashes: None,
@@ -3264,11 +3624,14 @@ pub fn revoke_peer_in(data_home: &Path, input: &Value) -> Result<Value> {
         "wrappedKeys": wrapped_wire,
         "pactiumEnvelope": transition_envelope_json,
     });
-    let pending_transition = PendingEpochTransition {
+    let mut pending_transition = PendingEpochTransition {
         prev_epoch,
         next_epoch: next_epoch_state.epoch,
         envelope_json: transition_envelope_json.clone(),
         transition_payload: transition_event_payload,
+        bundle_appended: false,
+        bundle_event_hash_hex: None,
+        bundle_state_root_hex: None,
     };
 
     let offline = input
@@ -3278,11 +3641,12 @@ pub fn revoke_peer_in(data_home: &Path, input: &Value) -> Result<Value> {
     let mut transition_pushed = false;
     if !offline && let Some(cfg) = transport_config_for(data_home, &room, input)? {
         publish_epoch_transition_on_station(
+            data_home,
             &cfg,
             &mut room,
             &current_epoch,
             &next_epoch_state,
-            &pending_transition,
+            &mut pending_transition,
         )?;
         transition_pushed = true;
     }
@@ -3290,6 +3654,8 @@ pub fn revoke_peer_in(data_home: &Path, input: &Value) -> Result<Value> {
     room.epoch = next_epoch_state.epoch;
     room.members = next_members.clone();
     room.self_wrapped_epoch_key = self_wrapped;
+    room.quorum_threshold = next_quorum_policy.min_signers;
+    room.quorum_policy = Some(next_quorum_policy);
     record_current_epoch_in_history(&mut room);
     room.pending_epoch_transition = if transition_pushed {
         None
@@ -3360,6 +3726,7 @@ pub fn join_peer_invite_in(data_home: &Path, input: &Value) -> Result<Value> {
         "stationUrl": bundle.station_url,
         "bearerToken": bundle.station_invitation,
         "quorumThreshold": bundle.quorum_threshold,
+        "quorumPolicy": bundle.quorum_policy,
         "stateRootHex": bundle.state_root_hex,
         "members": bundle.members,
         "wrappedKey": bundle.wrapped_epoch_key,
@@ -3401,6 +3768,9 @@ pub fn known_conversation_event_ids_in(
         }
     }
     for snap in &room.snapshots {
+        if synced_only && !snap.synced_to_station {
+            continue;
+        }
         if let Ok(parsed) = serde_json::from_str::<Value>(&snap.plaintext_utf8)
             && let Some(folded) = parsed.get("foldedEvents").and_then(Value::as_array)
         {
@@ -3446,6 +3816,68 @@ pub fn conversation_event_epochs_in(
         }
     }
     Ok((room.epoch, map))
+}
+
+/// Safe plaintext cap per `foldedEpochChunks` AEAD chunk so serialized +
+/// sealed envelopes always remain comfortably beneath `cordinary::blind_room::MAX_ROOM_EVENT_BYTES`
+/// (512 KiB).
+pub const MAX_FOLDED_EPOCH_CHUNK_PLAINTEXT_BYTES: usize = 384 * 1024;
+
+/// Pack a slice of epoch-scoped events into one or more JSON chunk payloads,
+/// each strictly `<= max_chunk_bytes` (`R4-P0-04`). Returns an error if any
+/// individual event exceeds `max_chunk_bytes` instead of silently dropping it.
+pub fn pack_folded_epoch_chunks_json(
+    epoch: u64,
+    events: &[Value],
+    max_chunk_bytes: usize,
+) -> Result<Vec<Vec<u8>>> {
+    let mut chunks = Vec::new();
+    let mut current_batch: Vec<Value> = Vec::new();
+    let mut part_index = 0_usize;
+
+    for ev in events {
+        let mut candidate = current_batch.clone();
+        candidate.push(ev.clone());
+        let candidate_bytes = serde_json::to_vec(&json!({
+            "epoch": epoch,
+            "partIndex": part_index,
+            "events": candidate,
+        }))?;
+        if candidate_bytes.len() <= max_chunk_bytes {
+            current_batch.push(ev.clone());
+            continue;
+        }
+        if !current_batch.is_empty() {
+            let flush_bytes = serde_json::to_vec(&json!({
+                "epoch": epoch,
+                "partIndex": part_index,
+                "events": current_batch,
+            }))?;
+            chunks.push(flush_bytes);
+            part_index += 1;
+            current_batch.clear();
+        }
+        let single_bytes = serde_json::to_vec(&json!({
+            "epoch": epoch,
+            "partIndex": part_index,
+            "events": [ev],
+        }))?;
+        ensure!(
+            single_bytes.len() <= max_chunk_bytes,
+            "blind_room_folded_epoch_event_too_large: epoch={epoch} bytes={} max={max_chunk_bytes}",
+            single_bytes.len()
+        );
+        current_batch.push(ev.clone());
+    }
+    if !current_batch.is_empty() {
+        let final_bytes = serde_json::to_vec(&json!({
+            "epoch": epoch,
+            "partIndex": part_index,
+            "events": current_batch,
+        }))?;
+        chunks.push(final_bytes);
+    }
+    Ok(chunks)
 }
 
 /// Seal a prior-epoch folded conversation chunk under that epoch's own key so
@@ -4604,5 +5036,437 @@ mod tests {
         assert!(is_new);
         assert_eq!(ev1_res["undisclosed"], false);
         assert_eq!(ev1_res["plaintext"], "EPOCH-1-AFTER-UNDISCLOSED-SNAP");
+    }
+
+    #[test]
+    fn round4_quorum_enforcement_multipage_transition_direct_compact_and_accounting() {
+        let host_home = tempfile::tempdir().expect("host home");
+        let peer_home = tempfile::tempdir().expect("peer home");
+
+        let host_id = identity_in(host_home.path()).expect("host id");
+        let peer_id = identity_in(peer_home.path()).expect("peer id");
+        let host_pq = load_or_create_identity(host_home.path()).expect("host pq");
+        let peer_pq = load_or_create_identity(peer_home.path()).expect("peer pq");
+
+        // Host is `state_authority`; peer is unprivileged `member`.
+        let members = json!([
+            {
+                "endpointIdHex": host_id["endpointIdHex"],
+                "role": "state_authority",
+                "memberKind": "human",
+                "keyId": "host-auth",
+                "x25519PublicHex": host_id["x25519PublicHex"],
+                "mlKem768PublicB64": host_id["mlKem768PublicB64"],
+                "mlDsa87PublicB64": host_id["mlDsa87PublicB64"],
+            },
+            {
+                "endpointIdHex": peer_id["endpointIdHex"],
+                "role": "member",
+                "memberKind": "human",
+                "keyId": "unpriv-member",
+                "x25519PublicHex": peer_id["x25519PublicHex"],
+                "mlKem768PublicB64": peer_id["mlKem768PublicB64"],
+                "mlDsa87PublicB64": peer_id["mlDsa87PublicB64"],
+            }
+        ]);
+        let created = create_room_in(
+            host_home.path(),
+            &json!({
+                "conversationId": "conv-r4-all",
+                "quorumThreshold": 1,
+                "members": members,
+            }),
+        )
+        .expect("create room");
+        let room_id = created["roomId"].as_str().unwrap();
+        let peer_wrapped = created["wrappedKeys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["recipientEndpointHex"] == peer_id["endpointIdHex"])
+            .cloned()
+            .expect("peer wrapped key");
+
+        join_room_in(
+            peer_home.path(),
+            &json!({
+                "roomId": room_id,
+                "epoch": 0,
+                "members": members,
+                "wrappedKey": peer_wrapped,
+                "quorumThreshold": 1,
+            }),
+        )
+        .expect("peer joins epoch 0");
+
+        // Append Epoch-0 secret event on host (offline).
+        let ev0 = append_event_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "plaintext": "DIRECT_COMPACT_SECRET_EPOCH_0",
+                "offline": true,
+            }),
+        )
+        .expect("append ev0");
+
+        // Rotate host -> Epoch 1 via peer invite (`includeHistory: false`).
+        let invite = export_peer_invite_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "conversationId": "conv-r4-all",
+                "principal": "agent:outsider",
+                "includeHistory": false,
+                "offline": true,
+            }),
+        )
+        .expect("export invite");
+        let host_room_e1 = load_room(host_home.path(), room_id).unwrap();
+        let transition_payload = host_room_e1
+            .pending_epoch_transition
+            .as_ref()
+            .expect("pending transition")
+            .transition_payload
+            .clone();
+
+        // Append an Epoch-0 in-band transition bundle and an Epoch-1 snapshot + event on host.
+        let host_e0_state =
+            reconstruct_historical_epoch_states(&host_room_e1, &host_pq)[&0].clone();
+        let e0_root = decode_hex_fixed::<32>(ev0["stateRootHex"].as_str().unwrap(), "r0").unwrap();
+        let e0_hash = decode_hex_fixed::<32>(ev0["eventHashHex"].as_str().unwrap(), "h0").unwrap();
+        let sealed_bundle = seal_event(
+            &host_e0_state,
+            &[e0_hash],
+            &serde_json::to_vec(&transition_payload).unwrap(),
+        )
+        .unwrap();
+        let bundle_hash = compute_dag_event_hash(
+            sealed_bundle.epoch,
+            2,
+            &sealed_bundle.parent_hashes,
+            &sealed_bundle.payload_cid,
+        );
+        let inbound_bundle = RoomInboundEvent {
+            delivery_sequence: 2,
+            event_hash: bundle_hash,
+            epoch: 0,
+            parent_hashes: vec![e0_hash],
+            payload_cid: sealed_bundle.payload_cid,
+            encrypted_event: sealed_bundle.encode().unwrap(),
+            state_root: e0_root,
+            pactium_envelope_json: None,
+        };
+
+        // Test 1 (R4-P0-02): Unauthorized `member` signing transition MUST be rejected!
+        let mut peer_room = load_room(peer_home.path(), room_id).unwrap();
+        let mut peer_hist = reconstruct_historical_epoch_states(&peer_room, &peer_pq);
+        let mut peer_compactor = reconstruct_compactor(&peer_room, &peer_pq).unwrap();
+        let mut unauth_payload = transition_payload.clone();
+        let forged_core: EpochTransitionPayload =
+            serde_json::from_value(transition_payload["pactiumEnvelope"]["core"].clone())
+                .expect("parse transition core");
+        let forged_env = sign_epoch_transition_envelope(
+            &forged_core,
+            &[("unpriv-member", peer_pq.ml_dsa_87_seed())],
+        )
+        .expect("member signs forged envelope");
+        unauth_payload["pactiumEnvelope"] = serde_json::to_value(forged_env).unwrap();
+        assert!(
+            !try_apply_inband_epoch_transition(
+                &mut peer_room,
+                &mut peer_compactor,
+                &peer_pq,
+                &mut peer_hist,
+                &unauth_payload.to_string(),
+            ),
+            "unprivileged member MUST NOT be able to authorize epoch transition"
+        );
+
+        // Test 2 (R4-P0-02): Missing `key_bundle_cid` / `next_tree_root_hex` / `next_quorum_policy` MUST fail closed!
+        let mut missing_cid_core = forged_core.clone();
+        missing_cid_core.key_bundle_cid = None;
+        let missing_cid_env = sign_epoch_transition_envelope(
+            &missing_cid_core,
+            &[("host-auth", host_pq.ml_dsa_87_seed())],
+        )
+        .unwrap();
+        let mut missing_cid_payload = transition_payload.clone();
+        missing_cid_payload["pactiumEnvelope"] = serde_json::to_value(missing_cid_env).unwrap();
+        assert!(!try_apply_inband_epoch_transition(
+            &mut peer_room,
+            &mut peer_compactor,
+            &peer_pq,
+            &mut peer_hist,
+            &missing_cid_payload.to_string(),
+        ));
+
+        let mut missing_root_core = forged_core.clone();
+        missing_root_core.next_tree_root_hex = None;
+        let missing_root_env = sign_epoch_transition_envelope(
+            &missing_root_core,
+            &[("host-auth", host_pq.ml_dsa_87_seed())],
+        )
+        .unwrap();
+        let mut missing_root_payload = transition_payload.clone();
+        missing_root_payload["pactiumEnvelope"] = serde_json::to_value(missing_root_env).unwrap();
+        assert!(!try_apply_inband_epoch_transition(
+            &mut peer_room,
+            &mut peer_compactor,
+            &peer_pq,
+            &mut peer_hist,
+            &missing_root_payload.to_string(),
+        ));
+
+        let mut missing_pol_core = forged_core.clone();
+        missing_pol_core.next_quorum_policy = None;
+        let missing_pol_env = sign_epoch_transition_envelope(
+            &missing_pol_core,
+            &[("host-auth", host_pq.ml_dsa_87_seed())],
+        )
+        .unwrap();
+        let mut missing_pol_payload = transition_payload.clone();
+        missing_pol_payload["pactiumEnvelope"] = serde_json::to_value(missing_pol_env).unwrap();
+        assert!(!try_apply_inband_epoch_transition(
+            &mut peer_room,
+            &mut peer_compactor,
+            &peer_pq,
+            &mut peer_hist,
+            &missing_pol_payload.to_string(),
+        ));
+
+        // Test 3 (R4-P0-04 + R4-P0-03 + R4-P1-04): Direct `blind_room.compact` on host
+        // seals Epoch-0 event in `foldedEpochChunks`, persists non-empty causal anchors,
+        // and records `synced_to_station = false` when offline!
+        let _ = append_event_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "payload": { "eventId": "conv-offline-e1", "text": "PUBLIC_E1_EVENT" },
+                "offline": true,
+            }),
+        )
+        .expect("append ev1");
+        let snap1 = compact_snapshot_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "offline": true,
+            }),
+        )
+        .expect("direct compact snapshot");
+        assert_eq!(snap1["syncedToStation"], false);
+        assert!(
+            snap1["compactedParentHashes"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty()),
+            "local snapshot compaction must persist non-empty compacted_parent_hashes"
+        );
+        let host_after_snap = load_room(host_home.path(), room_id).unwrap();
+        let last_snap = host_after_snap.snapshots.last().unwrap();
+        assert!(!last_snap.synced_to_station);
+        assert!(!last_snap.compacted_parent_hashes_hex.is_empty());
+        assert!(
+            !last_snap
+                .plaintext_utf8
+                .contains("DIRECT_COMPACT_SECRET_EPOCH_0"),
+            "direct blind_room.compact MUST NOT emit prior-epoch events as plaintext"
+        );
+        let snap_doc: Value = serde_json::from_str(&last_snap.plaintext_utf8).unwrap();
+        assert!(
+            snap_doc["foldedEpochChunks"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|x| x["epoch"].as_u64() == Some(0))),
+            "prior-epoch events must be AEAD-sealed in foldedEpochChunks"
+        );
+
+        // Offline folded snapshot events MUST NOT be counted as station-synced!
+        let synced_ids = known_conversation_event_ids_in(host_home.path(), room_id, true).unwrap();
+        assert!(!synced_ids.contains("conv-offline-e1"));
+
+        // Legacy event record JSON missing `syncedToStation` MUST default to `false`!
+        let legacy_ev: PersistedEventRecord = serde_json::from_value(json!({
+            "eventIdHex": "00",
+            "eventHashHex": "00",
+            "epoch": 0,
+            "sequence": 1,
+            "parentHashesHex": [],
+            "payloadCidHex": "00",
+            "stateRootHex": "00",
+            "sealedEventB64": "",
+            "plaintextUtf8": "legacy",
+        }))
+        .unwrap();
+        assert!(!legacy_ev.synced_to_station);
+
+        // Test 4 (R4-P0-02): Cross-page catch-up! `snap(E+1)` arrives in `snapshots`
+        // BEFORE `transition(E->E+1)` in `events` — `apply_collected_sync_batches`
+        // applies the transition FIRST, installs `next_quorum_policy`, and opens `snap(E+1)`!
+        let host_e1_snap_inbound = RoomInboundSnapshot {
+            epoch: 1,
+            prev_state_root: decode_hex_fixed::<32>(
+                snap1["prevStateRootHex"].as_str().unwrap(),
+                "prev",
+            )
+            .unwrap(),
+            delta_merkle_root: decode_hex_fixed::<32>(
+                snap1["deltaMerkleRootHex"].as_str().unwrap(),
+                "dmr",
+            )
+            .unwrap(),
+            next_state_root: decode_hex_fixed::<32>(
+                snap1["nextStateRootHex"].as_str().unwrap(),
+                "next",
+            )
+            .unwrap(),
+            snapshot_cid: decode_hex_fixed::<32>(snap1["snapshotCidHex"].as_str().unwrap(), "cid")
+                .unwrap(),
+            encrypted_snapshot: BASE64
+                .decode(snap1["sealedSnapshotB64"].as_str().unwrap())
+                .unwrap(),
+            pactium_proof_json: serde_json::to_vec(&snap1["proof"]).unwrap(),
+        };
+        let inbound_ev0 = RoomInboundEvent {
+            delivery_sequence: 1,
+            event_hash: e0_hash,
+            epoch: 0,
+            parent_hashes: Vec::new(),
+            payload_cid: decode_hex_fixed::<32>(ev0["payloadCidHex"].as_str().unwrap(), "cid")
+                .unwrap(),
+            encrypted_event: BASE64
+                .decode(ev0["sealedEventB64"].as_str().unwrap())
+                .unwrap(),
+            state_root: e0_root,
+            pactium_envelope_json: None,
+        };
+        // Append a post-snapshot Epoch-1 event chaining directly on `snap1.snapshotCidHex`
+        // so Test 4 proves BOTH pre-snapshot genesis+bundle AND post-snapshot deferral work!
+        let ev2_post_snap = append_event_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "plaintext": "POST_SNAP_EPOCH_1_EVENT",
+                "offline": true,
+            }),
+        )
+        .expect("append post-snap ev2");
+        let inbound_ev2 = RoomInboundEvent {
+            delivery_sequence: 3,
+            event_hash: decode_hex_fixed::<32>(
+                ev2_post_snap["eventHashHex"].as_str().unwrap(),
+                "ev2_h",
+            )
+            .unwrap(),
+            epoch: 1,
+            parent_hashes: ev2_post_snap["parentHashes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| decode_hex_fixed::<32>(p.as_str().unwrap(), "p").unwrap())
+                .collect(),
+            payload_cid: decode_hex_fixed::<32>(
+                ev2_post_snap["payloadCidHex"].as_str().unwrap(),
+                "ev2_cid",
+            )
+            .unwrap(),
+            encrypted_event: BASE64
+                .decode(ev2_post_snap["sealedEventB64"].as_str().unwrap())
+                .unwrap(),
+            state_root: decode_hex_fixed::<32>(
+                ev2_post_snap["stateRootHex"].as_str().unwrap(),
+                "ev2_root",
+            )
+            .unwrap(),
+            pactium_envelope_json: None,
+        };
+        let applied = apply_collected_sync_batches(
+            &mut peer_room,
+            &mut peer_compactor,
+            &peer_pq,
+            &mut peer_hist,
+            &[inbound_ev0, inbound_bundle, inbound_ev2],
+            std::slice::from_ref(&host_e1_snap_inbound),
+        )
+        .expect("cross-page transition + snapshot + post-snap catch-up must succeed");
+        assert_eq!(peer_room.epoch, 1);
+        assert!(peer_room.quorum_policy.is_some());
+        assert_eq!(applied.new_snapshots, 1);
+        assert_eq!(applied.new_events, 3);
+        assert_eq!(
+            peer_room.members.len(),
+            invite["wrappedKeys"].as_array().unwrap().len()
+        );
+
+        // Test 5 (R4-P0-03): Unsigned/forged anchor list MUST be rejected, while a
+        // signed anchor list from a verified duplicate snapshot supplements missing
+        // causal anchors!
+        let peer_policy = effective_epoch_quorum_policy(&peer_room, 1).unwrap();
+        let peer_key_map = build_authority_key_map(&peer_policy);
+        let peer_resolver = |k: &str| peer_key_map.get(k).cloned();
+
+        let forged_anchor = [0x42_u8; 32];
+        let mut forged_proof = snap1["proof"].clone();
+        forged_proof["compactedParentHashes"] = json!([encode_hex(&forged_anchor)]);
+        let mut forged_dup = host_e1_snap_inbound.clone();
+        forged_dup.pactium_proof_json = serde_json::to_vec(&forged_proof).unwrap();
+        assert!(
+            apply_inbound_room_snapshot(
+                &mut peer_room,
+                &mut peer_compactor,
+                &peer_hist,
+                &peer_resolver,
+                &forged_dup,
+            )
+            .is_err(),
+            "unsigned forged compactedParentHashes MUST be rejected"
+        );
+
+        let signed_anchors_val =
+            snap1["proof"]["envelope"]["core"]["compactedParentHashes"].clone();
+        let signed_anchors_arr = signed_anchors_val
+            .as_array()
+            .expect("Cordinary prepare_snapshot must sign compactedParentHashes");
+        assert!(!signed_anchors_arr.is_empty());
+        let expected_anchor_hex = signed_anchors_arr[0].as_str().unwrap().to_owned();
+        // Clear stored anchors on peer's snapshot record, then replay signed duplicate.
+        peer_room
+            .snapshots
+            .last_mut()
+            .unwrap()
+            .compacted_parent_hashes_hex
+            .clear();
+        let mut signed_proof = snap1["proof"].clone();
+        signed_proof["compactedParentHashes"] = signed_anchors_val;
+        let mut signed_dup = host_e1_snap_inbound;
+        signed_dup.pactium_proof_json = serde_json::to_vec(&signed_proof).unwrap();
+        assert!(
+            apply_inbound_room_snapshot(
+                &mut peer_room,
+                &mut peer_compactor,
+                &peer_hist,
+                &peer_resolver,
+                &signed_dup,
+            )
+            .expect("verified duplicate snapshot supplements signed anchors")
+            .is_none()
+        );
+        assert!(
+            peer_room
+                .snapshots
+                .last()
+                .unwrap()
+                .compacted_parent_hashes_hex
+                .contains(&expected_anchor_hex)
+        );
+
+        // Test 6 (R4-P0-04): Single oversized event MUST fail closed instead of dropping!
+        let giant = vec![json!({
+            "eventId": "giant-1",
+            "text": "Z".repeat(MAX_FOLDED_EPOCH_CHUNK_PLAINTEXT_BYTES + 1024),
+        })];
+        assert!(
+            pack_folded_epoch_chunks_json(0, &giant, MAX_FOLDED_EPOCH_CHUNK_PLAINTEXT_BYTES)
+                .is_err()
+        );
     }
 }
