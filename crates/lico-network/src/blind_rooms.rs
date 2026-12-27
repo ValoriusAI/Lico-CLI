@@ -311,7 +311,11 @@ struct PendingEpochTransition {
 
 impl PendingEpochTransition {
     fn bundle_appended_for_station(&self, station_identity: &str) -> bool {
-        self.bundle_appended && self.station_url.as_deref() == Some(station_identity)
+        self.bundle_appended
+            && self
+                .station_url
+                .as_deref()
+                .is_some_and(|s| normalized_station_identity(s) == station_identity)
     }
 }
 
@@ -1686,23 +1690,16 @@ fn apply_completed_pending_transition(
     Ok(())
 }
 
-fn pending_transition_has_station_activity(pending: &PendingEpochTransition) -> bool {
-    pending.bundle_appended
-        || pending.bundle_sealed_event_b64.is_some()
-        || pending.station_url.is_some()
-}
-
 /// Reconcile any persisted `PendingEpochTransition` before generating a fresh
 /// rotation in `export_peer_invite_in` / `revoke_peer_in` (`P1-02`).
 ///
-/// - When online (`push_transition && transport_cfg.is_some()`), resumes and
-///   completes the existing transition via read-only station probe + idempotent
-///   `/epochs` + local apply/save. Any transport or conflict error fails closed
-///   without overwriting `room.pending_epoch_transition`.
-/// - When offline (or without a transport config), rejects if the pending
-///   transition is unapplied locally (`room.epoch == pending.prev_epoch`) or
-///   already has persisted station/bundle activity, so an already-submitted
-///   rotation can never be overwritten.
+/// Whenever `room.pending_epoch_transition` is `Some(...)` — including
+/// consecutive offline rotations where `room.epoch == pending.next_epoch` and
+/// no station activity occurred yet — reconciliation MUST settle and clear
+/// `room.pending_epoch_transition` (`None`) before another rotation may proceed.
+/// Otherwise (offline, unconfigured, transport error, or conflict), this fails
+/// closed with `blind_room_pending_epoch_transition_conflict` (or the station
+/// error) without overwriting persisted recovery metadata.
 fn reconcile_pending_epoch_transition_before_rotation(
     data_home: &Path,
     room: &mut PersistedRoom,
@@ -1713,8 +1710,6 @@ fn reconcile_pending_epoch_transition_before_rotation(
     let Some(mut pending) = room.pending_epoch_transition.clone() else {
         return Ok(false);
     };
-    let unapplied = room.epoch == pending.prev_epoch;
-    let must_reconcile = unapplied || pending_transition_has_station_activity(&pending);
     if push_transition && let Some(cfg) = transport_config_for(data_home, room, input)? {
         let mut hist = reconstruct_historical_epoch_states(room, identity);
         let (prev_state, next_state) =
@@ -1729,17 +1724,21 @@ fn reconcile_pending_epoch_transition_before_rotation(
         )?;
         apply_completed_pending_transition(room, &pending, &next_state, &mut hist)?;
         save_room(data_home, room)?;
-        return Ok(true);
-    }
-    if must_reconcile {
-        bail!(
+        ensure!(
+            room.pending_epoch_transition.is_none(),
             "blind_room_pending_epoch_transition_conflict: prevEpoch={} nextEpoch={} roomEpoch={}",
             pending.prev_epoch,
             pending.next_epoch,
             room.epoch
         );
+        return Ok(true);
     }
-    Ok(false)
+    bail!(
+        "blind_room_pending_epoch_transition_conflict: prevEpoch={} nextEpoch={} roomEpoch={}",
+        pending.prev_epoch,
+        pending.next_epoch,
+        room.epoch
+    );
 }
 
 /// Push a pending `pactium.v1.epoch-transition` commit to `BadTower.js`:
@@ -1771,6 +1770,49 @@ fn publish_epoch_transition_on_station(
     }
     let origin = station_http_origin(&cfg.station_url)?;
     let target_station = normalized_station_identity(&cfg.station_url);
+    // Reject conflicting station selection BEFORE clearing or rewriting any
+    // `bundle_appended` / recovery metadata on disk (`P1-02`).
+    if let Some(prev_station) = transition.station_url.as_deref() {
+        let prev_norm = normalized_station_identity(prev_station);
+        ensure!(
+            prev_norm == target_station,
+            "blind_room_pending_epoch_transition_conflict: stationMismatch expected={} target={}",
+            prev_norm,
+            target_station
+        );
+    }
+    if let Some(existing_station) = room
+        .pending_epoch_transition
+        .as_ref()
+        .and_then(|p| p.station_url.as_deref())
+    {
+        let existing_norm = normalized_station_identity(existing_station);
+        ensure!(
+            existing_norm == target_station,
+            "blind_room_pending_epoch_transition_conflict: stationMismatch expected={} target={}",
+            existing_norm,
+            target_station
+        );
+    }
+    let station_bound = transition.station_url.is_some();
+    if transition.bundle_appended && !station_bound {
+        bail!(
+            "blind_room_pending_epoch_transition_conflict: stationUnboundWithBundleAppended prevEpoch={} nextEpoch={}",
+            transition.prev_epoch,
+            transition.next_epoch
+        );
+    }
+    if room
+        .pending_epoch_transition
+        .as_ref()
+        .is_some_and(|p| p.bundle_appended && p.station_url.is_none())
+    {
+        bail!(
+            "blind_room_pending_epoch_transition_conflict: stationUnboundWithBundleAppended prevEpoch={} nextEpoch={}",
+            transition.prev_epoch,
+            transition.next_epoch
+        );
+    }
     let epochs_url = format!("{origin}/v1/rooms/{}/epochs", room.room_id_hex);
     let http_body = json!({
         "prevEpoch": transition.prev_epoch,
@@ -1816,12 +1858,6 @@ fn publish_epoch_transition_on_station(
     // strand on read-only old-epoch WS append (`R4-P0-02`).
     if transition.bundle_appended_for_station(&target_station) && try_http_epochs()? {
         return Ok(());
-    }
-    let station_changed = transition.station_url.as_deref() != Some(target_station.as_str());
-    if station_changed && transition.bundle_appended {
-        transition.bundle_appended = false;
-        transition.bundle_event_hash_hex = None;
-        transition.bundle_state_root_hex = None;
     }
 
     let current_root = decode_hex_fixed::<32>(&room.current_state_root_hex, "currentStateRootHex")?;
@@ -1874,8 +1910,14 @@ fn publish_epoch_transition_on_station(
                     .as_deref()
                     .and_then(|r| decode_hex_fixed::<32>(r, "bundleBaseStateRootHex").ok())
                     .unwrap_or(current_root);
-                (decoded, raw, parents, saved_root, !station_changed)
+                (decoded, raw, parents, saved_root, station_bound)
             } else {
+                ensure!(
+                    !transition.bundle_appended,
+                    "blind_room_pending_epoch_transition_conflict: bundleAlreadyAppendedWithoutRecoveryEvent prevEpoch={} nextEpoch={}",
+                    transition.prev_epoch,
+                    transition.next_epoch
+                );
                 let sealed = seal_event(prev_epoch_state, &parent_hashes, &payload_bytes)?;
                 let raw = sealed
                     .encode()
@@ -1897,17 +1939,14 @@ fn publish_epoch_transition_on_station(
                 (sealed, raw, parent_hashes.clone(), current_root, false)
             };
         let bundle_payload_cid_hex = encode_hex(&sealed_bundle.payload_cid);
-        if station_changed {
+        if !station_bound {
             transition.station_url = Some(target_station.clone());
-            transition.bundle_appended = false;
             transition.bundle_payload_cid_hex = Some(bundle_payload_cid_hex.clone());
             transition.bundle_sealed_event_b64 = Some(BASE64.encode(&sealed_bundle_bytes));
             transition.bundle_sealed_event_id_hex = Some(encode_hex(&sealed_bundle.event_id));
             transition.bundle_parent_hashes_hex =
                 Some(bundle_parents.iter().map(|h| encode_hex(h)).collect());
             transition.bundle_base_state_root_hex = Some(encode_hex(&base_root));
-            transition.bundle_event_hash_hex = None;
-            transition.bundle_state_root_hex = None;
             room.pending_epoch_transition = Some(transition.clone());
             save_room(data_home, room)?;
         }
@@ -5536,8 +5575,28 @@ mod tests {
         assert!(is_new);
         assert_eq!(ev1_res["plaintext"], "MAC-EPOCH-1-MESSAGE");
 
-        // Also test `revoke_peer_in` (`Carbon P0-2`): revoke peer from Room 1!
+        // Also test `revoke_peer_in` (`Carbon P0-2`): while offline 0->1 is
+        // still pending, a consecutive offline revoke MUST fail closed (`P1-02`).
         let peer_ep = inv1["peerEndpointIdHex"].as_str().unwrap();
+        let blocked = revoke_peer_in(
+            mac_home.path(),
+            &json!({
+                "roomId": r1_id,
+                "revokedEndpointIdHex": peer_ep,
+                "offline": true,
+            }),
+        )
+        .expect_err("offline revoke must wait until pending 0->1 is reconciled");
+        assert!(
+            blocked
+                .to_string()
+                .contains("blind_room_pending_epoch_transition_conflict"),
+            "unexpected err: {blocked}"
+        );
+        // Simulate 0->1 settled before performing the standalone revoke rotation.
+        let mut settled_r1 = load_room(mac_home.path(), r1_id).unwrap();
+        settled_r1.pending_epoch_transition = None;
+        save_room(mac_home.path(), &settled_r1).unwrap();
         let revoked = revoke_peer_in(
             mac_home.path(),
             &json!({
@@ -6274,22 +6333,32 @@ mod tests {
             } => assert_eq!(delivery_sequence, 7),
             _ => panic!("expected BundlePresent from read-only /sync probe"),
         }
-        // Changing station URL MUST NOT honor bundle_appended from the prior station!
+        // Changing station URL MUST fail closed with conflict AND preserve the
+        // prior station's `bundle_appended` / recovery metadata untouched (`P1-02`).
         pending.station_url = Some("http://other-station.invalid:9999".to_owned());
         pending.bundle_appended = true;
-        assert!(
-            publish_epoch_transition_on_station(
-                host_home.path(),
-                &cfg,
-                &mut room,
-                &prev_state,
-                &next_state,
-                &mut pending,
-            )
-            .is_err(),
-            "bundle_appended for a different station must NOT call POST /epochs on target station"
+        let station_conflict = publish_epoch_transition_on_station(
+            host_home.path(),
+            &cfg,
+            &mut room,
+            &prev_state,
+            &next_state,
+            &mut pending,
+        )
+        .expect_err(
+            "bundle_appended for a different station must NOT call POST /epochs on target station",
         );
-        assert!(!pending.bundle_appended);
+        assert!(
+            station_conflict
+                .to_string()
+                .contains("blind_room_pending_epoch_transition_conflict"),
+            "unexpected err: {station_conflict}"
+        );
+        assert!(pending.bundle_appended);
+        assert_eq!(
+            pending.station_url.as_deref(),
+            Some("http://other-station.invalid:9999")
+        );
         assert_eq!(epochs_posts.load(Ordering::SeqCst), 0);
 
         // And once bundle_appended is true for THIS exact station, retry calls POST /epochs and succeeds.
@@ -6938,5 +7007,245 @@ mod tests {
             "reconciled 0->1 transition must preserve invited peer-r7-a"
         );
         assert!(reconciled.historical_epoch_keys.contains_key(&1));
+    }
+
+    #[test]
+    fn p1_02_blocks_consecutive_offline_rotations_and_preserves_station_receipt() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        let host_home = tempfile::tempdir().expect("host home");
+        let created = create_room_in(
+            host_home.path(),
+            &json!({ "conversationId": "conv-p1-02-final" }),
+        )
+        .expect("create room");
+        let room_id = created["roomId"].as_str().unwrap();
+
+        // 1. Offline invite advances local epoch 0 -> 1 with NO station activity yet.
+        let _ = export_peer_invite_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "conversationId": "conv-p1-02-final",
+                "principal": "peer-offline-1",
+                "offline": true,
+            }),
+        )
+        .expect("first offline invite 0->1");
+        let after_first = load_room(host_home.path(), room_id).unwrap();
+        assert_eq!(after_first.epoch, 1);
+        let first_pending = after_first
+            .pending_epoch_transition
+            .clone()
+            .expect("pending 0->1 must be persisted");
+        assert_eq!(first_pending.prev_epoch, 0);
+        assert_eq!(first_pending.next_epoch, 1);
+        assert!(first_pending.station_url.is_none());
+        assert!(!first_pending.bundle_appended);
+        assert!(first_pending.bundle_sealed_event_b64.is_none());
+
+        // Consecutive offline invite MUST fail closed and preserve 0->1.
+        let invite2_err = export_peer_invite_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "conversationId": "conv-p1-02-final",
+                "principal": "peer-offline-2",
+                "offline": true,
+            }),
+        )
+        .expect_err("consecutive offline invite 1->2 must fail while 0->1 is pending");
+        assert!(
+            invite2_err
+                .to_string()
+                .contains("blind_room_pending_epoch_transition_conflict"),
+            "unexpected err: {invite2_err}"
+        );
+
+        // Consecutive offline revoke MUST also fail closed and preserve 0->1.
+        let revoke_err = revoke_peer_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "principal": "peer-offline-1",
+                "offline": true,
+            }),
+        )
+        .expect_err("consecutive offline revoke 1->2 must fail while 0->1 is pending");
+        assert!(
+            revoke_err
+                .to_string()
+                .contains("blind_room_pending_epoch_transition_conflict"),
+            "unexpected err: {revoke_err}"
+        );
+
+        // Unconfigured online retry (`pushTransition: true`, no stationUrl) MUST
+        // also fail closed without overwriting 0->1.
+        let unconfigured_err = export_peer_invite_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "conversationId": "conv-p1-02-final",
+                "principal": "peer-offline-2",
+                "pushTransition": true,
+            }),
+        )
+        .expect_err("unconfigured rotation must fail while 0->1 is pending");
+        assert!(
+            unconfigured_err
+                .to_string()
+                .contains("blind_room_pending_epoch_transition_conflict"),
+            "unexpected err: {unconfigured_err}"
+        );
+
+        let preserved = load_room(host_home.path(), room_id).unwrap();
+        assert_eq!(preserved.epoch, 1);
+        let preserved_pending = preserved.pending_epoch_transition.expect("pending intact");
+        assert_eq!(preserved_pending.prev_epoch, 0);
+        assert_eq!(preserved_pending.next_epoch, 1);
+        assert_eq!(preserved_pending.envelope_json, first_pending.envelope_json);
+
+        // 2. Persist a prior station's `bundle_appended` receipt and recovery
+        //    metadata, then retry targeting a conflicting `stationUrl`.
+        let mut with_receipt = load_room(host_home.path(), room_id).unwrap();
+        let orig_station = "http://station-a.invalid:9100";
+        let orig_cid = encode_hex(&[0x11_u8; 32]);
+        let orig_hash = encode_hex(&[0x22_u8; 32]);
+        let orig_root = encode_hex(&[0x33_u8; 32]);
+        let orig_b64 = BASE64.encode(b"stub-sealed-bundle");
+        let p = with_receipt.pending_epoch_transition.as_mut().unwrap();
+        p.station_url = Some(orig_station.to_owned());
+        p.bundle_appended = true;
+        p.bundle_payload_cid_hex = Some(orig_cid.clone());
+        p.bundle_sealed_event_b64 = Some(orig_b64.clone());
+        p.bundle_event_hash_hex = Some(orig_hash.clone());
+        p.bundle_state_root_hex = Some(orig_root.clone());
+        save_room(host_home.path(), &with_receipt).unwrap();
+
+        let conflict_err = export_peer_invite_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "conversationId": "conv-p1-02-final",
+                "principal": "peer-offline-2",
+                "stationUrl": "ws://127.0.0.1:1",
+                "allowInsecureLoopback": true,
+            }),
+        )
+        .expect_err("conflicting stationUrl must be rejected before clearing receipt");
+        assert!(
+            conflict_err
+                .to_string()
+                .contains("blind_room_pending_epoch_transition_conflict"),
+            "unexpected err: {conflict_err}"
+        );
+
+        let after_conflict = load_room(host_home.path(), room_id).unwrap();
+        let after_p = after_conflict
+            .pending_epoch_transition
+            .expect("pending preserved after station conflict");
+        assert_eq!(after_p.station_url.as_deref(), Some(orig_station));
+        assert!(after_p.bundle_appended);
+        assert_eq!(
+            after_p.bundle_payload_cid_hex.as_deref(),
+            Some(orig_cid.as_str())
+        );
+        assert_eq!(
+            after_p.bundle_sealed_event_b64.as_deref(),
+            Some(orig_b64.as_str())
+        );
+        assert_eq!(
+            after_p.bundle_event_hash_hex.as_deref(),
+            Some(orig_hash.as_str())
+        );
+        assert_eq!(
+            after_p.bundle_state_root_hex.as_deref(),
+            Some(orig_root.as_str())
+        );
+
+        // 3. Once the bound station settles 0->1 via idempotent POST /epochs,
+        //    the subsequent 1->2 offline rotation is permitted cleanly.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock station");
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let epochs_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&epochs_hits);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0_u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = req.lines().next().unwrap_or("");
+                        let (status, body) =
+                            if first_line.starts_with("POST ") && first_line.contains("/epochs") {
+                                hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                ("200 OK", json!({ "ok": true }).to_string())
+                            } else {
+                                ("404 Not Found", "{}".to_owned())
+                            };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let bound_url = format!("ws://127.0.0.1:{}", addr.port());
+        let mut bound_room = load_room(host_home.path(), room_id).unwrap();
+        bound_room
+            .pending_epoch_transition
+            .as_mut()
+            .unwrap()
+            .station_url = Some(station_http_origin(&bound_url).unwrap());
+        save_room(host_home.path(), &bound_room).unwrap();
+
+        let rev_after = revoke_peer_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "principal": "peer-does-not-exist",
+                "stationUrl": bound_url,
+                "allowInsecureLoopback": true,
+            }),
+        )
+        .expect_err("non-existent target fails after settling 0->1");
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = srv.join();
+        assert_eq!(epochs_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            rev_after
+                .to_string()
+                .contains("blind_room_revoke_member_not_found"),
+            "unexpected err: {rev_after}"
+        );
+        let settled = load_room(host_home.path(), room_id).unwrap();
+        assert_eq!(settled.epoch, 1);
+        assert!(settled.pending_epoch_transition.is_none());
+
+        // Now that `pending_epoch_transition` is None, offline 1->2 succeeds.
+        let inv2 = export_peer_invite_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "conversationId": "conv-p1-02-final",
+                "principal": "peer-offline-2",
+                "offline": true,
+            }),
+        )
+        .expect("1->2 offline invite succeeds once 0->1 is reconciled");
+        assert_eq!(inv2["epoch"], 2);
     }
 }
