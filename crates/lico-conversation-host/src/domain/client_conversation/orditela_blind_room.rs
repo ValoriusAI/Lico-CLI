@@ -2707,6 +2707,90 @@ mod tests {
             .expect("token")
             .to_owned();
 
+        // Settle the 0->1 pending transition against a loopback mock station
+        // (satisfying P1-02's strict settlement-before-rotation invariant) before
+        // performing the second offline 1->2 invite.
+        {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock station");
+            let addr = listener.local_addr().expect("mock addr");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_srv = Arc::clone(&stop);
+            let srv = std::thread::spawn(move || {
+                while !stop_srv.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream
+                                .set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                            let mut buf = [0_u8; 4096];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let first_line = req.lines().next().unwrap_or("");
+                            let (status, body) = if first_line.starts_with("POST ")
+                                && first_line.contains("/epochs")
+                            {
+                                ("200 OK", json!({ "ok": true }).to_string())
+                            } else {
+                                ("404 Not Found", "{}".to_owned())
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            let bound_origin = format!("http://127.0.0.1:{}", addr.port());
+            let bound_ws = format!("ws://127.0.0.1:{}", addr.port());
+            let room_path = lico_network::blind_rooms::blind_rooms_dir(&owner_home)
+                .join("rooms")
+                .join(format!("{}.json", room_id.trim().to_ascii_lowercase()));
+            let mut room_json: Value =
+                serde_json::from_slice(&std::fs::read(&room_path).expect("read persisted room"))
+                    .expect("parse persisted room");
+            let pending = room_json["pendingEpochTransition"]
+                .as_object_mut()
+                .expect("pending 0->1 must exist after offline invite");
+            pending.insert("stationUrl".to_owned(), json!(bound_origin));
+            pending.insert("bundleAppended".to_owned(), json!(true));
+            std::fs::write(
+                &room_path,
+                serde_json::to_vec_pretty(&room_json).expect("serialize room"),
+            )
+            .expect("write persisted room");
+
+            let settle_err = lico_network::blind_rooms::revoke_peer_in(
+                &owner_home,
+                &json!({
+                    "roomId": room_id,
+                    "principal": "peer-settle-noop",
+                    "stationUrl": bound_ws,
+                    "allowInsecureLoopback": true,
+                }),
+            )
+            .expect_err("noop revoke settles 0->1 then rejects missing target");
+            stop.store(true, Ordering::SeqCst);
+            let _ = srv.join();
+            assert!(
+                settle_err
+                    .to_string()
+                    .contains("blind_room_revoke_member_not_found"),
+                "unexpected settle err: {settle_err}"
+            );
+        }
+
         // Invite peer B with includeHistory: true (rotates to Epoch 2).
         let mut inv_with_hist = Map::new();
         inv_with_hist.insert("conversationId".to_owned(), json!(conv_id));
