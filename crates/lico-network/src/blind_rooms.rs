@@ -1925,7 +1925,6 @@ fn publish_epoch_transition_on_station(
                 let cid_hex = encode_hex(&sealed.payload_cid);
                 let parents_hex: Vec<String> =
                     parent_hashes.iter().map(|h| encode_hex(h)).collect();
-                transition.station_url = Some(target_station.clone());
                 transition.bundle_appended = false;
                 transition.bundle_payload_cid_hex = Some(cid_hex);
                 transition.bundle_sealed_event_b64 = Some(BASE64.encode(&raw));
@@ -1939,17 +1938,6 @@ fn publish_epoch_transition_on_station(
                 (sealed, raw, parent_hashes.clone(), current_root, false)
             };
         let bundle_payload_cid_hex = encode_hex(&sealed_bundle.payload_cid);
-        if !station_bound {
-            transition.station_url = Some(target_station.clone());
-            transition.bundle_payload_cid_hex = Some(bundle_payload_cid_hex.clone());
-            transition.bundle_sealed_event_b64 = Some(BASE64.encode(&sealed_bundle_bytes));
-            transition.bundle_sealed_event_id_hex = Some(encode_hex(&sealed_bundle.event_id));
-            transition.bundle_parent_hashes_hex =
-                Some(bundle_parents.iter().map(|h| encode_hex(h)).collect());
-            transition.bundle_base_state_root_hex = Some(encode_hex(&base_root));
-            room.pending_epoch_transition = Some(transition.clone());
-            save_room(data_home, room)?;
-        }
         let pre_probe = if reused_for_station {
             Some(probe_station_transition_and_bundle_readonly(
                 cfg,
@@ -1977,10 +1965,28 @@ fn publish_epoch_transition_on_station(
                 }
             }
             _ => {
-                let ws_res = rt.block_on(async {
-                    let client = BlindRoomClient::connect(cfg, prev_epoch_state, base_root)
+                let client = rt.block_on(async {
+                    BlindRoomClient::connect(cfg, prev_epoch_state, base_root)
                         .await
-                        .map_err(|e| anyhow!("blind_room_epoch_bundle_ws_connect_failed: {e}"))?;
+                        .map_err(|e| anyhow!("blind_room_epoch_bundle_ws_connect_failed: {e}"))
+                })?;
+                // Bind `station_url` only once the station is reachable and
+                // strictly BEFORE transmitting the WS append frame, so a failed
+                // connect never strands an unbound rotation while a crash after
+                // send still recovers deterministically (`P1-02`).
+                if !station_bound {
+                    transition.station_url = Some(target_station.clone());
+                    transition.bundle_payload_cid_hex = Some(bundle_payload_cid_hex.clone());
+                    transition.bundle_sealed_event_b64 = Some(BASE64.encode(&sealed_bundle_bytes));
+                    transition.bundle_sealed_event_id_hex =
+                        Some(encode_hex(&sealed_bundle.event_id));
+                    transition.bundle_parent_hashes_hex =
+                        Some(bundle_parents.iter().map(|h| encode_hex(h)).collect());
+                    transition.bundle_base_state_root_hex = Some(encode_hex(&base_root));
+                    room.pending_epoch_transition = Some(transition.clone());
+                    save_room(data_home, room)?;
+                }
+                let ws_res = rt.block_on(async {
                     client
                         .append_event(prev_epoch_state, &sealed_bundle, &base_root, None)
                         .await
@@ -6603,7 +6609,9 @@ mod tests {
             "unexpected err: {downgrade_err}"
         );
 
-        // Item #4: Pending transition + sealed bundle + CID + station_url persisted BEFORE WS append.
+        // Item #4: Pending transition + sealed bundle + CID persisted BEFORE WS append;
+        // `station_url` stays unbound on a pre-send connect failure so retrying against
+        // the real station is not stranded (`P1-02`).
         let host_pq = load_room_identity(host_home.path(), &room).unwrap();
         let hist = reconstruct_historical_epoch_states(&room, &host_pq);
         let mut pending = room.pending_epoch_transition.clone().expect("pending");
@@ -6632,9 +6640,9 @@ mod tests {
         let saved_pending = reloaded
             .pending_epoch_transition
             .expect("pending saved before WS append");
-        assert_eq!(
-            saved_pending.station_url.as_deref(),
-            Some("http://127.0.0.1:1")
+        assert!(
+            saved_pending.station_url.is_none(),
+            "failed WS connect before any byte sent must not bind station_url"
         );
         let first_cid = saved_pending
             .bundle_payload_cid_hex
@@ -7105,6 +7113,53 @@ mod tests {
         assert_eq!(preserved_pending.prev_epoch, 0);
         assert_eq!(preserved_pending.next_epoch, 1);
         assert_eq!(preserved_pending.envelope_json, first_pending.envelope_json);
+
+        // 1b. A failed online retry against an unreachable station before any
+        //     WS byte is sent MUST NOT poison `pending.station_url`, so a
+        //     subsequent retry targeting a different station is not rejected as
+        //     `stationMismatch`.
+        let dead_err = export_peer_invite_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "conversationId": "conv-p1-02-final",
+                "principal": "peer-offline-2",
+                "stationUrl": "ws://127.0.0.1:1",
+                "allowInsecureLoopback": true,
+            }),
+        )
+        .expect_err("unreachable station must fail connect");
+        assert!(
+            dead_err
+                .to_string()
+                .contains("blind_room_epoch_bundle_ws_connect_failed"),
+            "unexpected err: {dead_err}"
+        );
+        let after_dead_connect = load_room(host_home.path(), room_id).unwrap();
+        let after_dead_p = after_dead_connect
+            .pending_epoch_transition
+            .expect("pending intact after connect failure");
+        assert!(
+            after_dead_p.station_url.is_none(),
+            "failed pre-send connect must leave station_url unbound"
+        );
+        let second_url_err = export_peer_invite_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "conversationId": "conv-p1-02-final",
+                "principal": "peer-offline-2",
+                "stationUrl": "ws://127.0.0.1:2",
+                "allowInsecureLoopback": true,
+            }),
+        )
+        .expect_err("second unreachable station fails connect, not stationMismatch");
+        assert!(
+            second_url_err
+                .to_string()
+                .contains("blind_room_epoch_bundle_ws_connect_failed"),
+            "expected connect error instead of stationMismatch, got: {second_url_err}"
+        );
 
         // 2. Persist a prior station's `bundle_appended` receipt and recovery
         //    metadata, then retry targeting a conflicting `stationUrl`.
