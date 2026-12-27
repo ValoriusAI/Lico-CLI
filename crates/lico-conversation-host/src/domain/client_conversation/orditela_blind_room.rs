@@ -1002,28 +1002,50 @@ fn deterministic_folded_event_digest(
 fn unpack_direct_compacted_event(
     ev_payload: &Value,
 ) -> Option<(Option<Value>, Option<String>, Option<u64>)> {
-    if ev_payload
+    if matches!(
+        ev_payload.get("kind").and_then(Value::as_str),
+        Some(BLIND_EPOCH_TRANSITION_KIND | BLIND_PLAN_LINKS_KIND)
+    ) {
+        return None;
+    }
+    let has_hoisted = ev_payload
         .get("parts")
         .and_then(Value::as_array)
         .is_some_and(|a| !a.is_empty())
-        || ev_payload.get("text").and_then(Value::as_str).is_some()
-    {
+        || ev_payload.get("text").and_then(Value::as_str).is_some();
+
+    // Always validate any embedded `plaintext` JSON (control kind + inner
+    // `sourceEpoch`) BEFORE trusting hoisted `text`/`parts` (`R4-P0-04`).
+    if let Some(pt) = ev_payload.get("plaintext").and_then(Value::as_str) {
+        if let Ok(inner) = serde_json::from_str::<Value>(pt)
+            && inner.is_object()
+        {
+            if matches!(
+                inner.get("kind").and_then(Value::as_str),
+                Some(BLIND_EPOCH_TRANSITION_KIND | BLIND_PLAN_LINKS_KIND)
+            ) {
+                return None;
+            }
+            if let Some(raw_ep) = inner.get("sourceEpoch")
+                && !raw_ep.is_null()
+                && raw_ep.as_u64().is_none()
+            {
+                return None;
+            }
+            let inner_epoch = inner.get("sourceEpoch").and_then(Value::as_u64);
+            return Some((Some(inner), None, inner_epoch));
+        }
+        return if has_hoisted {
+            Some((None, None, None))
+        } else {
+            Some((None, Some(pt.to_owned()), None))
+        };
+    }
+
+    if has_hoisted {
         return Some((None, None, None));
     }
-    let pt = ev_payload.get("plaintext").and_then(Value::as_str)?;
-    if let Ok(inner) = serde_json::from_str::<Value>(pt)
-        && inner.is_object()
-    {
-        if matches!(
-            inner.get("kind").and_then(Value::as_str),
-            Some(BLIND_EPOCH_TRANSITION_KIND | BLIND_PLAN_LINKS_KIND)
-        ) {
-            return None;
-        }
-        let inner_epoch = inner.get("sourceEpoch").and_then(Value::as_u64);
-        return Some((Some(inner), None, inner_epoch));
-    }
-    Some((None, Some(pt.to_owned()), None))
+    None
 }
 
 fn hydrate_single_folded_event(
@@ -1055,6 +1077,12 @@ fn hydrate_single_folded_event(
     // Never trust inner `sourceEpoch` over the enclosing authenticated chunk or
     // snapshot epoch (`R4-P0-04`): reject conflicting `sourceEpoch` and always
     // stamp `enforced_epoch`.
+    if let Some(raw_outer_ep) = ev_payload.get("sourceEpoch")
+        && !raw_outer_ep.is_null()
+        && raw_outer_ep.as_u64().is_none()
+    {
+        return false;
+    }
     let outer_inner_epoch = ev_payload.get("sourceEpoch").and_then(Value::as_u64);
     if let (Some(outer), Some(inner)) = (outer_inner_epoch, inner_pt_epoch)
         && outer != inner
@@ -3170,5 +3198,38 @@ mod tests {
             })
             .count();
         assert_eq!(sync_meta_count, 1);
+
+        // R6 Item #6: Even if a direct-compacted entry mixes hoisted `text`/`parts`
+        // WITH embedded `plaintext` JSON carrying conflicting `sourceEpoch` or a
+        // control event `kind`, hydration MUST validate `plaintext` FIRST and reject!
+        let mixed_conflict = json!({
+            "eventId": "r6-mixed-conflict",
+            "sourceEpoch": 0,
+            "text": "HOISTED_SPOOF",
+            "parts": [{ "kind": "text", "content": "HOISTED_SPOOF" }],
+            "plaintext": json!({
+                "eventId": "r6-mixed-conflict",
+                "sourceEpoch": 7,
+                "text": "INNER_REAL",
+            }).to_string(),
+        });
+        assert!(
+            !hydrate_single_folded_event(&store, conv_id, &mixed_conflict, Some(0), &mut existing),
+            "hoisted text/parts must NEVER bypass inner plaintext sourceEpoch check"
+        );
+        let mixed_control = json!({
+            "eventId": "r6-mixed-ctrl",
+            "sourceEpoch": 0,
+            "text": "HOISTED_CTRL_SPOOF",
+            "plaintext": json!({
+                "kind": BLIND_EPOCH_TRANSITION_KIND,
+                "prevEpoch": 0,
+                "nextEpoch": 1,
+            }).to_string(),
+        });
+        assert!(
+            !hydrate_single_folded_event(&store, conv_id, &mixed_control, Some(0), &mut existing),
+            "hoisted text/parts must NEVER bypass inner control-event kind filter"
+        );
     }
 }
