@@ -655,10 +655,7 @@ fn reconstruct_historical_epoch_states(
 }
 
 fn record_current_epoch_in_history(room: &mut PersistedRoom) {
-    let policy = room
-        .quorum_policy
-        .clone()
-        .or_else(|| build_station_quorum_policy(&room.members, room.quorum_threshold).ok());
+    let policy = room.quorum_policy.clone();
     if let Some(ref pol) = policy {
         room.historical_quorum_policies
             .entry(room.epoch)
@@ -796,14 +793,14 @@ fn validate_and_match_quorum_policy(
 }
 
 fn effective_quorum_policy(room: &PersistedRoom) -> Result<EpochTransitionQuorumPolicy> {
-    if let Some(ref policy) = room.quorum_policy {
-        ensure!(
-            validate_and_match_quorum_policy(policy, &room.members),
-            "blind_room_quorum_policy_invalid"
-        );
-        return Ok(policy.clone());
-    }
-    build_station_quorum_policy(&room.members, room.quorum_threshold)
+    let Some(ref policy) = room.quorum_policy else {
+        bail!("blind_room_quorum_policy_missing");
+    };
+    ensure!(
+        validate_and_match_quorum_policy(policy, &room.members),
+        "blind_room_quorum_policy_invalid"
+    );
+    Ok(policy.clone())
 }
 
 fn effective_epoch_quorum_policy(
@@ -1689,6 +1686,62 @@ fn apply_completed_pending_transition(
     Ok(())
 }
 
+fn pending_transition_has_station_activity(pending: &PendingEpochTransition) -> bool {
+    pending.bundle_appended
+        || pending.bundle_sealed_event_b64.is_some()
+        || pending.station_url.is_some()
+}
+
+/// Reconcile any persisted `PendingEpochTransition` before generating a fresh
+/// rotation in `export_peer_invite_in` / `revoke_peer_in` (`P1-02`).
+///
+/// - When online (`push_transition && transport_cfg.is_some()`), resumes and
+///   completes the existing transition via read-only station probe + idempotent
+///   `/epochs` + local apply/save. Any transport or conflict error fails closed
+///   without overwriting `room.pending_epoch_transition`.
+/// - When offline (or without a transport config), rejects if the pending
+///   transition is unapplied locally (`room.epoch == pending.prev_epoch`) or
+///   already has persisted station/bundle activity, so an already-submitted
+///   rotation can never be overwritten.
+fn reconcile_pending_epoch_transition_before_rotation(
+    data_home: &Path,
+    room: &mut PersistedRoom,
+    identity: &EndpointPqIdentity,
+    push_transition: bool,
+    input: &Value,
+) -> Result<bool> {
+    let Some(mut pending) = room.pending_epoch_transition.clone() else {
+        return Ok(false);
+    };
+    let unapplied = room.epoch == pending.prev_epoch;
+    let must_reconcile = unapplied || pending_transition_has_station_activity(&pending);
+    if push_transition && let Some(cfg) = transport_config_for(data_home, room, input)? {
+        let mut hist = reconstruct_historical_epoch_states(room, identity);
+        let (prev_state, next_state) =
+            resolve_pending_transition_states(room, &pending, identity, &hist)?;
+        publish_epoch_transition_on_station(
+            data_home,
+            &cfg,
+            room,
+            &prev_state,
+            &next_state,
+            &mut pending,
+        )?;
+        apply_completed_pending_transition(room, &pending, &next_state, &mut hist)?;
+        save_room(data_home, room)?;
+        return Ok(true);
+    }
+    if must_reconcile {
+        bail!(
+            "blind_room_pending_epoch_transition_conflict: prevEpoch={} nextEpoch={} roomEpoch={}",
+            pending.prev_epoch,
+            pending.next_epoch,
+            room.epoch
+        );
+    }
+    Ok(false)
+}
+
 /// Push a pending `pactium.v1.epoch-transition` commit to `BadTower.js`:
 /// 1. First append the in-band `lico.blind_room.epoch_transition.v1`
 ///    `EpochKeyBundle` event under `prev_epoch_state` so continuing peers at
@@ -1705,6 +1758,17 @@ fn publish_epoch_transition_on_station(
     next_epoch_state: &BlindRoomEpochState,
     transition: &mut PendingEpochTransition,
 ) -> Result<()> {
+    // Never overwrite a different persisted `PendingEpochTransition` (`P1-02`).
+    if let Some(ref existing) = room.pending_epoch_transition {
+        ensure!(
+            existing.prev_epoch == transition.prev_epoch
+                && existing.next_epoch == transition.next_epoch
+                && existing.envelope_json == transition.envelope_json,
+            "blind_room_pending_epoch_transition_conflict: prevEpoch={} nextEpoch={}",
+            existing.prev_epoch,
+            existing.next_epoch
+        );
+    }
     let origin = station_http_origin(&cfg.station_url)?;
     let target_station = normalized_station_identity(&cfg.station_url);
     let epochs_url = format!("{origin}/v1/rooms/{}/epochs", room.room_id_hex);
@@ -3835,6 +3899,24 @@ pub fn export_peer_invite_in(data_home: &Path, input: &Value) -> Result<Value> {
     let _room_lock = lock_room(data_home, &room_id_hex)?;
     let mut room = load_room(data_home, &room_id_hex)?;
     let id = load_room_identity(data_home, &room)?;
+    let push_transition = input
+        .get("pushTransition")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| {
+            !input
+                .get("offline")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        });
+    // Reconcile any existing pending transition under the room lock BEFORE
+    // generating fresh epoch keys or overwriting `pending_epoch_transition` (`P1-02`).
+    let _ = reconcile_pending_epoch_transition_before_rotation(
+        data_home,
+        &mut room,
+        &id,
+        push_transition,
+        input,
+    )?;
     let conversation_id = input
         .get("conversationId")
         .and_then(Value::as_str)
@@ -4039,15 +4121,6 @@ pub fn export_peer_invite_in(data_home: &Path, input: &Value) -> Result<Value> {
         next_quorum_policy: Some(next_quorum_policy.clone()),
     };
 
-    let push_transition = input
-        .get("pushTransition")
-        .and_then(Value::as_bool)
-        .unwrap_or_else(|| {
-            !input
-                .get("offline")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        });
     let mut transition_pushed = false;
     if push_transition && let Some(cfg) = transport_config_for(data_home, &room, input)? {
         publish_epoch_transition_on_station(
@@ -4148,6 +4221,15 @@ pub fn revoke_peer_in(data_home: &Path, input: &Value) -> Result<Value> {
     let mut room = load_room(data_home, &room_id_hex)?;
     let id = load_room_identity(data_home, &room)?;
     let self_hex = id.endpoint_id_hex();
+    let offline = input
+        .get("offline")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // Reconcile any existing pending transition under the room lock BEFORE
+    // resolving revoke targets or generating fresh epoch keys (`P1-02`).
+    let _ = reconcile_pending_epoch_transition_before_rotation(
+        data_home, &mut room, &id, !offline, input,
+    )?;
 
     let mut revoked_endpoints = Vec::new();
     let next_members: Vec<MemberDescriptor> = room
@@ -4247,10 +4329,6 @@ pub fn revoke_peer_in(data_home: &Path, input: &Value) -> Result<Value> {
         next_quorum_policy: Some(next_quorum_policy.clone()),
     };
 
-    let offline = input
-        .get("offline")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let mut transition_pushed = false;
     if !offline && let Some(cfg) = transport_config_for(data_home, &room, input)? {
         publish_epoch_transition_on_station(
@@ -6592,5 +6670,273 @@ mod tests {
                 .contains("blind_room_compact_event_epoch_conflict"),
             "unexpected err: {compact_err}"
         );
+    }
+
+    #[test]
+    fn round7_pending_transition_retry_reconciles_and_config_requires_policy() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let host_home = tempfile::tempdir().expect("host home");
+        let created = create_room_in(
+            host_home.path(),
+            &json!({
+                "conversationId": "conv-r7",
+                "quorumThreshold": 1,
+                "stationUrl": "ws://127.0.0.1:1",
+                "allowInsecureLoopback": true,
+            }),
+        )
+        .expect("create room");
+        let room_id = created["roomId"].as_str().unwrap();
+
+        // P1-03: Absent/null `room.quorum_policy` MUST fail closed on both
+        // `effective_quorum_policy` and `configure_room_on_station` instead of
+        // reconstructing from `members + quorum_threshold`.
+        let mut missing_pol_room = load_room(host_home.path(), room_id).unwrap();
+        let host_pq = load_room_identity(host_home.path(), &missing_pol_room).unwrap();
+        let e0_state = reconstruct_epoch_state(&missing_pol_room, &host_pq).unwrap();
+        missing_pol_room.quorum_policy = None;
+        assert!(
+            effective_quorum_policy(&missing_pol_room)
+                .expect_err("missing quorum_policy must fail closed")
+                .to_string()
+                .contains("blind_room_quorum_policy_missing")
+        );
+        let dead_cfg = RoomTransportConfig {
+            station_url: "ws://127.0.0.1:1".to_owned(),
+            bearer_token: String::new(),
+            extra_roots: Vec::new(),
+            max_inflight: 4,
+            keepalive: Duration::from_secs(5),
+            allow_insecure_loopback: true,
+        };
+        assert!(
+            configure_room_on_station(&dead_cfg, &missing_pol_room, &e0_state, &host_pq)
+                .expect_err("configure_room_on_station must reject missing quorum_policy")
+                .to_string()
+                .contains("blind_room_quorum_policy_missing")
+        );
+
+        // P1-02: Simulate mid-rotation crash where `pending_epoch_transition`
+        // (0 -> 1) with sealed bundle/CID is persisted on disk while local
+        // `room.epoch` is still 0.
+        let mut pre_crash_room = load_room(host_home.path(), room_id).unwrap();
+        let pre_crash_members = pre_crash_room.members.clone();
+        let pre_crash_wrapped = pre_crash_room.self_wrapped_epoch_key.clone();
+        let pre_crash_policy = pre_crash_room.quorum_policy.clone();
+        let _ = export_peer_invite_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "conversationId": "conv-r7",
+                "principal": "peer-r7-a",
+                "offline": true,
+            }),
+        )
+        .expect("build pending 0->1");
+        let rotated_room = load_room(host_home.path(), room_id).unwrap();
+        let mut saved_pending = rotated_room
+            .pending_epoch_transition
+            .clone()
+            .expect("pending 0->1");
+        let sealed_bundle = seal_event(&e0_state, &[], b"stub-bundle").unwrap();
+        let saved_cid = encode_hex(&sealed_bundle.payload_cid);
+        let saved_b64 = BASE64.encode(sealed_bundle.encode().unwrap());
+        saved_pending.station_url = Some("http://127.0.0.1:1".to_owned());
+        saved_pending.bundle_payload_cid_hex = Some(saved_cid.clone());
+        saved_pending.bundle_sealed_event_b64 = Some(saved_b64.clone());
+        saved_pending.bundle_sealed_event_id_hex = Some(encode_hex(&sealed_bundle.event_id));
+        saved_pending.bundle_parent_hashes_hex = Some(Vec::new());
+        saved_pending.bundle_base_state_root_hex = Some(encode_hex(&[0_u8; 32]));
+        let saved_env = saved_pending.envelope_json.clone();
+
+        // Roll local room state back to epoch 0 (station advanced, local didn't).
+        pre_crash_room.epoch = 0;
+        pre_crash_room.members = pre_crash_members;
+        pre_crash_room.self_wrapped_epoch_key = pre_crash_wrapped;
+        pre_crash_room.quorum_policy = pre_crash_policy;
+        pre_crash_room.pending_epoch_transition = Some(saved_pending.clone());
+        save_room(host_home.path(), &pre_crash_room).unwrap();
+
+        // (a) Offline retry of invite/revoke MUST fail closed and preserve pending.
+        assert!(
+            export_peer_invite_in(
+                host_home.path(),
+                &json!({
+                    "roomId": room_id,
+                    "conversationId": "conv-r7",
+                    "principal": "peer-r7-b",
+                    "offline": true,
+                }),
+            )
+            .expect_err("offline invite must not overwrite unapplied pending transition")
+            .to_string()
+            .contains("blind_room_pending_epoch_transition_conflict")
+        );
+        assert!(
+            revoke_peer_in(
+                host_home.path(),
+                &json!({
+                    "roomId": room_id,
+                    "principal": "peer-r7-a",
+                    "offline": true,
+                }),
+            )
+            .expect_err("offline revoke must not overwrite unapplied pending transition")
+            .to_string()
+            .contains("blind_room_pending_epoch_transition_conflict")
+        );
+        let after_offline = load_room(host_home.path(), room_id).unwrap();
+        let after_offline_pending = after_offline
+            .pending_epoch_transition
+            .expect("pending preserved");
+        assert_eq!(after_offline.epoch, 0);
+        assert_eq!(after_offline_pending.envelope_json, saved_env);
+        assert_eq!(
+            after_offline_pending.bundle_payload_cid_hex.as_deref(),
+            Some(saved_cid.as_str())
+        );
+
+        // (b) Online retry against unreachable station MUST fail closed and
+        // preserve the exact pending transition (never generate fresh epoch keys).
+        assert!(
+            export_peer_invite_in(
+                host_home.path(),
+                &json!({
+                    "roomId": room_id,
+                    "conversationId": "conv-r7",
+                    "principal": "peer-r7-b",
+                    "allowInsecureLoopback": true,
+                }),
+            )
+            .is_err()
+        );
+        let after_dead = load_room(host_home.path(), room_id).unwrap();
+        let after_dead_pending = after_dead
+            .pending_epoch_transition
+            .as_ref()
+            .expect("pending preserved after unreachable retry");
+        assert_eq!(after_dead.epoch, 0);
+        assert_eq!(after_dead_pending.envelope_json, saved_env);
+        assert_eq!(
+            after_dead_pending.bundle_sealed_event_b64.as_deref(),
+            Some(saved_b64.as_str())
+        );
+
+        // (c) Guard inside `publish_epoch_transition_on_station` rejects a
+        // conflicting replacement transition.
+        let hist0 = reconstruct_historical_epoch_states(&after_dead, &host_pq);
+        let (_, e1_state) =
+            resolve_pending_transition_states(&after_dead, &saved_pending, &host_pq, &hist0)
+                .unwrap();
+        let mut wrong_transition = saved_pending.clone();
+        wrong_transition.envelope_json = json!({ "spoof": true });
+        let mut guard_room = load_room(host_home.path(), room_id).unwrap();
+        assert!(
+            publish_epoch_transition_on_station(
+                host_home.path(),
+                &dead_cfg,
+                &mut guard_room,
+                &e0_state,
+                &e1_state,
+                &mut wrong_transition,
+            )
+            .expect_err("must refuse overwriting different pending transition")
+            .to_string()
+            .contains("blind_room_pending_epoch_transition_conflict")
+        );
+
+        // (d) Online retry when the station ALREADY committed 0->1 reconciles
+        // 0->1 locally FIRST (preserving peer-r7-a and epoch 1 history) before
+        // checking/running the follow-up revoke.
+        let committed_env = Arc::new(Mutex::new(saved_env.clone()));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock station");
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let env_srv = Arc::clone(&committed_env);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0_u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = req.lines().next().unwrap_or("");
+                        let (status, body) =
+                            if first_line.starts_with("GET ") && first_line.contains("/sync") {
+                                let env = env_srv.lock().unwrap().clone();
+                                (
+                                    "200 OK",
+                                    json!({
+                                        "epochTransitions": [{
+                                            "nextEpoch": 1,
+                                            "envelope": env,
+                                        }],
+                                        "binaryEvents": [],
+                                    })
+                                    .to_string(),
+                                )
+                            } else {
+                                ("404 Not Found", "{}".to_owned())
+                            };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut live_room = load_room(host_home.path(), room_id).unwrap();
+        let live_url = format!("ws://127.0.0.1:{}", addr.port());
+        live_room.station_url = Some(live_url.clone());
+        if let Some(ref mut p) = live_room.pending_epoch_transition {
+            p.station_url = Some(station_http_origin(&live_url).unwrap());
+        }
+        save_room(host_home.path(), &live_room).unwrap();
+
+        // Calling revoke for a non-existent member triggers reconciliation of
+        // the committed 0->1 transition FIRST and saves epoch 1 cleanly before
+        // rejecting the unknown revoke target.
+        let rev_err = revoke_peer_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "principal": "peer-does-not-exist",
+                "stationUrl": live_url,
+                "allowInsecureLoopback": true,
+            }),
+        )
+        .expect_err("non-existent target fails after reconciling 0->1");
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = srv.join();
+        assert!(
+            rev_err
+                .to_string()
+                .contains("blind_room_revoke_member_not_found"),
+            "unexpected err: {rev_err}"
+        );
+        let reconciled = load_room(host_home.path(), room_id).unwrap();
+        assert_eq!(reconciled.epoch, 1);
+        assert!(reconciled.pending_epoch_transition.is_none());
+        assert!(
+            reconciled
+                .members
+                .iter()
+                .any(|m| m.key_id.as_deref() == Some("peer-r7-a")),
+            "reconciled 0->1 transition must preserve invited peer-r7-a"
+        );
+        assert!(reconciled.historical_epoch_keys.contains_key(&1));
     }
 }
