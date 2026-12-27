@@ -77,7 +77,7 @@ pub fn listener_options() -> io::Result<interprocess::local_socket::ListenerOpti
     Ok(ListenerOptions::new().security_descriptor(SecurityDescriptor::deserialize(&text)?))
 }
 
-pub(crate) fn trusted_path(path: &Path) -> Result<()> {
+pub fn trusted_path(path: &Path) -> Result<()> {
     let user = current_user()?;
     let trusted = |sid: PSID| -> Result<bool> {
         let sid = sid_text(sid)?;
@@ -152,7 +152,7 @@ pub(crate) fn trusted_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn private_directory(path: &Path) -> Result<()> {
+pub fn private_directory(path: &Path) -> Result<()> {
     let sid = current_user()?;
     let text = U16CString::from_str(format!("D:P(A;OICI;FA;;;{sid})"))?;
     use interprocess::os::windows::security_descriptor::{

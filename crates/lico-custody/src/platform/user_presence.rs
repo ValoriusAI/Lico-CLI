@@ -248,7 +248,7 @@ pub use macos::Session as UserPresenceSession;
 
 #[cfg(not(target_os = "macos"))]
 #[derive(Clone)]
-pub(crate) struct UserPresenceSession;
+pub struct UserPresenceSession;
 
 pub fn available() -> bool {
     #[cfg(target_os = "macos")]
