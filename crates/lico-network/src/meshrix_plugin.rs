@@ -350,10 +350,7 @@ pub fn verify_meshrix_plan_proof_strict(
             .or_else(|| head.get("envelope"))
             .filter(|v| v.is_object());
 
-        ensure!(
-            envelope_opt.is_some() || receipt_opt.is_some(),
-            "meshrix_pactium_envelope_required"
-        );
+        ensure!(envelope_opt.is_some(), "meshrix_pactium_envelope_required");
 
         if let Some(receipt) = receipt_opt {
             verify_pactium_flat_receipt(receipt, &signers, &PactiumQuorumMode::Single, &now_iso)
@@ -665,7 +662,8 @@ pub fn get_plan_in(data_home: &Path, input: &Value) -> Result<Value> {
                 },
             );
             binding.updated_at_unix_ms = now_unix_ms();
-            let _ = write_private_json(&meshrix_binding_path(data_home), &binding);
+            write_private_json(&meshrix_binding_path(data_home), &binding)
+                .context("meshrix_verified_head_persist_failed")?;
         }
     }
 

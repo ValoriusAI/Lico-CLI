@@ -162,6 +162,7 @@ impl Drop for RequestWatchGuard {
     }
 }
 
+#[cfg(unix)]
 const REQUEST_WATCH_POLL_MS: i32 = 200;
 const REQUEST_WATCH_IDLE: Duration = Duration::from_millis(50);
 const CLIENT_PENDING_BACKOFF: Duration = Duration::from_millis(50);

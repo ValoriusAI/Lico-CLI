@@ -18,6 +18,7 @@ use std::thread;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::{Signer, SigningKey};
+#[cfg(target_os = "macos")]
 use lico_extension_contracts::host_bridge::UiActionRequest;
 use lico_extension_contracts::marketplace::{
     CatalogSignature, MARKETPLACE_CATALOG_V1, MarketSearchFilter, MarketplaceCatalog,
@@ -25,8 +26,11 @@ use lico_extension_contracts::marketplace::{
 };
 use lico_extension_contracts::profile;
 use lico_extension_contracts::wire;
+#[cfg(target_os = "macos")]
+use lico_extensions_host::extension_host::HostBridgeSupervisor;
+use lico_extensions_host::extension_host::PermissionDecisionKind;
+#[cfg(target_os = "macos")]
 use lico_extensions_host::extension_host::isolation::IsolationMode;
-use lico_extensions_host::extension_host::{HostBridgeSupervisor, PermissionDecisionKind};
 use lico_extensions_host::extension_packages::running_client_version;
 use lico_extensions_host::marketplace::{
     ActivePointerPath, InstallOptions, PluginMarketplace, UpdateOptions,

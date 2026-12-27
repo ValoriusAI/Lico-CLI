@@ -116,9 +116,15 @@ impl ConversationStore {
             let changed = tx.execute(
                 "UPDATE conversation_meshrix_plan_links
                  SET plan_title = COALESCE(?3, plan_title),
-                     last_verified_head_root = COALESCE(?4, last_verified_head_root),
+                     last_verified_head_root = CASE
+                         WHEN ?5 >= last_verified_seq THEN COALESCE(?4, last_verified_head_root)
+                         ELSE last_verified_head_root
+                     END,
                      last_verified_seq = MAX(last_verified_seq, ?5),
-                     last_verified_at = ?6,
+                     last_verified_at = CASE
+                         WHEN ?5 >= last_verified_seq THEN ?6
+                         ELSE last_verified_at
+                     END,
                      updated_at = ?6
                  WHERE conversation_id = ?1 AND plan_id = ?2",
                 params![

@@ -3279,6 +3279,7 @@ dependencies = [
  "credential-lease-keychain",
  "dbus-secret-service",
  "hkdf 0.12.4",
+ "interprocess",
  "libc",
  "lico-contracts",
  "lico-foundation",

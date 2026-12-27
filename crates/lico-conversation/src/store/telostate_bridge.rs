@@ -172,7 +172,10 @@ pub fn derive_workspace_coordinate(raw_dir: &str) -> Option<WorkspaceCoordinate>
     let normalized = canonical_slashes(raw_dir);
     let segments: Vec<&str> = normalized
         .split('/')
-        .filter(|s| !s.is_empty() && !(s.len() == 2 && s.ends_with(':')))
+        .filter(|s| {
+            let is_drive_prefix = s.len() == 2 && s.ends_with(':');
+            !s.is_empty() && !is_drive_prefix
+        })
         .collect();
     if segments.is_empty() {
         return None;
@@ -1398,12 +1401,22 @@ mod cross_os_scope_tests {
         let local_repo = tmp.path().join("LicoLand").join("LicoUp-CLI");
         std::fs::create_dir_all(&local_repo).unwrap();
 
-        let resolved = resolve_portable_working_directory(
-            r"D:\DevSpace\LicoLand\LicoUp-CLI",
+        // Use guaranteed non-existent foreign paths for both Windows and POSIX
+        // so an ambient checkout on the test host never short-circuits `local_roots`.
+        let resolved_win = resolve_portable_working_directory(
+            r"Z:\__nonexistent_host__\DevSpace\LicoLand\LicoUp-CLI",
             None,
             &[tmp.path().to_path_buf()],
         )
         .unwrap();
-        assert_eq!(resolved, local_repo);
+        assert_eq!(resolved_win, local_repo);
+
+        let resolved_posix = resolve_portable_working_directory(
+            "/Users/__nonexistent_host__/DevSpace/LicoLand/LicoUp-CLI",
+            None,
+            &[tmp.path().to_path_buf()],
+        )
+        .unwrap();
+        assert_eq!(resolved_posix, local_repo);
     }
 }

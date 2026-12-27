@@ -25,6 +25,7 @@ impl Drop for OwnedRoot {
                 #[cfg(not(unix))]
                 {
                     let mut permissions = metadata.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
                     permissions.set_readonly(false);
                     let _ = fs::set_permissions(path, permissions);
                 }

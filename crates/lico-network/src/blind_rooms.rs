@@ -1152,16 +1152,82 @@ fn configure_room_on_station(
     }
 }
 
-/// Push a pending `pactium.v1.epoch-transition` commit to `BadTower.js`
-/// (`POST /v1/rooms/<roomIdHex>/epochs` with WS fallback at `prev_epoch`)
-/// so the station atomically advances epoch, rotates `writeTokenKeyHex`, and
-/// updates `quorumPolicy.eligibleSigners` (`Carbon P0-2`).
+/// Push a pending `pactium.v1.epoch-transition` commit to `BadTower.js`:
+/// 1. First append the in-band `lico.blind_room.epoch_transition.v1`
+///    `EpochKeyBundle` event under `prev_epoch_state` so continuing peers at
+///    `prev_epoch` decrypt their wrapped `next_epoch` keys (`R2B-P0-02`).
+/// 2. Then advance the station via `POST /v1/rooms/<roomIdHex>/epochs` (with
+///    WS fallback sealing & sending at `next_epoch_state` so `input.epoch > meta.epoch`
+///    reaches `BadTower.js`'s `ENVELOPE_DOMAIN_EPOCH_TRANSITION` verifier,
+///    `R2B-P0-01` / `Carbon P0-2`).
 fn publish_epoch_transition_on_station(
     cfg: &RoomTransportConfig,
-    room: &PersistedRoom,
+    room: &mut PersistedRoom,
     prev_epoch_state: &BlindRoomEpochState,
+    next_epoch_state: &BlindRoomEpochState,
     transition: &PendingEpochTransition,
 ) -> Result<()> {
+    let current_root = decode_hex_fixed::<32>(&room.current_state_root_hex, "currentStateRootHex")?;
+    let mut parent_hashes: Vec<[u8; 32]> = room
+        .head_hashes_hex
+        .iter()
+        .filter_map(|h| decode_hex_fixed::<32>(h, "headHash").ok())
+        .collect();
+    parent_hashes.sort();
+    parent_hashes.dedup();
+    let payload_bytes = serde_json::to_vec(&transition.transition_payload)?;
+    let sealed_bundle = seal_event(prev_epoch_state, &parent_hashes, &payload_bytes)?;
+    let bundle_payload_cid_hex = encode_hex(&sealed_bundle.payload_cid);
+    let rt = build_tokio_runtime()?;
+
+    // Step 1: Append the in-band `EpochKeyBundle` event under `prev_epoch_state`
+    // while the station is still at `prev_epoch`, so continuing devices on
+    // `prev_epoch` receive their wrapped keys for `next_epoch` (`R2B-P0-02`).
+    let bundle_receipt = rt.block_on(async {
+        let client = BlindRoomClient::connect(cfg, prev_epoch_state, current_root)
+            .await
+            .map_err(|e| anyhow!("blind_room_epoch_bundle_ws_connect_failed: {e}"))?;
+        client
+            .append_event(prev_epoch_state, &sealed_bundle, &current_root, None)
+            .await
+            .map_err(|e| anyhow!("blind_room_epoch_bundle_ws_append_failed: {e}"))
+    })?;
+    let bundle_seq = bundle_receipt
+        .delivery_sequence
+        .unwrap_or_else(|| room.last_sequence.saturating_add(1));
+    let bundle_hash = bundle_receipt.event_hash.unwrap_or_else(|| {
+        compute_dag_event_hash(
+            sealed_bundle.epoch,
+            bundle_seq,
+            &sealed_bundle.parent_hashes,
+            &sealed_bundle.payload_cid,
+        )
+    });
+    let bundle_root = bundle_receipt.state_root.unwrap_or(current_root);
+    let bundle_hash_hex = encode_hex(&bundle_hash);
+    let bundle_root_hex = encode_hex(&bundle_root);
+    let sealed_bundle_bytes = sealed_bundle
+        .encode()
+        .map_err(|e| anyhow!("blind_room_encode_event_failed: {e}"))?;
+    room.last_sequence = room.last_sequence.max(bundle_seq);
+    room.current_state_root_hex = bundle_root_hex.clone();
+    room.head_hashes_hex = vec![bundle_hash_hex.clone()];
+    room.pending_delta_cids_hex
+        .push(bundle_payload_cid_hex.clone());
+    room.events.push(PersistedEventRecord {
+        event_id_hex: encode_hex(&sealed_bundle.event_id),
+        event_hash_hex: bundle_hash_hex,
+        epoch: sealed_bundle.epoch,
+        sequence: bundle_seq,
+        parent_hashes_hex: parent_hashes.iter().map(|h| encode_hex(h)).collect(),
+        payload_cid_hex: bundle_payload_cid_hex.clone(),
+        state_root_hex: bundle_root_hex,
+        sealed_event_b64: BASE64.encode(&sealed_bundle_bytes),
+        plaintext_utf8: String::from_utf8_lossy(&payload_bytes).into_owned(),
+        undisclosed: false,
+    });
+
+    // Step 2: Advance the station epoch via HTTP `/epochs` (`Carbon P0-2`).
     let origin = station_http_origin(&cfg.station_url)?;
     let url = format!("{origin}/v1/rooms/{}/epochs", room.room_id_hex);
     let mut req = station_http_agent()
@@ -1174,6 +1240,7 @@ fn publish_epoch_transition_on_station(
     let http_body = json!({
         "prevEpoch": transition.prev_epoch,
         "nextEpoch": transition.next_epoch,
+        "payloadCid": format!("cid:sha256:{bundle_payload_cid_hex}"),
         "envelope": transition.envelope_json,
     });
     match req.send_json(http_body) {
@@ -1190,33 +1257,62 @@ fn publish_epoch_transition_on_station(
         }
     }
 
-    let current_root = decode_hex_fixed::<32>(&room.current_state_root_hex, "currentStateRootHex")?;
-    let mut parent_hashes: Vec<[u8; 32]> = room
-        .head_hashes_hex
-        .iter()
-        .filter_map(|h| decode_hex_fixed::<32>(h, "headHash").ok())
-        .collect();
-    parent_hashes.sort();
-    parent_hashes.dedup();
-    let payload_bytes = serde_json::to_vec(&transition.transition_payload)?;
-    let sealed = seal_event(prev_epoch_state, &parent_hashes, &payload_bytes)?;
+    // Step 3 (WS fallback): Connect at `prev_epoch_state` (matching station
+    // `meta.epoch`), then seal and send the transition commit under
+    // `next_epoch_state` so `input.epoch == meta.epoch + 1` enters
+    // `BadTower.js`'s `ENVELOPE_DOMAIN_EPOCH_TRANSITION` verifier (`R2B-P0-01`).
+    let next_parents = vec![bundle_hash];
+    let sealed_next = seal_event(next_epoch_state, &next_parents, &payload_bytes)?;
     let envelope_bytes = serde_json::to_vec(&transition.envelope_json)?;
-    let rt = build_tokio_runtime()?;
-    rt.block_on(async {
-        let client = BlindRoomClient::connect(cfg, prev_epoch_state, current_root)
+    let ws_receipt = rt.block_on(async {
+        let client = BlindRoomClient::connect(cfg, prev_epoch_state, bundle_root)
             .await
             .map_err(|e| anyhow!("blind_room_epoch_ws_connect_failed: {e}"))?;
         client
             .append_event(
-                prev_epoch_state,
-                &sealed,
-                &current_root,
+                next_epoch_state,
+                &sealed_next,
+                &bundle_root,
                 Some(envelope_bytes),
             )
             .await
-            .map_err(|e| anyhow!("blind_room_epoch_ws_append_failed: {e}"))?;
-        Ok::<_, anyhow::Error>(())
-    })
+            .map_err(|e| anyhow!("blind_room_epoch_ws_append_failed: {e}"))
+    })?;
+    let next_seq = ws_receipt
+        .delivery_sequence
+        .unwrap_or_else(|| room.last_sequence.saturating_add(1));
+    let next_hash = ws_receipt.event_hash.unwrap_or_else(|| {
+        compute_dag_event_hash(
+            sealed_next.epoch,
+            next_seq,
+            &sealed_next.parent_hashes,
+            &sealed_next.payload_cid,
+        )
+    });
+    let next_root = ws_receipt.state_root.unwrap_or(bundle_root);
+    let next_hash_hex = encode_hex(&next_hash);
+    let next_root_hex = encode_hex(&next_root);
+    let next_cid_hex = encode_hex(&sealed_next.payload_cid);
+    let sealed_next_bytes = sealed_next
+        .encode()
+        .map_err(|e| anyhow!("blind_room_encode_event_failed: {e}"))?;
+    room.last_sequence = room.last_sequence.max(next_seq);
+    room.current_state_root_hex = next_root_hex.clone();
+    room.head_hashes_hex = vec![next_hash_hex.clone()];
+    room.pending_delta_cids_hex.push(next_cid_hex.clone());
+    room.events.push(PersistedEventRecord {
+        event_id_hex: encode_hex(&sealed_next.event_id),
+        event_hash_hex: next_hash_hex,
+        epoch: sealed_next.epoch,
+        sequence: next_seq,
+        parent_hashes_hex: next_parents.iter().map(|h| encode_hex(h)).collect(),
+        payload_cid_hex: next_cid_hex,
+        state_root_hex: next_root_hex,
+        sealed_event_b64: BASE64.encode(&sealed_next_bytes),
+        plaintext_utf8: String::from_utf8_lossy(&payload_bytes).into_owned(),
+        undisclosed: false,
+    });
+    Ok(())
 }
 
 fn parse_extra_roots(input: &Value) -> Vec<PathBuf> {
@@ -1711,6 +1807,33 @@ pub fn append_event_in(data_home: &Path, input: &Value) -> Result<Value> {
         _ => bail!("blind_room_plaintext_required"),
     };
 
+    let offline = input
+        .get("offline")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let transport_cfg = if offline {
+        None
+    } else {
+        transport_config_for(data_home, &room, input)?
+    };
+    if let Some(ref cfg) = transport_cfg {
+        if !room.station_configured && room.epoch == 0 {
+            configure_room_on_station(cfg, &room, &epoch_state, &id)?;
+            room.station_configured = true;
+        }
+        if let Some(pending) = room.pending_epoch_transition.clone() {
+            let hist = reconstruct_historical_epoch_states(&room, &id);
+            if let (Some(prev_state), Some(next_state)) =
+                (hist.get(&pending.prev_epoch), hist.get(&pending.next_epoch))
+            {
+                publish_epoch_transition_on_station(
+                    cfg, &mut room, prev_state, next_state, &pending,
+                )?;
+                room.pending_epoch_transition = None;
+            }
+        }
+    }
+
     let mut parent_hashes: Vec<[u8; 32]> =
         if let Some(Value::Array(arr)) = input.get("parentHashes") {
             arr.iter()
@@ -1745,22 +1868,7 @@ pub fn append_event_in(data_home: &Path, input: &Value) -> Result<Value> {
     let mut next_state_root = current_state_root;
     let mut synced_to_station = false;
 
-    let offline = input
-        .get("offline")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if !offline && let Some(cfg) = transport_config_for(data_home, &room, input)? {
-        if !room.station_configured && room.epoch == 0 {
-            let _ = configure_room_on_station(&cfg, &room, &epoch_state, &id);
-            room.station_configured = true;
-        }
-        if let Some(pending) = room.pending_epoch_transition.clone() {
-            let hist = reconstruct_historical_epoch_states(&room, &id);
-            if let Some(prev_state) = hist.get(&pending.prev_epoch) {
-                publish_epoch_transition_on_station(&cfg, &room, prev_state, &pending)?;
-                room.pending_epoch_transition = None;
-            }
-        }
+    if let Some(cfg) = transport_cfg {
         let rt = build_tokio_runtime()?;
         let envelope_bytes = input
             .get("pactiumEnvelopeJson")
@@ -1886,26 +1994,37 @@ pub fn sync_room_in(data_home: &Path, input: &Value) -> Result<Value> {
         .max(5_000);
 
     if let Some(pending) = room.pending_epoch_transition.clone()
-        && let Some(prev_state) = historical_epochs.get(&pending.prev_epoch)
+        && let (Some(prev_state), Some(next_state)) = (
+            historical_epochs.get(&pending.prev_epoch),
+            historical_epochs.get(&pending.next_epoch),
+        )
     {
-        publish_epoch_transition_on_station(&cfg, &room, prev_state, &pending)?;
+        publish_epoch_transition_on_station(&cfg, &mut room, prev_state, next_state, &pending)?;
         room.pending_epoch_transition = None;
         save_room(data_home, &room)?;
     }
 
-    let key_map: BTreeMap<String, Vec<u8>> = room
-        .members
-        .iter()
-        .filter_map(|m| {
-            let pk = BASE64.decode(&m.ml_dsa_87_public_b64).ok()?;
-            Some((
-                m.key_id
+    let mut key_map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for hist_entry in room.historical_epoch_keys.values() {
+        for m in &hist_entry.members {
+            if let Ok(pk) = BASE64.decode(&m.ml_dsa_87_public_b64) {
+                let kid = m
+                    .key_id
                     .clone()
-                    .unwrap_or_else(|| m.endpoint_id_hex.clone()),
-                pk,
-            ))
-        })
-        .collect();
+                    .unwrap_or_else(|| m.endpoint_id_hex.clone());
+                key_map.entry(kid).or_insert(pk);
+            }
+        }
+    }
+    for m in &room.members {
+        if let Ok(pk) = BASE64.decode(&m.ml_dsa_87_public_b64) {
+            let kid = m
+                .key_id
+                .clone()
+                .unwrap_or_else(|| m.endpoint_id_hex.clone());
+            key_map.insert(kid, pk);
+        }
+    }
     let resolver = |key_id: &str| key_map.get(key_id).cloned();
 
     let mut synced_events = Vec::new();
@@ -2085,7 +2204,7 @@ pub fn compact_snapshot_in(data_home: &Path, input: &Value) -> Result<Value> {
         .unwrap_or(false);
     if !offline && let Some(cfg) = transport_config_for(data_home, &room, input)? {
         let rt = build_tokio_runtime()?;
-        let _receipt = rt.block_on(async {
+        let receipt = rt.block_on(async {
             let client =
                 BlindRoomClient::connect(&cfg, &epoch_state, prepared.snapshot.prev_state_root)
                     .await
@@ -2095,6 +2214,12 @@ pub fn compact_snapshot_in(data_home: &Path, input: &Value) -> Result<Value> {
                 .await
                 .map_err(|e| anyhow!("blind_room_station_snapshot_failed: {e}"))
         })?;
+        if let Some(station_root) = receipt.state_root {
+            ensure!(
+                station_root == prepared.snapshot.next_state_root,
+                "blind_room_snapshot_receipt_state_root_mismatch"
+            );
+        }
         synced_to_station = true;
     }
 
@@ -2677,22 +2802,22 @@ pub fn export_peer_invite_in(data_home: &Path, input: &Value) -> Result<Value> {
                 .map(MemberDescriptor::to_room_member_key)
                 .collect::<Result<Vec<_>>>()?;
             let sender_wrapped = hist_entry.wrapped_epoch_key.to_core()?;
-            if let Ok(rewrapped) = rewrap_epoch_key_for_recipient(
+            let rewrapped = rewrap_epoch_key_for_recipient(
                 room_id,
                 hist_epoch,
                 hist_members_core,
                 &id,
                 &sender_wrapped,
                 &recipient_core,
-            ) {
-                bundle_historical_keys.insert(
-                    hist_epoch,
-                    PersistedHistoricalEpoch {
-                        members: hist_entry.members.clone(),
-                        wrapped_epoch_key: WrappedEpochKeyWire::from_core(&rewrapped),
-                    },
-                );
-            }
+            )
+            .with_context(|| format!("blind_room_historical_rewrap_failed: epoch={hist_epoch}"))?;
+            bundle_historical_keys.insert(
+                hist_epoch,
+                PersistedHistoricalEpoch {
+                    members: hist_entry.members.clone(),
+                    wrapped_epoch_key: WrappedEpochKeyWire::from_core(&rewrapped),
+                },
+            );
         }
     }
 
@@ -2735,7 +2860,7 @@ pub fn export_peer_invite_in(data_home: &Path, input: &Value) -> Result<Value> {
         next_quorum_policy: Some(next_quorum_policy),
         key_bundle_cid: None,
         payload_cid: None,
-        parent_hashes: (!room.head_hashes_hex.is_empty()).then(|| room.head_hashes_hex.clone()),
+        parent_hashes: None,
     };
     let self_key_id = self_member_key_id(&room, &id);
     let transition_envelope = sign_epoch_transition_envelope(
@@ -2766,7 +2891,13 @@ pub fn export_peer_invite_in(data_home: &Path, input: &Value) -> Result<Value> {
         .unwrap_or_else(|| input.get("offline").and_then(Value::as_bool) == Some(false));
     let mut transition_pushed = false;
     if push_transition && let Some(cfg) = transport_config_for(data_home, &room, input)? {
-        publish_epoch_transition_on_station(&cfg, &room, &current_epoch, &pending_transition)?;
+        publish_epoch_transition_on_station(
+            &cfg,
+            &mut room,
+            &current_epoch,
+            &next_epoch_state,
+            &pending_transition,
+        )?;
         transition_pushed = true;
     }
 
@@ -2907,7 +3038,7 @@ pub fn revoke_peer_in(data_home: &Path, input: &Value) -> Result<Value> {
         next_quorum_policy: Some(next_quorum_policy),
         key_bundle_cid: None,
         payload_cid: None,
-        parent_hashes: (!room.head_hashes_hex.is_empty()).then(|| room.head_hashes_hex.clone()),
+        parent_hashes: None,
     };
     let self_key_id = self_member_key_id(&room, &id);
     let transition_envelope = sign_epoch_transition_envelope(
@@ -2939,7 +3070,13 @@ pub fn revoke_peer_in(data_home: &Path, input: &Value) -> Result<Value> {
         .unwrap_or(false);
     let mut transition_pushed = false;
     if !offline && let Some(cfg) = transport_config_for(data_home, &room, input)? {
-        publish_epoch_transition_on_station(&cfg, &room, &current_epoch, &pending_transition)?;
+        publish_epoch_transition_on_station(
+            &cfg,
+            &mut room,
+            &current_epoch,
+            &next_epoch_state,
+            &pending_transition,
+        )?;
         transition_pushed = true;
     }
 
@@ -3029,6 +3166,42 @@ pub fn join_peer_invite_in(data_home: &Path, input: &Value) -> Result<Value> {
         obj.insert("stationUrl".to_owned(), json!(bundle.station_url));
     }
     Ok(joined)
+}
+
+/// Return all conversation `eventId` values already persisted in a local blind
+/// room's decrypted events or compacted snapshots so the conversation host can
+/// track local-export progress independently of station delivery sequences
+/// (`R2B-P1-09`).
+pub fn known_conversation_event_ids_in(
+    data_home: &Path,
+    room_id_hex: &str,
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut ids = std::collections::BTreeSet::new();
+    let Ok(room) = load_room(data_home, room_id_hex) else {
+        return Ok(ids);
+    };
+    for ev in &room.events {
+        if let Ok(parsed) = serde_json::from_str::<Value>(&ev.plaintext_utf8)
+            && let Some(eid) = parsed.get("eventId").and_then(Value::as_str)
+            && !eid.trim().is_empty()
+        {
+            ids.insert(eid.trim().to_owned());
+        }
+    }
+    for snap in &room.snapshots {
+        if let Ok(parsed) = serde_json::from_str::<Value>(&snap.plaintext_utf8)
+            && let Some(folded) = parsed.get("foldedEvents").and_then(Value::as_array)
+        {
+            for ev in folded {
+                if let Some(eid) = ev.get("eventId").and_then(Value::as_str)
+                    && !eid.trim().is_empty()
+                {
+                    ids.insert(eid.trim().to_owned());
+                }
+            }
+        }
+    }
+    Ok(ids)
 }
 
 #[cfg(test)]

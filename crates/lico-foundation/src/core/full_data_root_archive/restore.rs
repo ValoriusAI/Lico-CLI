@@ -949,6 +949,7 @@ fn make_operation_path_writable(path: &Path) -> Result<()> {
         #[cfg(not(unix))]
         {
             let mut permissions = fs::symlink_metadata(path)?.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
             permissions.set_readonly(false);
             fs::set_permissions(path, permissions)?;
         }

@@ -2522,6 +2522,7 @@ fn make_path_writable(path: &Path, mut permissions: fs::Permissions) {
         permissions.set_mode(permissions.mode() | 0o200);
     }
     #[cfg(not(unix))]
+    #[allow(clippy::permissions_set_readonly_false)]
     permissions.set_readonly(false);
     let _ = fs::set_permissions(path, permissions);
 }

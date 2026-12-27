@@ -133,6 +133,28 @@ mod tests {
         PathBuf::from(format!("/{}", parts.join("/")))
     }
 
+    fn host_absolute(parts: &[&str]) -> PathBuf {
+        #[cfg(windows)]
+        {
+            PathBuf::from(format!("C:\\{}", parts.join("\\")))
+        }
+        #[cfg(not(windows))]
+        {
+            posix_absolute(parts)
+        }
+    }
+
+    fn host_root() -> PathBuf {
+        #[cfg(windows)]
+        {
+            PathBuf::from(r"C:\")
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from("/")
+        }
+    }
+
     fn synthetic_home() -> PathBuf {
         std::env::temp_dir().join("licoup-agent-workspace-home-fixture")
     }
@@ -181,7 +203,7 @@ mod tests {
             home.join("projects/alpha"),
             home.join("Documents/projects/alpha"),
             home.join("Desktop/scratch"),
-            PathBuf::from("/synthetic/shared/projects/beta"),
+            host_absolute(&["synthetic", "shared", "projects", "beta"]),
         ] {
             assert!(
                 !is_unbounded_agent_workspace(&bounded, Some(&home)),
@@ -192,13 +214,13 @@ mod tests {
 
     #[test]
     fn unknown_home_still_rejects_the_filesystem_root_and_media_bundles() {
-        assert!(is_unbounded_agent_workspace(Path::new("/"), None));
+        assert!(is_unbounded_agent_workspace(&host_root(), None));
         assert!(is_unbounded_agent_workspace(
-            Path::new("/synthetic/Personal.photoslibrary"),
+            &host_absolute(&["synthetic", "Personal.photoslibrary"]),
             None
         ));
         assert!(!is_unbounded_agent_workspace(
-            Path::new("/synthetic/projects/alpha"),
+            &host_absolute(&["synthetic", "projects", "alpha"]),
             None
         ));
     }

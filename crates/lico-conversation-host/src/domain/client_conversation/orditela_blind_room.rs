@@ -547,6 +547,43 @@ fn serialize_event_for_blind_room(
     })
 }
 
+fn collect_existing_conversation_event_ids(
+    store: &ConversationStore,
+    conversation_id: &str,
+) -> std::collections::BTreeSet<String> {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut cursor: i64 = 0;
+    loop {
+        let Ok(page) = store.page_events(conversation_id, Some(cursor), 100) else {
+            break;
+        };
+        if page.events.is_empty() {
+            break;
+        }
+        let mut advanced = false;
+        for ev in &page.events {
+            if ev.sequence <= cursor {
+                continue;
+            }
+            cursor = ev.sequence;
+            advanced = true;
+            ids.insert(ev.id.clone());
+            if let Some(corr) = ev.correlation_id.as_deref() {
+                if let Some(eid) = corr.strip_prefix("blind-snap:") {
+                    ids.insert(eid.to_owned());
+                }
+                if let Some(eid) = corr.strip_prefix("blind-event:") {
+                    ids.insert(eid.to_owned());
+                }
+            }
+        }
+        if !advanced || page.events.len() < 100 {
+            break;
+        }
+    }
+    ids
+}
+
 fn build_room_snapshot_state(store: &ConversationStore, conversation_id: &str) -> Option<Value> {
     let board = store.room_blackboard(conversation_id).ok();
     let plan_links = store
@@ -555,10 +592,44 @@ fn build_room_snapshot_state(store: &ConversationStore, conversation_id: &str) -
     let room_cwd = store.conversation_primary_working_directory(conversation_id);
     let workspace_coord = room_cwd.as_deref().and_then(derive_workspace_coordinate);
 
+    // Include complete recoverable conversation history (`foldedEvents`) inside
+    // the compacted snapshot so `BadTower.js` delta pruning never loses messages
+    // for devices syncing after compaction (`R2B-P0-05`).
+    let mut folded_events = Vec::new();
+    if let Ok(conversation) = store.get(conversation_id) {
+        let mut cursor: i64 = 0;
+        loop {
+            let Ok(page) = store.page_events(conversation_id, Some(cursor), 100) else {
+                break;
+            };
+            if page.events.is_empty() {
+                break;
+            }
+            let mut advanced = false;
+            for ev in &page.events {
+                if ev.sequence <= cursor {
+                    continue;
+                }
+                cursor = ev.sequence;
+                advanced = true;
+                folded_events.push(serialize_event_for_blind_room(
+                    &conversation,
+                    room_cwd.as_deref(),
+                    workspace_coord.as_ref(),
+                    ev,
+                ));
+            }
+            if !advanced || page.events.len() < 100 {
+                break;
+            }
+        }
+    }
+
     let has_board = board
         .as_ref()
         .is_some_and(|b| b.revision > 0 || !b.content.trim().is_empty() || !b.sections.is_empty());
-    if !has_board && plan_links.is_empty() && workspace_coord.is_none() {
+    if !has_board && plan_links.is_empty() && workspace_coord.is_none() && folded_events.is_empty()
+    {
         return None;
     }
 
@@ -578,6 +649,7 @@ fn build_room_snapshot_state(store: &ConversationStore, conversation_id: &str) -
         "sections": sections,
         "meshrixPlanLinks": plan_links,
         "workspaceCoordinate": workspace_coord,
+        "foldedEvents": folded_events,
     }))
 }
 
@@ -696,9 +768,10 @@ fn ingest_synced_snapshot_payload(
     store: &ConversationStore,
     conversation_id: &str,
     raw_plaintext: &str,
-) -> (bool, usize) {
+    existing_event_ids: &mut std::collections::BTreeSet<String>,
+) -> (bool, usize, usize) {
     let Ok(parsed) = serde_json::from_str::<Value>(raw_plaintext) else {
-        return (false, 0);
+        return (false, 0, 0);
     };
     let mut hydrated_any = false;
 
@@ -754,7 +827,85 @@ fn ingest_synced_snapshot_payload(
         hydrated_any = true;
     }
 
-    (hydrated_any, imported_links)
+    // Hydrate folded conversation events from the snapshot so devices syncing
+    // after `BadTower.js` compaction pruning recover complete conversation
+    // history without duplicates (`R2B-P0-05`).
+    let mut imported_events = 0_usize;
+    if let Some(folded) = parsed.get("foldedEvents").and_then(Value::as_array) {
+        for ev_payload in folded {
+            let event_id = ev_payload
+                .get("eventId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(eid) = event_id
+                && existing_event_ids.contains(eid)
+            {
+                continue;
+            }
+            let corr = event_id.map(|eid| format!("blind-snap:{eid}"));
+            if let Some(ref c) = corr
+                && store
+                    .has_event_with_correlation(conversation_id, c)
+                    .unwrap_or(false)
+            {
+                if let Some(eid) = event_id {
+                    existing_event_ids.insert(eid.to_owned());
+                }
+                continue;
+            }
+            let author_membership_id =
+                resolve_synced_author_membership(store, conversation_id, ev_payload);
+            let mut parts: Vec<NewEventPart> = Vec::new();
+            if let Some(raw_parts) = ev_payload.get("parts").and_then(Value::as_array)
+                && !raw_parts.is_empty()
+            {
+                for part in raw_parts {
+                    let kind = parse_event_part_kind(
+                        part.get("kind").and_then(Value::as_str).unwrap_or("text"),
+                    );
+                    let content = part
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    parts.push(NewEventPart {
+                        id: String::new(),
+                        kind,
+                        content,
+                    });
+                }
+            } else if let Some(text) = ev_payload.get("text").and_then(Value::as_str) {
+                parts.push(NewEventPart {
+                    id: String::new(),
+                    kind: EventPartKind::Text,
+                    content: text.to_owned(),
+                });
+            } else {
+                continue;
+            }
+            if store
+                .append_event(
+                    conversation_id,
+                    author_membership_id.as_deref(),
+                    EventKind::Message,
+                    &parts,
+                    Some("blind-room.snapshot"),
+                    corr.as_deref(),
+                    true,
+                )
+                .is_ok()
+            {
+                if let Some(eid) = event_id {
+                    existing_event_ids.insert(eid.to_owned());
+                }
+                imported_events += 1;
+                hydrated_any = true;
+            }
+        }
+    }
+
+    (hydrated_any, imported_links, imported_events)
 }
 
 /// Best-effort push of a lightweight `lico.room.plan_links.v1` delta whenever
@@ -1001,7 +1152,14 @@ pub(super) fn sync_room_blind(
     if !pull_only && let Ok(conv) = store.get(conversation_id) {
         let room_cwd = store.conversation_primary_working_directory(conversation_id);
         let workspace_coord = room_cwd.as_deref().and_then(derive_workspace_coordinate);
-        let mut cursor_seq = i64::try_from(binding.last_synced_seq).unwrap_or(0);
+        // Track exported local events by `eventId` rather than conflating local
+        // SQLite `ev.sequence` with station `deliverySequence` (`R2B-P1-09`).
+        let mut already_exported_ids = lico_network::blind_rooms::known_conversation_event_ids_in(
+            &data_home,
+            &binding.room_id_hex,
+        )
+        .unwrap_or_default();
+        let mut cursor_seq: i64 = 0;
         loop {
             let Ok(page) = store.page_events(conversation_id, Some(cursor_seq), 100) else {
                 break;
@@ -1016,11 +1174,13 @@ pub(super) fn sync_room_blind(
                 }
                 cursor_seq = ev.sequence;
                 advanced = true;
-                // Skip events that were originally imported from blind-room sync.
+                // Skip events originally imported from blind-room sync or snapshot,
+                // or already exported into this blind room.
                 if ev
                     .correlation_id
                     .as_deref()
-                    .is_some_and(|c| c.starts_with("blind:"))
+                    .is_some_and(|c| c.starts_with("blind:") || c.starts_with("blind-snap:"))
+                    || already_exported_ids.contains(&ev.id)
                 {
                     continue;
                 }
@@ -1045,6 +1205,7 @@ pub(super) fn sync_room_blind(
                 )
                 .is_ok()
                 {
+                    already_exported_ids.insert(ev.id.clone());
                     pushed_events += 1;
                 }
             }
@@ -1078,20 +1239,27 @@ pub(super) fn sync_room_blind(
     let mut imported_snapshots = 0_usize;
     let mut imported_plan_links = 0_usize;
     let mut highest_seq = binding.last_synced_seq;
+    let mut existing_event_ids = collect_existing_conversation_event_ids(store, conversation_id);
 
-    // 1. Hydrate synced snapshots (Blackboard + Meshrix cloud `planId` links!) (`WIN-P0-07`).
+    // 1. Hydrate synced snapshots (Blackboard + Meshrix cloud `planId` links +
+    //    folded conversation events!) (`WIN-P0-07`, `R2B-P0-05`).
     if let Some(snapshots) = synced["syncedSnapshots"].as_array() {
         for snap in snapshots {
             if snap["undisclosed"].as_bool() == Some(true) || snap["plaintext"].is_null() {
                 continue;
             }
             let raw_plaintext = snap["plaintext"].as_str().unwrap_or_default();
-            let (hydrated, links_count) =
-                ingest_synced_snapshot_payload(store, conversation_id, raw_plaintext);
+            let (hydrated, links_count, snap_events_count) = ingest_synced_snapshot_payload(
+                store,
+                conversation_id,
+                raw_plaintext,
+                &mut existing_event_ids,
+            );
             if hydrated {
                 imported_snapshots += 1;
             }
             imported_plan_links += links_count;
+            imported_events += snap_events_count;
         }
     }
 
@@ -1131,6 +1299,15 @@ pub(super) fn sync_room_blind(
 
             let corr = format!("blind:{hash}");
             if store.has_event_with_correlation(conversation_id, &corr)? {
+                continue;
+            }
+            if let Some(eid) = parsed_payload
+                .as_ref()
+                .and_then(|p| p.get("eventId").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && existing_event_ids.contains(eid)
+            {
                 continue;
             }
 
@@ -1192,6 +1369,14 @@ pub(super) fn sync_room_blind(
                 Some(&corr),
                 true,
             )?;
+            if let Some(eid) = parsed_payload
+                .as_ref()
+                .and_then(|p| p.get("eventId").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                existing_event_ids.insert(eid.to_owned());
+            }
             imported_events += 1;
         }
     }
@@ -1825,10 +2010,28 @@ mod tests {
             .create_group_with_id("conv-continuity-1", "Continuity Room", win_peer)
             .expect("create win room");
 
-        let (hydrated, imported_links) =
-            ingest_synced_snapshot_payload(&win_store, "conv-continuity-1", &snapshot_text);
+        let mut win_existing_ids =
+            collect_existing_conversation_event_ids(&win_store, "conv-continuity-1");
+        let (hydrated, imported_links, imported_snap_events) = ingest_synced_snapshot_payload(
+            &win_store,
+            "conv-continuity-1",
+            &snapshot_text,
+            &mut win_existing_ids,
+        );
         assert!(hydrated);
         assert_eq!(imported_links, 1);
+        assert_eq!(
+            imported_snap_events, 1,
+            "compacted snapshot must recover folded conversation messages (R2B-P0-05)"
+        );
+        // Re-ingesting the same snapshot is strictly idempotent (zero duplicate events!).
+        let (_, _, replay_events) = ingest_synced_snapshot_payload(
+            &win_store,
+            "conv-continuity-1",
+            &snapshot_text,
+            &mut win_existing_ids,
+        );
+        assert_eq!(replay_events, 0);
 
         let win_board = win_store
             .room_blackboard("conv-continuity-1")

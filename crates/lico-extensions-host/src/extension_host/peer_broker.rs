@@ -5,7 +5,9 @@
 //! permissions, atomic writes, and revision CAS semantics so confined plugins
 //! never touch sibling profiles or Unix sockets outside their sandbox.
 
-use std::fs::{self, OpenOptions};
+#[cfg(unix)]
+use std::fs;
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 
 use fs2::FileExt;

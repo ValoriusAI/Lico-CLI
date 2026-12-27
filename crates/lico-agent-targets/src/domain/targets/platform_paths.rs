@@ -58,7 +58,10 @@ fn expand_home_root(value: &str, home: &Path) -> PathBuf {
 }
 
 pub(super) fn default_app_data_dir(home: &Path) -> PathBuf {
-    if let Ok(value) = env::var("APPDATA")
+    // Only honor ambient `APPDATA` when `home` is the active user's home;
+    // synthetic or caller-specified home roots must stay isolated under `home`.
+    if user_home_from_env().as_deref() == Some(home)
+        && let Ok(value) = env::var("APPDATA")
         && !value.trim().is_empty()
     {
         return PathBuf::from(value);

@@ -123,8 +123,10 @@ impl ArchiveManifest {
         ensure!(self.layout == ARCHIVE_LAYOUT, "archive_layout_unsupported");
         // A source home is provenance an import needs; an archive that does not name
         // its logical origin cannot be rebased and is refused before publication.
+        // Accept both host-absolute and cross-OS absolute source homes (POSIX `/`
+        // or Windows drive `C:\`) so macOS <-> Windows backup restore works cleanly.
         ensure!(
-            Path::new(&self.source_home).is_absolute(),
+            is_cross_os_absolute_source_home(&self.source_home),
             "archive_source_home_invalid"
         );
         // Custody is never proven by the archive itself. The owner never exports
@@ -340,6 +342,24 @@ pub(crate) fn posix_relative(relative: &Path) -> Result<String> {
     }
     ensure!(!parts.is_empty(), "data_root_path_empty");
     Ok(parts.join("/"))
+}
+
+fn is_cross_os_absolute_source_home(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if Path::new(trimmed).is_absolute() {
+        return true;
+    }
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
 }
 
 #[cfg(test)]

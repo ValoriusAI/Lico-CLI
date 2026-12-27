@@ -30,9 +30,10 @@ use lico_agent_adapter_sdk::port::{DurableIdentityRequest, ExecutionOutcome, Par
 #[cfg(test)]
 use lico_agent_adapter_sdk::replay::{FrameReplay, RecordedFrame};
 use lico_foundation::platform::process_supervisor::launch_context::McpLaunchScope;
+#[cfg(unix)]
+use lico_foundation::platform::process_supervisor::run_bounded_command_output;
 use lico_foundation::platform::process_supervisor::{
     BoundedStdinWriter, SupervisedChild, TransportFinishFailure, finish_protocol_transport,
-    run_bounded_command_output,
 };
 use lico_foundation::platform::raw_execution::{
     RawExecutionBinding, RawExecutionDirection, RawExecutionObserver, RawExecutionReader,

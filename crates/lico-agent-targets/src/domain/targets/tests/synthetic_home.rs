@@ -8,7 +8,8 @@
 
 use super::super::catalog::{target_def, target_defs};
 use super::super::scan_paths::{
-    HostRoots, agent_binary_dirs, binary_dirs, denied, probe_exists_under_home, probe_exists_with,
+    HostRoots, agent_binary_dirs, binary_dirs, denied, probe_exists_for_os_with,
+    probe_exists_under_home,
 };
 use super::test_support::temp_test_dir;
 use std::fs;
@@ -42,9 +43,13 @@ fn the_scan_admits_the_declared_codex_bundle_under_a_synthetic_home() {
     );
     // The bundle path is admitted for a discovery probe, and the probe answers
     // from the synthetic tree instead of the host.
-    assert!(probe_exists_with(&cli, &roots));
+    assert!(probe_exists_for_os_with(&cli, "macos", &roots));
     assert!(denied(&home.join("Documents/codex"), Some(home.as_path())));
-    assert!(!probe_exists_with(&home.join("Documents/codex"), &roots));
+    assert!(!probe_exists_for_os_with(
+        &home.join("Documents/codex"),
+        "macos",
+        &roots
+    ));
 
     let _ = fs::remove_dir_all(home);
 }
@@ -90,8 +95,9 @@ fn the_automatic_search_dirs_are_manifest_paths_not_the_process_path() {
     let roots = HostRoots::from_home(&home);
     let dirs = binary_dirs("macos", &roots);
     assert!(
-        dirs.iter()
-            .all(|path| path.starts_with(&home) || path.is_absolute()),
+        dirs.iter().all(|path| path.starts_with(&home)
+            || path.is_absolute()
+            || path.to_string_lossy().starts_with('/')),
         "every automatic search dir is a manifest path, never a PATH entry"
     );
     assert!(

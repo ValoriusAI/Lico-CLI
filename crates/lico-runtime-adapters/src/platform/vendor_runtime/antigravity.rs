@@ -1904,6 +1904,17 @@ fn discover_antigravity_desktop_hub() -> Option<DesktopHubConnection> {
                 continue;
             }
         }
+        #[cfg(not(unix))]
+        {
+            let Ok(raw_pid) = u32::try_from(pid) else {
+                continue;
+            };
+            if raw_pid == 0
+                || !lico_foundation::platform::process_supervisor::process_is_alive(raw_pid)
+            {
+                continue;
+            }
+        }
         let Some(port) = doc
             .get("httpPort")
             .and_then(Value::as_u64)

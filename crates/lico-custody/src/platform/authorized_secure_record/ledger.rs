@@ -30,7 +30,10 @@ pub(super) struct LedgerEntry {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(
+    not(any(test, feature = "test-support", target_os = "macos")),
+    allow(dead_code)
+)]
 pub(super) enum LedgerHead {
     Missing,
     Active {
@@ -145,7 +148,7 @@ impl LedgerEntry {
         Ok(serde_json::to_string(self)?)
     }
 
-    #[cfg(any(test, target_os = "macos"))]
+    #[cfg(any(test, feature = "test-support", target_os = "macos"))]
     pub(super) fn generation(&self) -> u64 {
         self.generation
     }
@@ -154,17 +157,17 @@ impl LedgerEntry {
         &self.entry_digest_sha256
     }
 
-    #[cfg(any(test, target_os = "macos"))]
+    #[cfg(any(test, feature = "test-support", target_os = "macos"))]
     pub(super) fn target_record_digest_sha256(&self) -> &str {
         &self.target_record_digest_sha256
     }
 
-    #[cfg(any(test, target_os = "macos"))]
+    #[cfg(any(test, feature = "test-support", target_os = "macos"))]
     pub(super) fn kind(&self) -> LedgerEntryKind {
         self.kind
     }
 
-    #[cfg(any(test, target_os = "macos"))]
+    #[cfg(any(test, feature = "test-support", target_os = "macos"))]
     pub(super) fn record_value(&self) -> Option<&VersionedSecureRecord> {
         self.record.as_ref()
     }
@@ -199,7 +202,7 @@ impl LedgerHead {
     }
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, feature = "test-support", target_os = "macos"))]
 pub(super) fn reduce(
     locator: &SecureRecordLocator,
     entries: impl IntoIterator<Item = LedgerEntry>,
