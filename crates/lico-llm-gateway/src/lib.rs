@@ -5,9 +5,11 @@ pub mod autostart;
 pub mod runner;
 pub mod service;
 
+#[cfg(unix)]
+pub use service::reconcile_gateway_session_credentials;
 pub use service::{
-    DEFAULT_PORT, reconcile_gateway_session_credentials, reload_conversation_inventory,
-    service_initialize, service_start, service_status, service_stop, service_stop_managed,
+    DEFAULT_PORT, reload_conversation_inventory, service_initialize, service_start, service_status,
+    service_stop, service_stop_managed,
 };
 
 /// Install the credential-reconciliation hook into `lico-custody` so key
