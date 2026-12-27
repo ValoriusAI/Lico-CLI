@@ -490,12 +490,88 @@ fn normalize_handoff_metadata_content(raw: &str, room_cwd: Option<&str>) -> Stri
     raw.to_owned()
 }
 
+#[derive(Default)]
+struct CanonicalEventIdentity {
+    source_event_id: Option<String>,
+    event_hash_hex: Option<String>,
+    source_epoch: Option<u64>,
+}
+
+fn extract_canonical_event_identity(ev: &ConversationEvent) -> CanonicalEventIdentity {
+    let mut out = CanonicalEventIdentity::default();
+    if let Some(corr) = ev.correlation_id.as_deref() {
+        if let Some(hash) = corr.strip_prefix("blind:") {
+            let trimmed = hash.trim();
+            if !trimmed.is_empty() {
+                out.event_hash_hex = Some(trimmed.to_owned());
+            }
+        } else if let Some(eid) = corr.strip_prefix("blind-snap:") {
+            let trimmed = eid.trim();
+            if !trimmed.is_empty() {
+                out.source_event_id = Some(trimmed.to_owned());
+            }
+        } else if let Some(eid) = corr.strip_prefix("blind-event:") {
+            let trimmed = eid.trim();
+            if !trimmed.is_empty() {
+                out.source_event_id = Some(trimmed.to_owned());
+            }
+        }
+    }
+    for part in &ev.parts {
+        if part.kind != EventPartKind::Metadata {
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_str::<Value>(&part.content) else {
+            continue;
+        };
+        let is_sync_meta = matches!(
+            parsed.get("kind").and_then(Value::as_str),
+            Some("blind-room.synced-event" | "blind-room.snapshot-event")
+        );
+        if !is_sync_meta {
+            continue;
+        }
+        if out.source_event_id.is_none()
+            && let Some(eid) = parsed
+                .get("sourceEventId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            out.source_event_id = Some(eid.to_owned());
+        }
+        if out.event_hash_hex.is_none()
+            && let Some(hash) = parsed
+                .get("eventHashHex")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            out.event_hash_hex = Some(hash.to_owned());
+        }
+        if out.source_epoch.is_none() {
+            out.source_epoch = parsed.get("sourceEpoch").and_then(Value::as_u64);
+        }
+    }
+    out
+}
+
+fn is_internal_blind_room_sync_meta(content: &str) -> bool {
+    serde_json::from_str::<Value>(content).is_ok_and(|parsed| {
+        matches!(
+            parsed.get("kind").and_then(Value::as_str),
+            Some("blind-room.synced-event" | "blind-room.snapshot-event")
+        )
+    })
+}
+
 fn serialize_event_for_blind_room(
     conversation: &Conversation,
     room_cwd: Option<&str>,
     workspace_coord: Option<&WorkspaceCoordinate>,
     ev: &ConversationEvent,
 ) -> Value {
+    let canonical = extract_canonical_event_identity(ev);
     let text = ev
         .parts
         .iter()
@@ -522,6 +598,9 @@ fn serialize_event_for_blind_room(
     let parts_json: Vec<Value> = ev
         .parts
         .iter()
+        .filter(|p| {
+            p.kind != EventPartKind::Metadata || !is_internal_blind_room_sync_meta(&p.content)
+        })
         .map(|p| {
             let content = if p.kind == EventPartKind::Metadata {
                 normalize_handoff_metadata_content(&p.content, room_cwd)
@@ -534,17 +613,26 @@ fn serialize_event_for_blind_room(
             })
         })
         .collect();
-    json!({
+    let mut payload = json!({
         "kind": BLIND_EVENT_KIND,
         "conversationId": conversation.id,
-        "eventId": ev.id,
+        "eventId": canonical.source_event_id.as_deref().unwrap_or(&ev.id),
         "sequence": ev.sequence,
         "authorMembershipId": ev.author_membership_id,
         "authorPrincipal": author_principal,
         "text": text,
         "parts": parts_json,
         "workspaceCoordinate": workspace_coord,
-    })
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(hash) = canonical.event_hash_hex {
+            obj.insert("eventHashHex".to_owned(), json!(hash));
+        }
+        if let Some(ep) = canonical.source_epoch {
+            obj.insert("sourceEpoch".to_owned(), json!(ep));
+        }
+    }
+    payload
 }
 
 fn collect_existing_conversation_event_ids(
@@ -568,13 +656,12 @@ fn collect_existing_conversation_event_ids(
             cursor = ev.sequence;
             advanced = true;
             ids.insert(ev.id.clone());
-            if let Some(corr) = ev.correlation_id.as_deref() {
-                if let Some(eid) = corr.strip_prefix("blind-snap:") {
-                    ids.insert(eid.to_owned());
-                }
-                if let Some(eid) = corr.strip_prefix("blind-event:") {
-                    ids.insert(eid.to_owned());
-                }
+            let canonical = extract_canonical_event_identity(ev);
+            if let Some(eid) = canonical.source_event_id {
+                ids.insert(eid);
+            }
+            if let Some(hash) = canonical.event_hash_hex {
+                ids.insert(format!("blind:{hash}"));
             }
         }
         if !advanced || page.events.len() < 100 {
@@ -584,7 +671,11 @@ fn collect_existing_conversation_event_ids(
     ids
 }
 
-fn build_room_snapshot_state(store: &ConversationStore, conversation_id: &str) -> Option<Value> {
+fn build_room_snapshot_state(
+    store: &ConversationStore,
+    conversation_id: &str,
+    blind_room_ctx: Option<(&Path, &str)>,
+) -> Option<Value> {
     let board = store.room_blackboard(conversation_id).ok();
     let plan_links = store
         .list_meshrix_plan_links(conversation_id)
@@ -592,10 +683,20 @@ fn build_room_snapshot_state(store: &ConversationStore, conversation_id: &str) -
     let room_cwd = store.conversation_primary_working_directory(conversation_id);
     let workspace_coord = room_cwd.as_deref().and_then(derive_workspace_coordinate);
 
-    // Include complete recoverable conversation history (`foldedEvents`) inside
-    // the compacted snapshot so `BadTower.js` delta pruning never loses messages
-    // for devices syncing after compaction (`R2B-P0-05`).
+    let epoch_info = blind_room_ctx.and_then(|(data_home, room_id_hex)| {
+        lico_network::blind_rooms::conversation_event_epochs_in(data_home, room_id_hex).ok()
+    });
+
+    // Partition recoverable conversation history by original epoch (`P0-04`):
+    // - Current-epoch events go into `foldedEvents` (sealed under the snapshot's
+    //   current-epoch key).
+    // - Prior-epoch events (`epoch < current_epoch`) are NEVER emitted in plaintext
+    //   inside `foldedEvents`; each prior epoch is sealed under its own `epoch_key`
+    //   into `foldedEpochChunks` so `includeHistory: false` peers cryptographically
+    //   cannot read pre-join messages while `includeHistory: true` seats recover 100%!
     let mut folded_events = Vec::new();
+    let mut prior_epoch_groups: std::collections::BTreeMap<u64, Vec<Value>> =
+        std::collections::BTreeMap::new();
     if let Ok(conversation) = store.get(conversation_id) {
         let mut cursor: i64 = 0;
         loop {
@@ -612,12 +713,34 @@ fn build_room_snapshot_state(store: &ConversationStore, conversation_id: &str) -
                 }
                 cursor = ev.sequence;
                 advanced = true;
-                folded_events.push(serialize_event_for_blind_room(
+                let canonical = extract_canonical_event_identity(ev);
+                let mut serialized = serialize_event_for_blind_room(
                     &conversation,
                     room_cwd.as_deref(),
                     workspace_coord.as_ref(),
                     ev,
-                ));
+                );
+                if let Some((current_epoch, ref event_epochs)) = epoch_info {
+                    let canonical_eid = canonical.source_event_id.as_deref().unwrap_or(&ev.id);
+                    let event_epoch = canonical
+                        .source_epoch
+                        .or_else(|| event_epochs.get(canonical_eid).copied())
+                        .or_else(|| event_epochs.get(&ev.id).copied())
+                        .unwrap_or(current_epoch);
+                    if let Some(obj) = serialized.as_object_mut() {
+                        obj.insert("sourceEpoch".to_owned(), json!(event_epoch));
+                    }
+                    if event_epoch < current_epoch {
+                        prior_epoch_groups
+                            .entry(event_epoch)
+                            .or_default()
+                            .push(serialized);
+                    } else {
+                        folded_events.push(serialized);
+                    }
+                } else {
+                    folded_events.push(serialized);
+                }
             }
             if !advanced || page.events.len() < 100 {
                 break;
@@ -625,10 +748,37 @@ fn build_room_snapshot_state(store: &ConversationStore, conversation_id: &str) -
         }
     }
 
+    let mut folded_epoch_chunks = Vec::new();
+    if let Some((data_home, room_id_hex)) = blind_room_ctx {
+        for (epoch, events) in prior_epoch_groups {
+            let Ok(chunk_bytes) = serde_json::to_vec(&json!({
+                "epoch": epoch,
+                "events": events,
+            })) else {
+                continue;
+            };
+            if let Ok(Some(sealed_b64)) = lico_network::blind_rooms::seal_folded_epoch_chunk_in(
+                data_home,
+                room_id_hex,
+                epoch,
+                &chunk_bytes,
+            ) {
+                folded_epoch_chunks.push(json!({
+                    "epoch": epoch,
+                    "sealedB64": sealed_b64,
+                }));
+            }
+        }
+    }
+
     let has_board = board
         .as_ref()
         .is_some_and(|b| b.revision > 0 || !b.content.trim().is_empty() || !b.sections.is_empty());
-    if !has_board && plan_links.is_empty() && workspace_coord.is_none() && folded_events.is_empty()
+    if !has_board
+        && plan_links.is_empty()
+        && workspace_coord.is_none()
+        && folded_events.is_empty()
+        && folded_epoch_chunks.is_empty()
     {
         return None;
     }
@@ -641,7 +791,7 @@ fn build_room_snapshot_state(store: &ConversationStore, conversation_id: &str) -
         ),
         None => (0, String::new(), json!([])),
     };
-    Some(json!({
+    let mut snapshot = json!({
         "kind": BLIND_SNAPSHOT_KIND,
         "conversationId": conversation_id,
         "revision": revision,
@@ -650,7 +800,13 @@ fn build_room_snapshot_state(store: &ConversationStore, conversation_id: &str) -
         "meshrixPlanLinks": plan_links,
         "workspaceCoordinate": workspace_coord,
         "foldedEvents": folded_events,
-    }))
+    });
+    if !folded_epoch_chunks.is_empty()
+        && let Some(obj) = snapshot.as_object_mut()
+    {
+        obj.insert("foldedEpochChunks".to_owned(), json!(folded_epoch_chunks));
+    }
+    Some(snapshot)
 }
 
 fn resolve_synced_author_membership(
@@ -764,11 +920,140 @@ fn ingest_synced_meshrix_plan_links(
     imported
 }
 
+fn hydrate_single_folded_event(
+    store: &ConversationStore,
+    conversation_id: &str,
+    ev_payload: &Value,
+    fallback_epoch: Option<u64>,
+    existing_event_ids: &mut std::collections::BTreeSet<String>,
+) -> bool {
+    let event_id = ev_payload
+        .get("eventId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let event_hash = ev_payload
+        .get("eventHashHex")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let source_epoch = ev_payload
+        .get("sourceEpoch")
+        .and_then(Value::as_u64)
+        .or(fallback_epoch);
+
+    if let Some(eid) = event_id
+        && existing_event_ids.contains(eid)
+    {
+        return false;
+    }
+    let blind_corr = event_hash.map(|h| format!("blind:{h}"));
+    if let Some(ref c) = blind_corr
+        && (existing_event_ids.contains(c)
+            || store
+                .has_event_with_correlation(conversation_id, c)
+                .unwrap_or(false))
+    {
+        if let Some(eid) = event_id {
+            existing_event_ids.insert(eid.to_owned());
+        }
+        existing_event_ids.insert(c.clone());
+        return false;
+    }
+    let snap_corr = event_id.map(|eid| format!("blind-snap:{eid}"));
+    if let Some(ref c) = snap_corr
+        && store
+            .has_event_with_correlation(conversation_id, c)
+            .unwrap_or(false)
+    {
+        if let Some(eid) = event_id {
+            existing_event_ids.insert(eid.to_owned());
+        }
+        return false;
+    }
+
+    let corr = blind_corr.clone().or(snap_corr);
+    let author_membership_id = resolve_synced_author_membership(store, conversation_id, ev_payload);
+    let mut parts: Vec<NewEventPart> = Vec::new();
+    if let Some(raw_parts) = ev_payload.get("parts").and_then(Value::as_array)
+        && !raw_parts.is_empty()
+    {
+        for part in raw_parts {
+            let content = part
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let kind =
+                parse_event_part_kind(part.get("kind").and_then(Value::as_str).unwrap_or("text"));
+            if kind == EventPartKind::Metadata && is_internal_blind_room_sync_meta(&content) {
+                continue;
+            }
+            parts.push(NewEventPart {
+                id: String::new(),
+                kind,
+                content,
+            });
+        }
+    } else if let Some(text) = ev_payload.get("text").and_then(Value::as_str) {
+        parts.push(NewEventPart {
+            id: String::new(),
+            kind: EventPartKind::Text,
+            content: text.to_owned(),
+        });
+    } else {
+        return false;
+    }
+    let mut meta = json!({
+        "kind": "blind-room.snapshot-event",
+    });
+    if let Some(obj) = meta.as_object_mut() {
+        if let Some(eid) = event_id {
+            obj.insert("sourceEventId".to_owned(), json!(eid));
+        }
+        if let Some(hash) = event_hash {
+            obj.insert("eventHashHex".to_owned(), json!(hash));
+        }
+        if let Some(ep) = source_epoch {
+            obj.insert("sourceEpoch".to_owned(), json!(ep));
+        }
+    }
+    parts.push(NewEventPart {
+        id: String::new(),
+        kind: EventPartKind::Metadata,
+        content: meta.to_string(),
+    });
+    if store
+        .append_event(
+            conversation_id,
+            author_membership_id.as_deref(),
+            EventKind::Message,
+            &parts,
+            Some("blind-room.snapshot"),
+            corr.as_deref(),
+            true,
+        )
+        .is_ok()
+    {
+        if let Some(eid) = event_id {
+            existing_event_ids.insert(eid.to_owned());
+        }
+        if let Some(c) = blind_corr {
+            existing_event_ids.insert(c);
+        }
+        true
+    } else {
+        false
+    }
+}
+
 fn ingest_synced_snapshot_payload(
     store: &ConversationStore,
     conversation_id: &str,
     raw_plaintext: &str,
     existing_event_ids: &mut std::collections::BTreeSet<String>,
+    blind_room_ctx: Option<(&Path, &str)>,
+    snapshot_epoch: Option<u64>,
 ) -> (bool, usize, usize) {
     let Ok(parsed) = serde_json::from_str::<Value>(raw_plaintext) else {
         return (false, 0, 0);
@@ -829,76 +1114,56 @@ fn ingest_synced_snapshot_payload(
 
     // Hydrate folded conversation events from the snapshot so devices syncing
     // after `BadTower.js` compaction pruning recover complete conversation
-    // history without duplicates (`R2B-P0-05`).
+    // history without duplicates (`R2B-P0-05`, `P0-04`). Prior-epoch chunks in
+    // `foldedEpochChunks` are opened strictly when this seat holds that epoch's
+    // key (`includeHistory: true`), skipping undisclosed epochs cleanly.
     let mut imported_events = 0_usize;
+    if let Some((data_home, room_id_hex)) = blind_room_ctx
+        && let Some(chunks) = parsed.get("foldedEpochChunks").and_then(Value::as_array)
+    {
+        for chunk in chunks {
+            let Some(chunk_epoch) = chunk.get("epoch").and_then(Value::as_u64) else {
+                continue;
+            };
+            let Some(sealed_b64) = chunk.get("sealedB64").and_then(Value::as_str) else {
+                continue;
+            };
+            let Ok(Some(plaintext_bytes)) = lico_network::blind_rooms::open_folded_epoch_chunk_in(
+                data_home,
+                room_id_hex,
+                chunk_epoch,
+                sealed_b64,
+            ) else {
+                continue;
+            };
+            let Ok(chunk_val) = serde_json::from_slice::<Value>(&plaintext_bytes) else {
+                continue;
+            };
+            if let Some(chunk_events) = chunk_val.get("events").and_then(Value::as_array) {
+                for ev_payload in chunk_events {
+                    if hydrate_single_folded_event(
+                        store,
+                        conversation_id,
+                        ev_payload,
+                        Some(chunk_epoch),
+                        existing_event_ids,
+                    ) {
+                        imported_events += 1;
+                        hydrated_any = true;
+                    }
+                }
+            }
+        }
+    }
     if let Some(folded) = parsed.get("foldedEvents").and_then(Value::as_array) {
         for ev_payload in folded {
-            let event_id = ev_payload
-                .get("eventId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if let Some(eid) = event_id
-                && existing_event_ids.contains(eid)
-            {
-                continue;
-            }
-            let corr = event_id.map(|eid| format!("blind-snap:{eid}"));
-            if let Some(ref c) = corr
-                && store
-                    .has_event_with_correlation(conversation_id, c)
-                    .unwrap_or(false)
-            {
-                if let Some(eid) = event_id {
-                    existing_event_ids.insert(eid.to_owned());
-                }
-                continue;
-            }
-            let author_membership_id =
-                resolve_synced_author_membership(store, conversation_id, ev_payload);
-            let mut parts: Vec<NewEventPart> = Vec::new();
-            if let Some(raw_parts) = ev_payload.get("parts").and_then(Value::as_array)
-                && !raw_parts.is_empty()
-            {
-                for part in raw_parts {
-                    let kind = parse_event_part_kind(
-                        part.get("kind").and_then(Value::as_str).unwrap_or("text"),
-                    );
-                    let content = part
-                        .get("content")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    parts.push(NewEventPart {
-                        id: String::new(),
-                        kind,
-                        content,
-                    });
-                }
-            } else if let Some(text) = ev_payload.get("text").and_then(Value::as_str) {
-                parts.push(NewEventPart {
-                    id: String::new(),
-                    kind: EventPartKind::Text,
-                    content: text.to_owned(),
-                });
-            } else {
-                continue;
-            }
-            if store
-                .append_event(
-                    conversation_id,
-                    author_membership_id.as_deref(),
-                    EventKind::Message,
-                    &parts,
-                    Some("blind-room.snapshot"),
-                    corr.as_deref(),
-                    true,
-                )
-                .is_ok()
-            {
-                if let Some(eid) = event_id {
-                    existing_event_ids.insert(eid.to_owned());
-                }
+            if hydrate_single_folded_event(
+                store,
+                conversation_id,
+                ev_payload,
+                snapshot_epoch,
+                existing_event_ids,
+            ) {
                 imported_events += 1;
                 hydrated_any = true;
             }
@@ -1054,7 +1319,9 @@ pub(super) fn promote_room_to_blind(
     }
 
     // Compact Blackboard + attached Meshrix cloud plan links + workspaceCoordinate!
-    if let Some(snapshot_state) = build_room_snapshot_state(store, conversation_id) {
+    if let Some(snapshot_state) =
+        build_room_snapshot_state(store, conversation_id, Some((&data_home, &room_id_hex)))
+    {
         let compacted = lico_network::blind_rooms::compact_snapshot_in(
             &data_home,
             &json!({
@@ -1154,9 +1421,11 @@ pub(super) fn sync_room_blind(
         let workspace_coord = room_cwd.as_deref().and_then(derive_workspace_coordinate);
         // Track exported local events by `eventId` rather than conflating local
         // SQLite `ev.sequence` with station `deliverySequence` (`R2B-P1-09`).
+        // Exclude offline-only local records (`synced_only = true`).
         let mut already_exported_ids = lico_network::blind_rooms::known_conversation_event_ids_in(
             &data_home,
             &binding.room_id_hex,
+            true,
         )
         .unwrap_or_default();
         let mut cursor_seq: i64 = 0;
@@ -1176,11 +1445,11 @@ pub(super) fn sync_room_blind(
                 advanced = true;
                 // Skip events originally imported from blind-room sync or snapshot,
                 // or already exported into this blind room.
-                if ev
-                    .correlation_id
-                    .as_deref()
-                    .is_some_and(|c| c.starts_with("blind:") || c.starts_with("blind-snap:"))
-                    || already_exported_ids.contains(&ev.id)
+                if ev.correlation_id.as_deref().is_some_and(|c| {
+                    c.starts_with("blind:")
+                        || c.starts_with("blind-snap:")
+                        || c.starts_with("blind-event:")
+                }) || already_exported_ids.contains(&ev.id)
                 {
                     continue;
                 }
@@ -1214,7 +1483,11 @@ pub(super) fn sync_room_blind(
             }
         }
         if pushed_events > 0
-            && let Some(snapshot_state) = build_room_snapshot_state(store, conversation_id)
+            && let Some(snapshot_state) = build_room_snapshot_state(
+                store,
+                conversation_id,
+                Some((&data_home, &binding.room_id_hex)),
+            )
             && lico_network::blind_rooms::compact_snapshot_in(
                 &data_home,
                 &json!({
@@ -1242,18 +1515,21 @@ pub(super) fn sync_room_blind(
     let mut existing_event_ids = collect_existing_conversation_event_ids(store, conversation_id);
 
     // 1. Hydrate synced snapshots (Blackboard + Meshrix cloud `planId` links +
-    //    folded conversation events!) (`WIN-P0-07`, `R2B-P0-05`).
+    //    epoch-isolated folded conversation events!) (`WIN-P0-07`, `R2B-P0-05`, `P0-04`).
     if let Some(snapshots) = synced["syncedSnapshots"].as_array() {
         for snap in snapshots {
             if snap["undisclosed"].as_bool() == Some(true) || snap["plaintext"].is_null() {
                 continue;
             }
             let raw_plaintext = snap["plaintext"].as_str().unwrap_or_default();
+            let snap_epoch = snap["epoch"].as_u64();
             let (hydrated, links_count, snap_events_count) = ingest_synced_snapshot_payload(
                 store,
                 conversation_id,
                 raw_plaintext,
                 &mut existing_event_ids,
+                Some((&data_home, &binding.room_id_hex)),
+                snap_epoch,
             );
             if hydrated {
                 imported_snapshots += 1;
@@ -1298,18 +1574,30 @@ pub(super) fn sync_room_blind(
             }
 
             let corr = format!("blind:{hash}");
-            if store.has_event_with_correlation(conversation_id, &corr)? {
-                continue;
-            }
-            if let Some(eid) = parsed_payload
-                .as_ref()
-                .and_then(|p| p.get("eventId").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && existing_event_ids.contains(eid)
+            if existing_event_ids.contains(&corr)
+                || store.has_event_with_correlation(conversation_id, &corr)?
             {
                 continue;
             }
+            let source_event_id = parsed_payload
+                .as_ref()
+                .and_then(|p| p.get("eventId").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(eid) = source_event_id
+                && (existing_event_ids.contains(eid)
+                    || store
+                        .has_event_with_correlation(conversation_id, &format!("blind-snap:{eid}"))
+                        .unwrap_or(false))
+            {
+                existing_event_ids.insert(corr);
+                continue;
+            }
+            let source_epoch = ev["epoch"].as_u64().or_else(|| {
+                parsed_payload
+                    .as_ref()
+                    .and_then(|p| p.get("sourceEpoch").and_then(Value::as_u64))
+            });
 
             let author_membership_id = parsed_payload
                 .as_ref()
@@ -1348,16 +1636,24 @@ pub(super) fn sync_room_blind(
                     content: display_text,
                 });
             }
+            let mut sync_meta = json!({
+                "kind": "blind-room.synced-event",
+                "roomId": binding.room_id_hex,
+                "eventHashHex": hash,
+                "deliverySequence": delivery_seq,
+            });
+            if let Some(obj) = sync_meta.as_object_mut() {
+                if let Some(eid) = source_event_id {
+                    obj.insert("sourceEventId".to_owned(), json!(eid));
+                }
+                if let Some(ep) = source_epoch {
+                    obj.insert("sourceEpoch".to_owned(), json!(ep));
+                }
+            }
             parts.push(NewEventPart {
                 id: String::new(),
                 kind: EventPartKind::Metadata,
-                content: json!({
-                    "kind": "blind-room.synced-event",
-                    "roomId": binding.room_id_hex,
-                    "eventHashHex": hash,
-                    "deliverySequence": delivery_seq,
-                })
-                .to_string(),
+                content: sync_meta.to_string(),
             });
 
             let _ = store.append_event(
@@ -1369,12 +1665,8 @@ pub(super) fn sync_room_blind(
                 Some(&corr),
                 true,
             )?;
-            if let Some(eid) = parsed_payload
-                .as_ref()
-                .and_then(|p| p.get("eventId").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+            existing_event_ids.insert(corr);
+            if let Some(eid) = source_event_id {
                 existing_event_ids.insert(eid.to_owned());
             }
             imported_events += 1;
@@ -1994,7 +2286,7 @@ mod tests {
             json!("crates/lico-network/src/blind_rooms.rs")
         );
 
-        let snapshot_val = build_room_snapshot_state(&mac_store, "conv-continuity-1")
+        let snapshot_val = build_room_snapshot_state(&mac_store, "conv-continuity-1", None)
             .expect("snapshot state present");
         let snapshot_text = snapshot_val.to_string();
 
@@ -2017,6 +2309,8 @@ mod tests {
             "conv-continuity-1",
             &snapshot_text,
             &mut win_existing_ids,
+            None,
+            None,
         );
         assert!(hydrated);
         assert_eq!(imported_links, 1);
@@ -2030,6 +2324,8 @@ mod tests {
             "conv-continuity-1",
             &snapshot_text,
             &mut win_existing_ids,
+            None,
+            None,
         );
         assert_eq!(replay_events, 0);
 
@@ -2061,5 +2357,271 @@ mod tests {
         let resolved_author =
             resolve_synced_author_membership(&win_store, "conv-continuity-1", &serialized_ev);
         assert!(resolved_author.is_some());
+    }
+
+    #[test]
+    fn blind_room_folded_snapshot_isolates_prior_epoch_and_dedups_across_live_and_snapshot() {
+        let owner_tmp = tempfile::tempdir().expect("owner tmp");
+        let no_hist_tmp = tempfile::tempdir().expect("no_hist tmp");
+        let with_hist_tmp = tempfile::tempdir().expect("with_hist tmp");
+
+        let owner_home = owner_tmp.path().to_path_buf();
+        let no_hist_home = no_hist_tmp.path().to_path_buf();
+        let with_hist_home = with_hist_tmp.path().to_path_buf();
+
+        let owner_store = ConversationStore::open(&owner_home).expect("open owner store");
+        let no_hist_store = ConversationStore::open(&no_hist_home).expect("open no_hist store");
+        let with_hist_store =
+            ConversationStore::open(&with_hist_home).expect("open with_hist store");
+
+        let conv_id = "conv-p004-isolation";
+        let owner = Principal {
+            id: "human:owner".to_owned(),
+            kind: PrincipalKind::Human,
+            display_name: "Owner".to_owned(),
+            agent_id: None,
+            created_at_unix_ms: 0,
+        };
+        let conv = owner_store
+            .create_group_with_id(conv_id, "P0-04 Room", owner)
+            .expect("create owner conv");
+        let owner_mid = conv.memberships[0].id.clone();
+
+        // Append Epoch 0 secret message and promote offline to a blind room.
+        let ev0 = owner_store
+            .append_event(
+                conv_id,
+                Some(&owner_mid),
+                EventKind::Message,
+                &[NewEventPart {
+                    id: String::new(),
+                    kind: EventPartKind::Text,
+                    content: "SECRET_EPOCH_0_MSG".to_owned(),
+                }],
+                None,
+                None,
+                true,
+            )
+            .expect("append ev0");
+
+        let mut promote_obj = Map::new();
+        promote_obj.insert("conversationId".to_owned(), json!(conv_id));
+        promote_obj.insert(
+            "stationUrl".to_owned(),
+            json!("https://station.example.test"),
+        );
+        promote_obj.insert("offline".to_owned(), json!(true));
+        let promoted = promote_room_to_blind(&owner_store, &promote_obj).expect("promote room");
+        let room_id = promoted["binding"]["roomIdHex"]
+            .as_str()
+            .expect("roomIdHex")
+            .to_owned();
+
+        // Invite peer A with includeHistory: false (rotates to Epoch 1).
+        let mut inv_no_hist = Map::new();
+        inv_no_hist.insert("conversationId".to_owned(), json!(conv_id));
+        inv_no_hist.insert("includeHistory".to_owned(), json!(false));
+        inv_no_hist.insert("offline".to_owned(), json!(true));
+        let inv_no_hist_res = invite_room_peer(&owner_store, &inv_no_hist).expect("invite no_hist");
+        let token_no_hist = inv_no_hist_res["inviteToken"]
+            .as_str()
+            .expect("token")
+            .to_owned();
+
+        // Invite peer B with includeHistory: true (rotates to Epoch 2).
+        let mut inv_with_hist = Map::new();
+        inv_with_hist.insert("conversationId".to_owned(), json!(conv_id));
+        inv_with_hist.insert("includeHistory".to_owned(), json!(true));
+        inv_with_hist.insert("offline".to_owned(), json!(true));
+        let inv_with_hist_res =
+            invite_room_peer(&owner_store, &inv_with_hist).expect("invite with_hist");
+        let token_with_hist = inv_with_hist_res["inviteToken"]
+            .as_str()
+            .expect("token")
+            .to_owned();
+
+        // Join both peers locally (offline).
+        let mut join_a = Map::new();
+        join_a.insert("inviteToken".to_owned(), json!(token_no_hist));
+        join_a.insert("principal".to_owned(), json!("human:peer-no-hist"));
+        join_a.insert("offline".to_owned(), json!(true));
+        join_room_peer(&no_hist_store, &join_a).expect("join no_hist peer");
+
+        let mut join_b = Map::new();
+        join_b.insert("inviteToken".to_owned(), json!(token_with_hist));
+        join_b.insert("principal".to_owned(), json!("human:peer-with-hist"));
+        join_b.insert("offline".to_owned(), json!(true));
+        join_room_peer(&with_hist_store, &join_b).expect("join with_hist peer");
+
+        // Append Epoch 2 message and record it in owner's blind room (offline).
+        let ev2 = owner_store
+            .append_event(
+                conv_id,
+                Some(&owner_mid),
+                EventKind::Message,
+                &[NewEventPart {
+                    id: String::new(),
+                    kind: EventPartKind::Text,
+                    content: "PUBLIC_EPOCH_2_MSG".to_owned(),
+                }],
+                None,
+                None,
+                true,
+            )
+            .expect("append ev2");
+        let ev2_payload = serialize_event_for_blind_room(&conv, None, None, &ev2);
+        let ev2_appended = lico_network::blind_rooms::append_event_in(
+            &owner_home,
+            &json!({
+                "roomId": room_id,
+                "payload": ev2_payload,
+                "offline": true,
+            }),
+        )
+        .expect("append ev2 to blind room");
+        let ev2_hash = ev2_appended["eventHashHex"]
+            .as_str()
+            .expect("eventHashHex")
+            .to_owned();
+
+        // Build snapshot state at Epoch 2 with blind-room epoch partitioning.
+        let snapshot_val =
+            build_room_snapshot_state(&owner_store, conv_id, Some((&owner_home, &room_id)))
+                .expect("snapshot state");
+        let snapshot_text = snapshot_val.to_string();
+
+        // Raw Epoch-2 snapshot JSON MUST NOT leak pre-join Epoch-0 plaintext!
+        assert!(
+            !snapshot_text.contains("SECRET_EPOCH_0_MSG"),
+            "Epoch-2 snapshot plaintext must not contain Epoch-0 messages"
+        );
+        assert!(snapshot_text.contains("PUBLIC_EPOCH_2_MSG"));
+        assert!(
+            snapshot_val["foldedEpochChunks"]
+                .as_array()
+                .is_some_and(|chunks| chunks.iter().any(|c| c["epoch"].as_u64() == Some(0))),
+            "Epoch-0 messages must be sealed in foldedEpochChunks"
+        );
+
+        // 1. Peer A (`includeHistory: false`) hydrates snapshot: sees ONLY Epoch-2.
+        let mut peer_a_ids = collect_existing_conversation_event_ids(&no_hist_store, conv_id);
+        let (_, _, a_imported) = ingest_synced_snapshot_payload(
+            &no_hist_store,
+            conv_id,
+            &snapshot_text,
+            &mut peer_a_ids,
+            Some((&no_hist_home, &room_id)),
+            Some(2),
+        );
+        assert_eq!(a_imported, 1);
+        let a_events = no_hist_store
+            .page_events(conv_id, Some(0), 100)
+            .expect("peer a events")
+            .events;
+        let a_texts: Vec<&str> = a_events
+            .iter()
+            .filter_map(|e| e.parts.first().map(|p| p.content.as_str()))
+            .collect();
+        assert!(
+            a_texts.contains(&"PUBLIC_EPOCH_2_MSG"),
+            "peer A must receive Epoch-2 message, got {a_texts:?}"
+        );
+        assert!(
+            !a_texts.contains(&"SECRET_EPOCH_0_MSG"),
+            "includeHistory: false peer A must NEVER receive Epoch-0 message, got {a_texts:?}"
+        );
+
+        // 2. Peer B (`includeHistory: true`): live-import ev2 first using `blind:{hash}`
+        //    (storing canonical `sourceEventId` + `eventHashHex`), then hydrate snapshot!
+        let corr_live = format!("blind:{ev2_hash}");
+        with_hist_store
+            .append_event(
+                conv_id,
+                None,
+                EventKind::Message,
+                &[
+                    NewEventPart {
+                        id: String::new(),
+                        kind: EventPartKind::Text,
+                        content: "PUBLIC_EPOCH_2_MSG".to_owned(),
+                    },
+                    NewEventPart {
+                        id: String::new(),
+                        kind: EventPartKind::Metadata,
+                        content: json!({
+                            "kind": "blind-room.synced-event",
+                            "roomId": room_id,
+                            "eventHashHex": ev2_hash,
+                            "sourceEventId": ev2.id,
+                            "sourceEpoch": 2,
+                        })
+                        .to_string(),
+                    },
+                ],
+                Some("blind-room.sync"),
+                Some(&corr_live),
+                true,
+            )
+            .expect("live import ev2");
+
+        let mut peer_b_ids = collect_existing_conversation_event_ids(&with_hist_store, conv_id);
+        let (_, _, b_imported) = ingest_synced_snapshot_payload(
+            &with_hist_store,
+            conv_id,
+            &snapshot_text,
+            &mut peer_b_ids,
+            Some((&with_hist_home, &room_id)),
+            Some(2),
+        );
+        assert_eq!(
+            b_imported, 1,
+            "must recover Epoch-0 from foldedEpochChunks while deduplicating live-imported ev2"
+        );
+        let b_events = with_hist_store
+            .page_events(conv_id, Some(0), 100)
+            .expect("peer b events")
+            .events;
+        let b_texts: Vec<&str> = b_events
+            .iter()
+            .filter_map(|e| e.parts.first().map(|p| p.content.as_str()))
+            .collect();
+        assert_eq!(
+            b_texts
+                .iter()
+                .filter(|&&t| t == "PUBLIC_EPOCH_2_MSG")
+                .count(),
+            1,
+            "zero duplicate Epoch-2 messages across live + snapshot, got {b_texts:?}"
+        );
+        assert_eq!(
+            b_texts
+                .iter()
+                .filter(|&&t| t == "SECRET_EPOCH_0_MSG")
+                .count(),
+            1,
+            "includeHistory: true peer B must recover Epoch-0 exactly once, got {b_texts:?}"
+        );
+
+        // Cold-start replay must import 0 events.
+        let mut peer_b_cold_ids =
+            collect_existing_conversation_event_ids(&with_hist_store, conv_id);
+        let (_, _, b_replay) = ingest_synced_snapshot_payload(
+            &with_hist_store,
+            conv_id,
+            &snapshot_text,
+            &mut peer_b_cold_ids,
+            Some((&with_hist_home, &room_id)),
+            Some(2),
+        );
+        assert_eq!(b_replay, 0);
+
+        // Re-serializing Peer B's hydrated Epoch-0 event preserves canonical `eventId` & `sourceEpoch: 0`.
+        let b_ev0 = b_events
+            .iter()
+            .find(|e| e.parts[0].content == "SECRET_EPOCH_0_MSG")
+            .expect("peer b ev0");
+        let reserialized = serialize_event_for_blind_room(&conv, None, None, b_ev0);
+        assert_eq!(reserialized["eventId"], json!(ev0.id));
+        assert_eq!(reserialized["sourceEpoch"], json!(0));
     }
 }
