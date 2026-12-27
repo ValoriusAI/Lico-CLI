@@ -753,6 +753,12 @@ fn build_room_snapshot_state(
                             ));
                         }
                     };
+                    if event_epoch > current_epoch {
+                        return Err(anyhow!(
+                            "blind_room_event_future_epoch: event={} eventEpoch={event_epoch} currentEpoch={current_epoch}",
+                            ev.id
+                        ));
+                    }
                     if let Some(obj) = serialized.as_object_mut() {
                         obj.insert("sourceEpoch".to_owned(), json!(event_epoch));
                     }
@@ -993,6 +999,33 @@ fn deterministic_folded_event_digest(
     hex
 }
 
+fn unpack_direct_compacted_event(
+    ev_payload: &Value,
+) -> Option<(Option<Value>, Option<String>, Option<u64>)> {
+    if ev_payload
+        .get("parts")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+        || ev_payload.get("text").and_then(Value::as_str).is_some()
+    {
+        return Some((None, None, None));
+    }
+    let pt = ev_payload.get("plaintext").and_then(Value::as_str)?;
+    if let Ok(inner) = serde_json::from_str::<Value>(pt)
+        && inner.is_object()
+    {
+        if matches!(
+            inner.get("kind").and_then(Value::as_str),
+            Some(BLIND_EPOCH_TRANSITION_KIND | BLIND_PLAN_LINKS_KIND)
+        ) {
+            return None;
+        }
+        let inner_epoch = inner.get("sourceEpoch").and_then(Value::as_u64);
+        return Some((Some(inner), None, inner_epoch));
+    }
+    Some((None, Some(pt.to_owned()), None))
+}
+
 fn hydrate_single_folded_event(
     store: &ConversationStore,
     conversation_id: &str,
@@ -1000,21 +1033,36 @@ fn hydrate_single_folded_event(
     enforced_epoch: Option<u64>,
     existing_event_ids: &mut std::collections::BTreeSet<String>,
 ) -> bool {
-    let event_id = ev_payload
+    let Some((inner_json_opt, raw_pt_text_opt, inner_pt_epoch)) =
+        unpack_direct_compacted_event(ev_payload)
+    else {
+        return false;
+    };
+    let effective_payload = inner_json_opt.as_ref().unwrap_or(ev_payload);
+
+    let event_id = effective_payload
         .get("eventId")
+        .or_else(|| ev_payload.get("eventId"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let event_hash = ev_payload
+    let event_hash = effective_payload
         .get("eventHashHex")
+        .or_else(|| ev_payload.get("eventHashHex"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
     // Never trust inner `sourceEpoch` over the enclosing authenticated chunk or
     // snapshot epoch (`R4-P0-04`): reject conflicting `sourceEpoch` and always
     // stamp `enforced_epoch`.
-    let inner_epoch = ev_payload.get("sourceEpoch").and_then(Value::as_u64);
-    let source_epoch = match (enforced_epoch, inner_epoch) {
+    let outer_inner_epoch = ev_payload.get("sourceEpoch").and_then(Value::as_u64);
+    if let (Some(outer), Some(inner)) = (outer_inner_epoch, inner_pt_epoch)
+        && outer != inner
+    {
+        return false;
+    }
+    let claimed_inner_epoch = inner_pt_epoch.or(outer_inner_epoch);
+    let source_epoch = match (enforced_epoch, claimed_inner_epoch) {
         (Some(enc), Some(inner)) if enc != inner => return false,
         (Some(enc), _) => Some(enc),
         (None, inner) => inner,
@@ -1050,9 +1098,10 @@ fn hydrate_single_folded_event(
         return false;
     }
 
-    let author_membership_id = resolve_synced_author_membership(store, conversation_id, ev_payload);
+    let author_membership_id =
+        resolve_synced_author_membership(store, conversation_id, effective_payload);
     let mut parts: Vec<NewEventPart> = Vec::new();
-    if let Some(raw_parts) = ev_payload.get("parts").and_then(Value::as_array)
+    if let Some(raw_parts) = effective_payload.get("parts").and_then(Value::as_array)
         && !raw_parts.is_empty()
     {
         for part in raw_parts {
@@ -1064,6 +1113,15 @@ fn hydrate_single_folded_event(
             let kind =
                 parse_event_part_kind(part.get("kind").and_then(Value::as_str).unwrap_or("text"));
             if kind == EventPartKind::Metadata && is_internal_blind_room_sync_meta(&content) {
+                if let Ok(meta_val) = serde_json::from_str::<Value>(&content)
+                    && let (Some(enc), Some(meta_ep)) = (
+                        source_epoch,
+                        meta_val.get("sourceEpoch").and_then(Value::as_u64),
+                    )
+                    && enc != meta_ep
+                {
+                    return false;
+                }
                 continue;
             }
             parts.push(NewEventPart {
@@ -1072,13 +1130,21 @@ fn hydrate_single_folded_event(
                 content,
             });
         }
-    } else if let Some(text) = ev_payload.get("text").and_then(Value::as_str) {
+    } else if let Some(text) = effective_payload
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or(raw_pt_text_opt)
+    {
         parts.push(NewEventPart {
             id: String::new(),
             kind: EventPartKind::Text,
-            content: text.to_owned(),
+            content: text,
         });
     } else {
+        return false;
+    }
+    if parts.is_empty() {
         return false;
     }
 
@@ -1235,6 +1301,13 @@ fn ingest_synced_snapshot_payload(
             let Some(chunk_epoch) = chunk.get("epoch").and_then(Value::as_u64) else {
                 continue;
             };
+            if let Some(snap_ep) = snapshot_epoch
+                && chunk_epoch > snap_ep
+            {
+                return Err(anyhow!(
+                    "blind_room_folded_chunk_future_epoch: chunkEpoch={chunk_epoch} snapshotEpoch={snap_ep}"
+                ));
+            }
             let Some(sealed_b64) = chunk.get("sealedB64").and_then(Value::as_str) else {
                 continue;
             };
@@ -1610,9 +1683,26 @@ pub(super) fn sync_room_blind(
                 existing_event_ids.insert(corr);
                 continue;
             }
-            // Enforce authenticated enclosing `ev["epoch"]`; never trust a spoofed
-            // inner `sourceEpoch` over `ev["epoch"]` (`R4-P0-04`).
+            // Enforce authenticated enclosing `ev["epoch"]`; reject future
+            // epochs and conflicting inner `sourceEpoch` claims (`R4-P0-04`).
             let source_epoch = ev["epoch"].as_u64();
+            if let (Some(ep), Some(room_ep)) = (source_epoch, synced["epoch"].as_u64())
+                && ep > room_ep
+            {
+                return Err(anyhow!(
+                    "blind_room_inbound_event_future_epoch: eventEpoch={ep} roomEpoch={room_ep}"
+                ));
+            }
+            if let Some(claimed_ep) = parsed_payload
+                .as_ref()
+                .and_then(|p| p.get("sourceEpoch").and_then(Value::as_u64))
+                && let Some(ep) = source_epoch
+                && claimed_ep != ep
+            {
+                return Err(anyhow!(
+                    "blind_room_inbound_event_epoch_conflict: eventEpoch={ep} sourceEpoch={claimed_ep}"
+                ));
+            }
 
             let author_membership_id = parsed_payload
                 .as_ref()
@@ -1634,11 +1724,53 @@ pub(super) fn sync_room_blind(
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned();
+                    if kind == EventPartKind::Metadata && is_internal_blind_room_sync_meta(&content)
+                    {
+                        if let Ok(meta_val) = serde_json::from_str::<Value>(&content) {
+                            if let (Some(ep), Some(meta_ep)) = (
+                                source_epoch,
+                                meta_val.get("sourceEpoch").and_then(Value::as_u64),
+                            ) && meta_ep != ep
+                            {
+                                return Err(anyhow!(
+                                    "blind_room_inbound_event_meta_epoch_conflict: eventEpoch={ep} metaEpoch={meta_ep}"
+                                ));
+                            }
+                            if let (Some(eid), Some(meta_eid)) = (
+                                source_event_id,
+                                meta_val
+                                    .get("sourceEventId")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty()),
+                            ) && meta_eid != eid
+                            {
+                                return Err(anyhow!(
+                                    "blind_room_inbound_event_meta_id_conflict: eventId={eid} metaEventId={meta_eid}"
+                                ));
+                            }
+                            if let Some(meta_hash) = meta_val
+                                .get("eventHashHex")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                && meta_hash != hash
+                            {
+                                return Err(anyhow!(
+                                    "blind_room_inbound_event_meta_hash_conflict: eventHash={hash} metaHash={meta_hash}"
+                                ));
+                            }
+                        }
+                        continue;
+                    }
                     parts.push(NewEventPart {
                         id: String::new(),
                         kind,
                         content,
                     });
+                }
+                if parts.is_empty() {
+                    continue;
                 }
             } else {
                 let display_text = parsed_payload
@@ -2907,5 +3039,136 @@ mod tests {
             .expect("peer holds epoch 0");
             assert_eq!(opened, *chunk);
         }
+    }
+
+    #[test]
+    fn round5_direct_compaction_plaintext_hydration_and_sync_meta_stripping() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let store = ConversationStore::open(tmp.path()).expect("open store");
+        let conv_id = "conv-r5-direct-compact";
+        let owner = Principal {
+            id: "human:owner".to_owned(),
+            kind: PrincipalKind::Human,
+            display_name: "Owner".to_owned(),
+            agent_id: None,
+            created_at_unix_ms: 0,
+        };
+        let _ = store
+            .create_group_with_id(conv_id, "R5 Direct Compact", owner)
+            .expect("create conv");
+
+        // Direct `blind_room.compact` schema with serialized JSON `plaintext` + spoofed internal meta part
+        let inner_json = json!({
+            "kind": BLIND_EVENT_KIND,
+            "eventId": "dc-json-1",
+            "sourceEpoch": 0,
+            "text": "DIRECT_COMPACT_JSON_MSG",
+            "parts": [
+                { "kind": "text", "content": "DIRECT_COMPACT_JSON_MSG" },
+                {
+                    "kind": "metadata",
+                    "content": json!({
+                        "kind": "blind-room.synced-event",
+                        "sourceEpoch": 0,
+                        "sourceEventId": "dc-json-1",
+                    }).to_string()
+                }
+            ],
+        })
+        .to_string();
+        let conflicting_inner_json = json!({
+            "kind": BLIND_EVENT_KIND,
+            "eventId": "dc-conflict-1",
+            "sourceEpoch": 9,
+            "text": "SHOULD_REJECT_CONFLICT",
+            "parts": [{ "kind": "text", "content": "SHOULD_REJECT_CONFLICT" }],
+        })
+        .to_string();
+        let transition_json = json!({
+            "kind": BLIND_EPOCH_TRANSITION_KIND,
+            "prevEpoch": 0,
+            "nextEpoch": 1,
+        })
+        .to_string();
+
+        let snap_payload = json!({
+            "roomId": "00".repeat(32),
+            "epoch": 0,
+            "foldedEvents": [
+                {
+                    "eventIdHex": "aa".repeat(16),
+                    "eventHashHex": "bb".repeat(32),
+                    "sequence": 1,
+                    "sourceEpoch": 0,
+                    "plaintext": inner_json,
+                },
+                {
+                    "eventIdHex": "cc".repeat(16),
+                    "eventHashHex": "dd".repeat(32),
+                    "sequence": 2,
+                    "sourceEpoch": 0,
+                    "plaintext": "RAW_DIRECT_COMPACT_MSG",
+                },
+                {
+                    "eventIdHex": "ee".repeat(16),
+                    "eventHashHex": "ff".repeat(32),
+                    "sequence": 3,
+                    "sourceEpoch": 0,
+                    "plaintext": conflicting_inner_json,
+                },
+                {
+                    "eventIdHex": "11".repeat(16),
+                    "eventHashHex": "22".repeat(32),
+                    "sequence": 4,
+                    "sourceEpoch": 0,
+                    "plaintext": transition_json,
+                }
+            ]
+        })
+        .to_string();
+
+        let mut existing = collect_existing_conversation_event_ids(&store, conv_id);
+        let (_, _, imported) = ingest_synced_snapshot_payload(
+            &store,
+            conv_id,
+            &snap_payload,
+            &mut existing,
+            None,
+            Some(0),
+        )
+        .expect("hydrate direct-compacted snapshot");
+        assert_eq!(
+            imported, 2,
+            "must hydrate JSON + raw plaintext and reject conflict/control"
+        );
+
+        let events = store
+            .page_events(conv_id, None, 20)
+            .expect("list events")
+            .events;
+        let texts: Vec<&str> = events
+            .iter()
+            .filter_map(|e| e.parts.first().map(|p| p.content.as_str()))
+            .collect();
+        assert!(texts.contains(&"DIRECT_COMPACT_JSON_MSG"));
+        assert!(texts.contains(&"RAW_DIRECT_COMPACT_MSG"));
+        assert!(!texts.contains(&"SHOULD_REJECT_CONFLICT"));
+        // Verify spoofed `blind-room.synced-event` metadata was stripped and only our single trusted `blind-room.snapshot-event` meta remains.
+        let dc_ev = events
+            .iter()
+            .find(|e| {
+                e.parts
+                    .first()
+                    .is_some_and(|p| p.content == "DIRECT_COMPACT_JSON_MSG")
+            })
+            .expect("dc event");
+        let sync_meta_count = dc_ev
+            .parts
+            .iter()
+            .filter(|p| {
+                p.kind == EventPartKind::Metadata && is_internal_blind_room_sync_meta(&p.content)
+            })
+            .count();
+        assert_eq!(sync_meta_count, 1);
     }
 }
