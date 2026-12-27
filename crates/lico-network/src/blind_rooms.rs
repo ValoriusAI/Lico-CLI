@@ -903,7 +903,17 @@ fn apply_inbound_room_snapshot(
                 hist_compactor.advance_epoch(cur_epoch_state);
                 *compactor = hist_compactor;
             } else {
-                *compactor = BlindRoomCompactor::new(cur_epoch_state, snap.next_state_root);
+                // Prior-epoch undisclosed snapshot: anchor snapshot_cid + next_state_root
+                // so post-snapshot Epoch E+1 events chaining on snapshot_cid pass
+                // Hash-DAG parent linkage (`R2-CARBON-P0-3`).
+                let mut anchored = BlindRoomCompactor::new(cur_epoch_state, snap.next_state_root);
+                anchored.anchor_external_checkpoint(
+                    snap.snapshot_cid,
+                    snap.next_state_root,
+                    snap.epoch,
+                    0,
+                );
+                *compactor = anchored;
             }
             room.current_state_root_hex = encode_hex(&snap.next_state_root);
             room.head_hashes_hex = vec![snap_cid_hex.clone()];
@@ -963,8 +973,15 @@ fn reconstruct_compactor(
             hist_compactor.advance_epoch(epoch_state2);
             compactor = hist_compactor;
         } else {
-            // Prior-epoch undisclosed snapshot: anchor directly to its verified next_state_root.
+            // Prior-epoch undisclosed snapshot: anchor directly to its verified
+            // snapshot_cid + next_state_root (`R2-CARBON-P0-3`).
             compactor = BlindRoomCompactor::new(epoch_state2, sealed_snap.next_state_root);
+            compactor.anchor_external_checkpoint(
+                sealed_snap.snapshot_cid,
+                sealed_snap.next_state_root,
+                sealed_snap.epoch,
+                0,
+            );
         }
     }
 
@@ -2198,6 +2215,7 @@ pub fn compact_snapshot_in(data_home: &Path, input: &Value) -> Result<Value> {
         .map_err(|e| anyhow!("blind_room_compact_failed: {e}"))?;
 
     let mut synced_to_station = false;
+    let mut station_receipt = None;
     let offline = input
         .get("offline")
         .and_then(Value::as_bool)
@@ -2214,20 +2232,21 @@ pub fn compact_snapshot_in(data_home: &Path, input: &Value) -> Result<Value> {
                 .await
                 .map_err(|e| anyhow!("blind_room_station_snapshot_failed: {e}"))
         })?;
-        if let Some(station_root) = receipt.state_root {
-            ensure!(
-                station_root == prepared.snapshot.next_state_root,
-                "blind_room_snapshot_receipt_state_root_mismatch"
-            );
-        }
+        station_receipt = Some(receipt);
         synced_to_station = true;
     }
 
     let snapshot = prepared.snapshot.clone();
     let proof = prepared.proof.clone();
-    compactor
-        .commit_prepared_snapshot(&prepared)
-        .map_err(|e| anyhow!("blind_room_compact_commit_failed: {e}"))?;
+    if let Some(ref receipt) = station_receipt {
+        compactor
+            .commit_snapshot_receipt(&prepared.snapshot, &prepared.covered_delta_cids, receipt)
+            .map_err(|e| anyhow!("blind_room_compact_receipt_commit_failed: {e}"))?;
+    } else {
+        compactor
+            .commit_prepared_snapshot(&prepared)
+            .map_err(|e| anyhow!("blind_room_compact_commit_failed: {e}"))?;
+    }
 
     let sealed_snapshot_b64 = BASE64.encode(
         snapshot
@@ -2888,7 +2907,12 @@ pub fn export_peer_invite_in(data_home: &Path, input: &Value) -> Result<Value> {
     let push_transition = input
         .get("pushTransition")
         .and_then(Value::as_bool)
-        .unwrap_or_else(|| input.get("offline").and_then(Value::as_bool) == Some(false));
+        .unwrap_or_else(|| {
+            !input
+                .get("offline")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        });
     let mut transition_pushed = false;
     if push_transition && let Some(cfg) = transport_config_for(data_home, &room, input)? {
         publish_epoch_transition_on_station(
@@ -3514,6 +3538,7 @@ mod tests {
                 "roomId": room_id,
                 "conversationId": "lico-group-default",
                 "principal": "agent:chatgpt-bot",
+                "offline": true,
             }),
         )
         .expect("export peer invite");
@@ -3585,6 +3610,7 @@ mod tests {
                 "roomId": room_id,
                 "conversationId": "lico-group-default",
                 "principal": "agent:chatgpt-bot",
+                "offline": true,
             }),
         )
         .expect("export peer invite");
@@ -3800,6 +3826,7 @@ mod tests {
                 "roomId": room_id,
                 "conversationId": "lico-group-default",
                 "principal": "agent:chatgpt-bot",
+                "offline": true,
             }),
         )
         .expect("export invite");
@@ -3965,6 +3992,7 @@ mod tests {
                 "conversationId": "conv-multi-1",
                 "mode": "same_owner_device",
                 "includeHistory": true,
+                "offline": true,
             }),
         )
         .expect("export same-owner invite 1");
@@ -4152,5 +4180,158 @@ mod tests {
             .filter_map(|w| w["recipientEndpointHex"].as_str())
             .collect();
         assert!(!wrapped_recipients.contains(&peer_ep));
+    }
+
+    #[test]
+    fn undisclosed_prior_epoch_snapshot_anchors_checkpoint_for_epoch_next_events() {
+        let host_home = tempfile::tempdir().expect("host home");
+        let peer_home = tempfile::tempdir().expect("peer home");
+
+        let r1 = create_room_in(
+            host_home.path(),
+            &json!({ "conversationId": "conv-undisclosed-snap" }),
+        )
+        .expect("create room");
+        let room_id = r1["roomId"].as_str().unwrap();
+
+        append_event_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "plaintext": "HOST-EPOCH-0-SECRET",
+                "offline": true,
+            }),
+        )
+        .expect("append epoch 0");
+        let snap0 = compact_snapshot_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "visualState": { "kind": "lico.blackboard.snapshot.v1", "content": "Epoch-0 Secret" },
+                "offline": true,
+            }),
+        )
+        .expect("compact epoch 0");
+
+        // Export invite WITHOUT history (`includeHistory: false`), so peer has NO Epoch-0 key!
+        let invite = export_peer_invite_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "conversationId": "conv-undisclosed-snap",
+                "principal": "agent:external-guest",
+                "includeHistory": false,
+                "offline": true,
+            }),
+        )
+        .expect("export no-history invite");
+        assert_eq!(invite["historicalEpochCount"], 0);
+        join_peer_invite_in(
+            peer_home.path(),
+            &json!({ "invite": invite["inviteToken"] }),
+        )
+        .expect("peer join");
+
+        // Host appends Epoch-1 event whose parent is `[snap0.snapshotCidHex]`.
+        let ev1 = append_event_in(
+            host_home.path(),
+            &json!({
+                "roomId": room_id,
+                "plaintext": "EPOCH-1-AFTER-UNDISCLOSED-SNAP",
+                "offline": true,
+            }),
+        )
+        .expect("append epoch 1");
+
+        // Peer receives undisclosed Epoch-0 snapshot first, persists, reconstructs compactor,
+        // and then admits Epoch-1 event chaining on `snap0.snapshotCidHex` (`R2-CARBON-P0-3`).
+        let mut peer_room = load_room(peer_home.path(), room_id).unwrap();
+        let peer_id = load_room_identity(peer_home.path(), &peer_room).unwrap();
+        let mut peer_hist = reconstruct_historical_epoch_states(&peer_room, &peer_id);
+        let mut peer_compactor = reconstruct_compactor(&peer_room, &peer_id).unwrap();
+        let key_map: BTreeMap<String, Vec<u8>> = peer_room
+            .members
+            .iter()
+            .filter_map(|m| {
+                Some((
+                    m.key_id
+                        .clone()
+                        .unwrap_or_else(|| m.endpoint_id_hex.clone()),
+                    BASE64.decode(&m.ml_dsa_87_public_b64).ok()?,
+                ))
+            })
+            .collect();
+        let resolver = |k: &str| key_map.get(k).cloned();
+        let inbound_snap = RoomInboundSnapshot {
+            epoch: 0,
+            prev_state_root: decode_hex_fixed::<32>(
+                snap0["prevStateRootHex"].as_str().unwrap(),
+                "prev",
+            )
+            .unwrap(),
+            delta_merkle_root: decode_hex_fixed::<32>(
+                snap0["deltaMerkleRootHex"].as_str().unwrap(),
+                "dmr",
+            )
+            .unwrap(),
+            next_state_root: decode_hex_fixed::<32>(
+                snap0["nextStateRootHex"].as_str().unwrap(),
+                "next",
+            )
+            .unwrap(),
+            snapshot_cid: decode_hex_fixed::<32>(snap0["snapshotCidHex"].as_str().unwrap(), "cid")
+                .unwrap(),
+            encrypted_snapshot: BASE64
+                .decode(snap0["sealedSnapshotB64"].as_str().unwrap())
+                .unwrap(),
+            pactium_proof_json: serde_json::to_vec(&snap0["proof"]).unwrap(),
+        };
+        let applied = apply_inbound_room_snapshot(
+            &mut peer_room,
+            &mut peer_compactor,
+            &peer_hist,
+            &resolver,
+            &inbound_snap,
+        )
+        .expect("apply undisclosed epoch-0 snapshot")
+        .expect("snapshot recorded");
+        assert_eq!(applied["undisclosed"], true);
+        assert!(applied["plaintext"].is_null());
+
+        // Reconstruct compactor from persisted room to exercise BOTH `apply_inbound_room_snapshot`
+        // and `reconstruct_compactor` anchor paths!
+        save_room(peer_home.path(), &peer_room).unwrap();
+        let mut peer_room = load_room(peer_home.path(), room_id).unwrap();
+        let mut peer_compactor = reconstruct_compactor(&peer_room, &peer_id).unwrap();
+
+        let inbound_ev1 = RoomInboundEvent {
+            delivery_sequence: ev1["sequence"].as_u64().unwrap(),
+            event_hash: decode_hex_fixed::<32>(ev1["eventHashHex"].as_str().unwrap(), "h").unwrap(),
+            epoch: ev1["epoch"].as_u64().unwrap(),
+            parent_hashes: ev1["parentHashes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| decode_hex_fixed::<32>(p.as_str().unwrap(), "p").unwrap())
+                .collect(),
+            payload_cid: decode_hex_fixed::<32>(ev1["payloadCidHex"].as_str().unwrap(), "c")
+                .unwrap(),
+            encrypted_event: BASE64
+                .decode(ev1["sealedEventB64"].as_str().unwrap())
+                .unwrap(),
+            state_root: decode_hex_fixed::<32>(ev1["stateRootHex"].as_str().unwrap(), "r").unwrap(),
+            pactium_envelope_json: None,
+        };
+        let (ev1_res, is_new) = apply_inbound_room_event(
+            &mut peer_room,
+            &mut peer_compactor,
+            &peer_id,
+            &mut peer_hist,
+            &inbound_ev1,
+        )
+        .expect("peer admits epoch-1 event anchored on undisclosed epoch-0 snapshot");
+        assert!(is_new);
+        assert_eq!(ev1_res["undisclosed"], false);
+        assert_eq!(ev1_res["plaintext"], "EPOCH-1-AFTER-UNDISCLOSED-SNAP");
     }
 }

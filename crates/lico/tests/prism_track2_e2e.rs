@@ -129,6 +129,7 @@ fn a1_in_place_blind_room_promotion_and_a2_peer_cli_onboarding() {
             "lico-group-default",
             "--principal",
             "agent:chatgpt-bot",
+            "--offline",
             "--json",
         ],
     );

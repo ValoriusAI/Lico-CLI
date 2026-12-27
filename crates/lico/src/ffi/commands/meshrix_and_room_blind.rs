@@ -91,6 +91,17 @@ pub(super) fn handle_room_invite_peer(command: AdmittedCommand) -> Result<CliExe
         "stationInvitation",
     );
     insert_opt_str(&mut map, &command, "principal", "principal");
+    insert_opt_str(&mut map, &command, "mode", "mode");
+    insert_opt_str(&mut map, &command, "ca-cert-path", "caCertPath");
+    if command.option_flag("include-history") {
+        map.insert("includeHistory".to_owned(), json!(true));
+    }
+    if command.option_flag("offline") {
+        map.insert("offline".to_owned(), json!(true));
+    }
+    if command.option_flag("allow-insecure-loopback") {
+        map.insert("allowInsecureLoopback".to_owned(), json!(true));
+    }
     if let Some(recipient_raw) = command.option_text("recipient-json") {
         let parsed: Value = serde_json::from_str(recipient_raw)
             .map_err(|_| anyhow!("blind_room_invite_recipient_invalid"))?;
