@@ -1421,6 +1421,37 @@ mod tests {
         let seq2_body = seq2_resp.to_string();
         let seq3_body = seq3_resp.to_string();
 
+        fn read_full_http_request(stream: &mut std::net::TcpStream) -> String {
+            let mut raw = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let header_end = loop {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0, "unexpected EOF before HTTP headers completed");
+                raw.extend_from_slice(&chunk[..n]);
+            };
+            let header_text = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+            let content_length = header_text
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("content-length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while raw.len() < header_end + content_length {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0, "unexpected EOF before HTTP body completed");
+                raw.extend_from_slice(&chunk[..n]);
+            }
+            String::from_utf8_lossy(&raw).into_owned()
+        }
+
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
@@ -1433,9 +1464,7 @@ mod tests {
             ];
             for (expected_line, body) in replies {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = [0_u8; 4096];
-                let n = stream.read(&mut buf).unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let req = read_full_http_request(&mut stream);
                 assert!(
                     req.starts_with(expected_line),
                     "expected {expected_line}, got: {}",
@@ -1447,6 +1476,8 @@ mod tests {
                     body
                 );
                 stream.write_all(reply.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             }
         });
 
