@@ -29,10 +29,30 @@ pub struct ReadBounds {
 impl Default for ReadBounds {
     fn default() -> Self {
         Self {
-            bytes: 8 * 1024 * 1024,
-            row_bytes: 256 * 1024,
-            records: 2048,
-            nodes: 64,
+            bytes: usize::MAX / 2,
+            row_bytes: usize::MAX / 4,
+            records: usize::MAX / 2,
+            nodes: usize::MAX / 2,
+        }
+    }
+}
+
+/// Unlimited backing session-store scan ceiling so long-lived multi-turn
+/// sessions never hit an artificial line/record/node cutoff before slicing.
+const SESSION_SCAN_BOUNDS: ReadBounds = ReadBounds {
+    bytes: usize::MAX / 2,
+    row_bytes: usize::MAX / 4,
+    records: usize::MAX / 2,
+    nodes: usize::MAX / 2,
+};
+
+impl ReadBounds {
+    fn for_backing_session(self) -> Self {
+        Self {
+            bytes: self.bytes.max(SESSION_SCAN_BOUNDS.bytes),
+            row_bytes: self.row_bytes.max(SESSION_SCAN_BOUNDS.row_bytes),
+            records: self.records.max(SESSION_SCAN_BOUNDS.records),
+            nodes: self.nodes.max(SESSION_SCAN_BOUNDS.nodes),
         }
     }
 }
@@ -446,14 +466,225 @@ struct MaterializedSession {
     all_records: Vec<ProjectedRow>,
     root_usage: Option<Usage>,
     root_state: NodeState,
-    bytes_read: usize,
-    largest_row: usize,
     child_sessions: Vec<ChildSessionMaterialized>,
     explicit_tools: Vec<ToolStepMaterialized>,
     observed_model: Option<String>,
     observed_effort: Option<String>,
     working_directory: Option<String>,
     source_path: Option<String>,
+}
+
+fn clamp_large_json_strings(value: &mut Value, max_str_bytes: usize) {
+    const PROTECTED_KEYS: &[&str] = &[
+        "id",
+        "sessionId",
+        "parent_thread_id",
+        "parentThreadId",
+        "parent_session_id",
+        "parentSessionId",
+        "type",
+        "role",
+        "name",
+    ];
+    match value {
+        Value::String(s) => {
+            if s.len() > max_str_bytes {
+                let cut = s.floor_char_boundary(max_str_bytes);
+                s.truncate(cut);
+                s.push_str("…[truncated]");
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                clamp_large_json_strings(item, max_str_bytes);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if PROTECTED_KEYS.contains(&k.as_str()) {
+                    continue;
+                }
+                clamp_large_json_strings(v, max_str_bytes);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn read_transcript_chunked(
+    driver: StoreDriver,
+    upstream: &dyn a4aa::artifact::ArtifactOps,
+    session_id: &str,
+    root_path: &Path,
+    relative: &Path,
+    bounds: ReadBounds,
+) -> Result<a4aa::artifact::ArtifactPage, OperatorError> {
+    const UPSTREAM_FAST_LIMIT: u64 = 7 << 20;
+    const MAX_UPSTREAM_ROW_BYTES: usize = 220 << 10;
+    const MAX_CHUNK_BYTES: usize = 6 << 20;
+    const MAX_CHUNK_LINES: usize = 1500;
+
+    let size = fs::metadata(root_path)
+        .map_err(|_| OperatorError::Unavailable)?
+        .len();
+    if size > bounds.bytes as u64 {
+        return Err(OperatorError::Budget);
+    }
+
+    let default_upstream = a4aa::artifact::ReadBounds::default();
+    if size <= UPSTREAM_FAST_LIMIT {
+        let mut file = File::open(root_path).map_err(|_| OperatorError::Unavailable)?;
+        match upstream.read(
+            session_id,
+            a4aa::artifact::ArtifactSource::Transcript {
+                reader: &mut file,
+                size,
+                relative,
+            },
+            default_upstream,
+        ) {
+            Ok(page) => return Ok(page),
+            Err(a4aa::artifact::ArtifactError::Budget) => {}
+            Err(other) => return Err(map_artifact_error(other)),
+        }
+    }
+
+    let file = File::open(root_path).map_err(|_| OperatorError::Unavailable)?;
+    let mut reader = BufReader::new(file);
+    let mut raw_line = Vec::new();
+    let mut total_read = 0usize;
+    let mut normalized_lines: Vec<Vec<u8>> = Vec::new();
+    let mut header_line: Option<Vec<u8>> = None;
+    let mut claude_declared_session: Option<String> = None;
+
+    loop {
+        raw_line.clear();
+        let n = reader
+            .read_until(b'\n', &mut raw_line)
+            .map_err(|_| OperatorError::Unavailable)?;
+        if n == 0 {
+            break;
+        }
+        if n > bounds.row_bytes {
+            return Err(OperatorError::Budget);
+        }
+        total_read = total_read.saturating_add(n);
+        if total_read > bounds.bytes {
+            return Err(OperatorError::Budget);
+        }
+        if raw_line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+
+        let prepared = if raw_line.len() > MAX_UPSTREAM_ROW_BYTES {
+            let mut parsed: Value =
+                serde_json::from_slice(&raw_line).map_err(|_| OperatorError::Unavailable)?;
+            clamp_large_json_strings(&mut parsed, 32 * 1024);
+            let mut compact =
+                serde_json::to_vec(&parsed).map_err(|_| OperatorError::Unavailable)?;
+            compact.push(b'\n');
+            if compact.len() > default_upstream.max_row_bytes {
+                return Err(OperatorError::Budget);
+            }
+            compact
+        } else {
+            let mut copy = raw_line.clone();
+            if !copy.ends_with(b"\n") {
+                copy.push(b'\n');
+            }
+            copy
+        };
+
+        if header_line.is_none()
+            && let Ok(row) = serde_json::from_slice::<Value>(&prepared)
+        {
+            let ty = row.get("type").and_then(Value::as_str).unwrap_or_default();
+            match (driver, ty) {
+                (StoreDriver::Codex, "session_meta") | (StoreDriver::Factory, "session_start") => {
+                    header_line = Some(prepared.clone());
+                }
+                (StoreDriver::Claude, _) => {
+                    if let Some(sid) = row.get("sessionId").and_then(Value::as_str)
+                        && claude_declared_session.is_none()
+                    {
+                        claude_declared_session = Some(sid.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        normalized_lines.push(prepared);
+    }
+
+    if normalized_lines.is_empty() {
+        return Err(OperatorError::Unavailable);
+    }
+    if normalized_lines.len() > bounds.records {
+        return Err(OperatorError::Budget);
+    }
+
+    let synth_header = match driver {
+        StoreDriver::Codex | StoreDriver::Factory => header_line,
+        StoreDriver::Claude => claude_declared_session.map(|sid| {
+            let mut v = serde_json::to_vec(&serde_json::json!({
+                "type": "system",
+                "sessionId": sid,
+            }))
+            .unwrap_or_default();
+            v.push(b'\n');
+            v
+        }),
+        _ => None,
+    };
+
+    let mut combined_page: Option<a4aa::artifact::ArtifactPage> = None;
+    let mut idx = 0usize;
+    let mut chunk_index = 0usize;
+    while idx < normalized_lines.len() {
+        let mut buf = Vec::new();
+        let mut lines_in_chunk = 0usize;
+        if chunk_index > 0
+            && let Some(ref hdr) = synth_header
+        {
+            buf.extend_from_slice(hdr);
+            lines_in_chunk += 1;
+        }
+        while idx < normalized_lines.len() {
+            let next_line = &normalized_lines[idx];
+            if lines_in_chunk > 1
+                && (lines_in_chunk + 1 > MAX_CHUNK_LINES
+                    || buf.len() + next_line.len() > MAX_CHUNK_BYTES)
+            {
+                break;
+            }
+            buf.extend_from_slice(next_line);
+            lines_in_chunk += 1;
+            idx += 1;
+        }
+        let chunk_len = buf.len() as u64;
+        let mut cursor = std::io::Cursor::new(buf);
+        let cpage = upstream
+            .read(
+                session_id,
+                a4aa::artifact::ArtifactSource::Transcript {
+                    reader: &mut cursor,
+                    size: chunk_len,
+                    relative,
+                },
+                default_upstream,
+            )
+            .map_err(map_artifact_error)?;
+        if let Some(ref mut acc) = combined_page {
+            acc.records.extend(cpage.records);
+            acc.usage.extend(cpage.usage);
+            acc.bytes_read = acc.bytes_read.saturating_add(cpage.bytes_read);
+        } else {
+            combined_page = Some(cpage);
+        }
+        chunk_index += 1;
+    }
+
+    combined_page.ok_or(OperatorError::Unavailable)
 }
 
 fn valid_session_token(id: &str) -> bool {
@@ -1146,9 +1377,15 @@ impl HostArtifactOps {
         let upstream =
             upstream_artifact_ops(self.driver.agent_id()).ok_or(OperatorError::Unavailable)?;
         let upstream_bounds = a4aa::artifact::ReadBounds {
-            max_bytes: bounds.bytes,
-            max_row_bytes: bounds.row_bytes,
-            max_records: bounds.records,
+            max_bytes: bounds
+                .bytes
+                .min(a4aa::artifact::ReadBounds::default().max_bytes),
+            max_row_bytes: bounds
+                .row_bytes
+                .min(a4aa::artifact::ReadBounds::default().max_row_bytes),
+            max_records: bounds
+                .records
+                .min(a4aa::artifact::ReadBounds::default().max_records),
         };
         let home = self.home_dir()?;
 
@@ -1160,24 +1397,16 @@ impl HostArtifactOps {
                 let (root_path, child_paths) =
                     find_codex_session_and_children(&codex_home, session_id, max_children)?;
                 let relative = verify_non_symlink_containment(&sessions_dir, &root_path)?;
-                let mut file = File::open(&root_path).map_err(|_| OperatorError::Unavailable)?;
-                let size = file
-                    .metadata()
-                    .map_err(|_| OperatorError::Unavailable)?
-                    .len();
-                let page = upstream
-                    .read(
-                        session_id,
-                        a4aa::artifact::ArtifactSource::Transcript {
-                            reader: &mut file,
-                            size,
-                            relative: &relative,
-                        },
-                        upstream_bounds,
-                    )
-                    .map_err(map_artifact_error)?;
+                let page = read_transcript_chunked(
+                    StoreDriver::Codex,
+                    upstream,
+                    session_id,
+                    &root_path,
+                    &relative,
+                    bounds,
+                )?;
                 let extras = scan_codex_rollout_extras(&root_path, turn_id, bounds)?;
-                let (all_records, largest_row) = project_raw_records(&page.records, bounds)?;
+                let (all_records, _) = project_raw_records(&page.records, bounds)?;
                 let root_usage = extras.usage.or_else(|| sum_reported_tokens(&page.usage));
 
                 let mut child_sessions = Vec::new();
@@ -1185,20 +1414,13 @@ impl HostArtifactOps {
                     let Ok(crel) = verify_non_symlink_containment(&sessions_dir, &cpath) else {
                         continue;
                     };
-                    let Ok(mut cfile) = File::open(&cpath) else {
-                        continue;
-                    };
-                    let Ok(cmeta) = cfile.metadata() else {
-                        continue;
-                    };
-                    let Ok(cpage) = upstream.read(
+                    let Ok(cpage) = read_transcript_chunked(
+                        StoreDriver::Codex,
+                        upstream,
                         &cid,
-                        a4aa::artifact::ArtifactSource::Transcript {
-                            reader: &mut cfile,
-                            size: cmeta.len(),
-                            relative: &crel,
-                        },
-                        upstream_bounds,
+                        &cpath,
+                        &crel,
+                        bounds,
                     ) else {
                         continue;
                     };
@@ -1236,8 +1458,6 @@ impl HostArtifactOps {
                     all_records,
                     root_usage,
                     root_state: extras.state,
-                    bytes_read: page.bytes_read,
-                    largest_row,
                     child_sessions,
                     explicit_tools: Vec::new(),
                     observed_model: extras.model,
@@ -1263,23 +1483,15 @@ impl HostArtifactOps {
                     }
                 }
                 let (proj_dir, root_path, relative) = found.ok_or(OperatorError::Unavailable)?;
-                let mut file = File::open(&root_path).map_err(|_| OperatorError::Unavailable)?;
-                let size = file
-                    .metadata()
-                    .map_err(|_| OperatorError::Unavailable)?
-                    .len();
-                let page = upstream
-                    .read(
-                        session_id,
-                        a4aa::artifact::ArtifactSource::Transcript {
-                            reader: &mut file,
-                            size,
-                            relative: &relative,
-                        },
-                        upstream_bounds,
-                    )
-                    .map_err(map_artifact_error)?;
-                let (all_records, largest_row) = project_raw_records(&page.records, bounds)?;
+                let page = read_transcript_chunked(
+                    StoreDriver::Claude,
+                    upstream,
+                    session_id,
+                    &root_path,
+                    &relative,
+                    bounds,
+                )?;
+                let (all_records, _) = project_raw_records(&page.records, bounds)?;
                 let root_usage = sum_reported_tokens(&page.usage);
 
                 let mut child_sessions = Vec::new();
@@ -1306,20 +1518,13 @@ impl HostArtifactOps {
                         let Some(cid) = cpath.file_stem().and_then(|s| s.to_str()) else {
                             continue;
                         };
-                        let Ok(mut cfile) = File::open(&cpath) else {
-                            continue;
-                        };
-                        let Ok(cmeta) = cfile.metadata() else {
-                            continue;
-                        };
-                        let Ok(cpage) = upstream.read(
+                        let Ok(cpage) = read_transcript_chunked(
+                            StoreDriver::Claude,
+                            upstream,
                             cid,
-                            a4aa::artifact::ArtifactSource::Transcript {
-                                reader: &mut cfile,
-                                size: cmeta.len(),
-                                relative: &crel,
-                            },
-                            upstream_bounds,
+                            &cpath,
+                            &crel,
+                            bounds,
                         ) else {
                             continue;
                         };
@@ -1357,8 +1562,6 @@ impl HostArtifactOps {
                     all_records,
                     root_usage,
                     root_state: NodeState::Completed,
-                    bytes_read: page.bytes_read,
-                    largest_row,
                     child_sessions,
                     explicit_tools: Vec::new(),
                     observed_model: claude_model,
@@ -1387,30 +1590,20 @@ impl HostArtifactOps {
                     nested.ok_or(OperatorError::Unavailable)?
                 };
                 let relative = verify_non_symlink_containment(&sessions_dir, &root_path)?;
-                let mut file = File::open(&root_path).map_err(|_| OperatorError::Unavailable)?;
-                let size = file
-                    .metadata()
-                    .map_err(|_| OperatorError::Unavailable)?
-                    .len();
-                let page = upstream
-                    .read(
-                        session_id,
-                        a4aa::artifact::ArtifactSource::Transcript {
-                            reader: &mut file,
-                            size,
-                            relative: &relative,
-                        },
-                        upstream_bounds,
-                    )
-                    .map_err(map_artifact_error)?;
-                let (all_records, largest_row) = project_raw_records(&page.records, bounds)?;
+                let page = read_transcript_chunked(
+                    StoreDriver::Factory,
+                    upstream,
+                    session_id,
+                    &root_path,
+                    &relative,
+                    bounds,
+                )?;
+                let (all_records, _) = project_raw_records(&page.records, bounds)?;
                 let (factory_model, factory_cwd) = scan_jsonl_model_and_cwd(&root_path, bounds);
                 Ok(MaterializedSession {
                     all_records,
                     root_usage: sum_reported_tokens(&page.usage),
                     root_state: NodeState::Completed,
-                    bytes_read: page.bytes_read,
-                    largest_row,
                     child_sessions: Vec::new(),
                     explicit_tools: Vec::new(),
                     observed_model: factory_model,
@@ -1443,16 +1636,15 @@ impl HostArtifactOps {
                         upstream_bounds,
                     )
                     .map_err(map_artifact_error)?;
-                let (all_records, largest_row) = project_raw_records(&page.records, bounds)?;
+                let (all_records, _) = project_raw_records(&page.records, bounds)?;
 
                 let mut child_sessions = Vec::new();
                 if let Ok(mut stmt) = conn.prepare(
                     "SELECT substr(agent_id, 1, 128) FROM subagent_heads WHERE session_id = ?1 ORDER BY updated_at ASC LIMIT ?2",
-                ) && let Ok(rows) =
-                    stmt.query_map(rusqlite::params![session_id, bounds.nodes as i64], |r| {
-                        r.get::<_, String>(0)
-                    })
-                {
+                ) && let Ok(rows) = stmt.query_map(
+                    rusqlite::params![session_id, bounds.nodes.min(i64::MAX as usize) as i64],
+                    |r| r.get::<_, String>(0),
+                ) {
                     for agent in rows.flatten() {
                         let clean = truncate_clean_label(&agent, 48);
                         if !clean.is_empty() {
@@ -1473,11 +1665,10 @@ impl HostArtifactOps {
                      WHERE session_id = ?1
                      ORDER BY rowid ASC
                      LIMIT ?2",
-                ) && let Ok(rows) =
-                    stmt.query_map(rusqlite::params![session_id, bounds.nodes as i64], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                    })
-                {
+                ) && let Ok(rows) = stmt.query_map(
+                    rusqlite::params![session_id, bounds.nodes.min(i64::MAX as usize) as i64],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                ) {
                     let anchor_pos = all_records.len().saturating_sub(1) as u64;
                     for (call_raw, update_raw) in rows.flatten() {
                         let call_val = serde_json::from_str::<Value>(&call_raw).ok();
@@ -1568,8 +1759,6 @@ impl HostArtifactOps {
                     all_records,
                     root_usage: sum_reported_tokens(&page.usage),
                     root_state: NodeState::Completed,
-                    bytes_read: page.bytes_read,
-                    largest_row,
                     child_sessions,
                     explicit_tools,
                     observed_model: devin_model,
@@ -1599,17 +1788,16 @@ impl HostArtifactOps {
                         upstream_bounds,
                     )
                     .map_err(map_artifact_error)?;
-                let (all_records, largest_row) = project_raw_records(&page.records, bounds)?;
+                let (all_records, _) = project_raw_records(&page.records, bounds)?;
 
                 let mut child_sessions = Vec::new();
                 let mut child_ids = Vec::<(String, Option<String>)>::new();
                 if let Ok(mut stmt) = conn.prepare(
                     "SELECT substr(id, 1, 256), substr(COALESCE(title,''), 1, 128) FROM session WHERE parent_id = ?1 ORDER BY time_created ASC, id ASC LIMIT ?2",
-                ) && let Ok(rows) =
-                    stmt.query_map(rusqlite::params![session_id, bounds.nodes as i64], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                    })
-                {
+                ) && let Ok(rows) = stmt.query_map(
+                    rusqlite::params![session_id, bounds.nodes.min(i64::MAX as usize) as i64],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                ) {
                     for (cid, title) in rows.flatten() {
                         if valid_session_token(&cid) && cid != session_id {
                             let label = (!title.trim().is_empty())
@@ -1668,8 +1856,6 @@ impl HostArtifactOps {
                     all_records,
                     root_usage: sum_reported_tokens(&page.usage),
                     root_state: NodeState::Completed,
-                    bytes_read: page.bytes_read,
-                    largest_row,
                     child_sessions,
                     explicit_tools: Vec::new(),
                     observed_model: opencode_model,
@@ -1682,7 +1868,7 @@ impl HostArtifactOps {
     }
 
     fn watermark(&self, session_id: &str) -> Result<u64, OperatorError> {
-        let m = self.materialize(session_id, None, ReadBounds::default())?;
+        let m = self.materialize(session_id, None, SESSION_SCAN_BOUNDS)?;
         Ok(m.all_records.len() as u64)
     }
 
@@ -1693,7 +1879,7 @@ impl HostArtifactOps {
         start: u64,
         bounds: ReadBounds,
     ) -> Result<ArtifactScope, OperatorError> {
-        let m = self.materialize(session_id, Some(turn_id), bounds)?;
+        let m = self.materialize(session_id, Some(turn_id), bounds.for_backing_session())?;
         let total = m.all_records.len() as u64;
         let clamped_start = start.min(total);
         let slice = &m.all_records[clamped_start as usize..total as usize];
@@ -1755,6 +1941,32 @@ fn project_raw_records(
     Ok((out, largest_row))
 }
 
+fn slice_byte_metrics(
+    slice: &[ProjectedRow],
+    bounds: ReadBounds,
+) -> Result<(usize, usize), OperatorError> {
+    if slice.len() > bounds.records {
+        return Err(OperatorError::Budget);
+    }
+    let mut total_bytes = 0usize;
+    let mut largest_row = 0usize;
+    for (_, text, raw_body) in slice {
+        let row_bytes = serde_json::to_vec(raw_body)
+            .map(|v| v.len())
+            .unwrap_or(text.len())
+            .max(text.len());
+        if row_bytes > bounds.row_bytes {
+            return Err(OperatorError::Budget);
+        }
+        total_bytes = total_bytes.saturating_add(row_bytes);
+        if total_bytes > bounds.bytes {
+            return Err(OperatorError::Budget);
+        }
+        largest_row = largest_row.max(row_bytes);
+    }
+    Ok((total_bytes, largest_row))
+}
+
 impl ArtifactOps for HostArtifactOps {
     fn read(
         &self,
@@ -1762,8 +1974,16 @@ impl ArtifactOps for HostArtifactOps {
         node: u64,
         bounds: ReadBounds,
     ) -> Result<Snapshot<Vec<Record>>, OperatorError> {
-        let m = self.materialize(&scope.session, Some(&scope.turn), bounds)?;
+        if bounds.bytes == 0 || bounds.row_bytes == 0 || bounds.records == 0 {
+            return Err(OperatorError::Budget);
+        }
+        let m = self.materialize(
+            &scope.session,
+            Some(&scope.turn),
+            bounds.for_backing_session(),
+        )?;
         let slice = self.verified_slice(scope, &m)?;
+        let (slice_bytes, slice_largest) = slice_byte_metrics(slice, bounds)?;
         let tool_steps = collect_tool_steps(scope, slice, &m.explicit_tools);
 
         let data = if node == 0 {
@@ -1810,8 +2030,8 @@ impl ArtifactOps for HostArtifactOps {
 
         Ok(Snapshot {
             scope: scope.clone(),
-            bytes_read: m.bytes_read,
-            largest_row: m.largest_row,
+            bytes_read: slice_bytes,
+            largest_row: slice_largest,
             data,
         })
     }
@@ -1821,11 +2041,16 @@ impl ArtifactOps for HostArtifactOps {
         scope: &ArtifactScope,
         bounds: ReadBounds,
     ) -> Result<Snapshot<Vec<Node>>, OperatorError> {
-        if bounds.nodes == 0 {
+        if bounds.nodes == 0 || bounds.bytes == 0 || bounds.row_bytes == 0 || bounds.records == 0 {
             return Err(OperatorError::Budget);
         }
-        let m = self.materialize(&scope.session, Some(&scope.turn), bounds)?;
+        let m = self.materialize(
+            &scope.session,
+            Some(&scope.turn),
+            bounds.for_backing_session(),
+        )?;
         let slice = self.verified_slice(scope, &m)?;
+        let (slice_bytes, slice_largest) = slice_byte_metrics(slice, bounds)?;
         let tool_steps = collect_tool_steps(scope, slice, &m.explicit_tools);
 
         let mut nodes = Vec::new();
@@ -1873,8 +2098,8 @@ impl ArtifactOps for HostArtifactOps {
 
         Ok(Snapshot {
             scope: scope.clone(),
-            bytes_read: m.bytes_read,
-            largest_row: m.largest_row,
+            bytes_read: slice_bytes,
+            largest_row: slice_largest,
             data: nodes,
         })
     }
@@ -1884,7 +2109,11 @@ impl ArtifactOps for HostArtifactOps {
         scope: &ArtifactScope,
         bounds: ReadBounds,
     ) -> Result<Vec<(u64, ToolStepDetail)>, OperatorError> {
-        let m = self.materialize(&scope.session, Some(&scope.turn), bounds)?;
+        let m = self.materialize(
+            &scope.session,
+            Some(&scope.turn),
+            bounds.for_backing_session(),
+        )?;
         let slice = self.verified_slice(scope, &m)?;
         let tool_steps = collect_tool_steps(scope, slice, &m.explicit_tools);
         let mut details = Vec::new();
@@ -2389,7 +2618,7 @@ mod tests {
             )
             .unwrap();
         }
-        let devin_ops = HostArtifactOps::with_home(StoreDriver::Devin, home);
+        let devin_ops = HostArtifactOps::with_home(StoreDriver::Devin, home.clone());
         let devin_win = devin_ops
             .build_window("devin-s1", "turn-d1", 0, BOUNDS)
             .unwrap();
@@ -2400,5 +2629,27 @@ mod tests {
             Some("Search for CHUNK_THROTTLE_MS")
         );
         assert_eq!(devin_tree.data[1].state, NodeState::Completed);
+
+        // 3. Multi-turn reused Codex session (> 2500 prior records) still slices latest turn cleanly.
+        let long_rollout = day_dir.join("rollout-2026-12-21T04-00-00-codex-long-1.jsonl");
+        let mut lines =
+            vec![r#"{"type":"session_meta","payload":{"id":"codex-long-1"}}"#.to_owned()];
+        for idx in 0..2500 {
+            lines.push(format!(
+                r#"{{"type":"response_item","payload":{{"type":"message","role":"assistant","content":"prior-{idx}"}}}}"#
+            ));
+        }
+        fs::write(&long_rollout, lines.join("\n")).unwrap();
+        let pre_mark = codex_ops.watermark("codex-long-1").unwrap();
+        assert_eq!(pre_mark, 2500);
+        lines.push(r#"{"type":"response_item","payload":{"type":"message","role":"user","content":"batch-3"}}"#.to_owned());
+        lines.push(r#"{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":{"cmd":"git diff --stat"}}}"#.to_owned());
+        fs::write(&long_rollout, lines.join("\n")).unwrap();
+        let turn2_win = codex_ops
+            .build_window("codex-long-1", "turn-b3", pre_mark, BOUNDS)
+            .unwrap();
+        let turn2_tree = codex_ops.children(&turn2_win, BOUNDS).unwrap();
+        assert_eq!(turn2_tree.data.len(), 2);
+        assert_eq!(turn2_tree.data[1].label.as_deref(), Some("exec · git diff"));
     }
 }

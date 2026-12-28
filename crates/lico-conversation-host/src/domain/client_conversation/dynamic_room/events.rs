@@ -9,6 +9,8 @@ const MAX_ROOM_EVENTS: usize = 256;
 const MAX_SETTLED_RUNS_PER_ROOM: usize = 256;
 const CHUNK_THROTTLE_MS: i64 = 250;
 const MAX_SUMMARY_BYTES: usize = 160;
+const MAX_COMMENTARY_BYTES: usize = 360;
+const MAX_COMMENTARY_LOG: usize = 12;
 const MAX_RUN_DECISIONS: usize = 16;
 const MAX_PARTIAL_OUTPUT_BYTES: usize = 64 * 1024;
 
@@ -62,8 +64,31 @@ fn extract_str<'a>(frame: &'a Value, keys: &[&str]) -> Option<&'a str> {
     None
 }
 
+fn sanitize_bounded(raw: &str, max_bytes: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.len() <= max_bytes {
+        collapsed
+    } else {
+        collapsed[..collapsed.floor_char_boundary(max_bytes)].to_owned()
+    }
+}
+
 fn stream_frame_summary(kind: &str, frame: &Value) -> String {
     let payload = frame.get("payload");
+    if kind.eq_ignore_ascii_case("agent.message.completed")
+        && let Some(text) = payload
+            .and_then(|p| p.get("text"))
+            .or_else(|| frame.get("text"))
+            .and_then(Value::as_str)
+            .map(|s| sanitize_bounded(s, MAX_COMMENTARY_BYTES))
+            .filter(|s| !s.is_empty())
+    {
+        return text;
+    }
     if let Some(tool) = payload
         .and_then(|p| p.get("toolName").or_else(|| p.get("tool")))
         .and_then(Value::as_str)
@@ -122,7 +147,12 @@ pub struct LivePrismRun {
     pub last_summary: String,
     pub native_session_id: Option<String>,
     pub native_turn_id: Option<String>,
+    pub pre_watermark_session: Option<String>,
+    pub pre_run_watermark: u64,
     pub partial_output: String,
+    pub latest_commentary: String,
+    pub commentary_log: VecDeque<String>,
+    in_flight_commentary: String,
     pub cancel_requested: Arc<AtomicBool>,
     /// The newest settled permission requests, oldest first.
     pub decisions: VecDeque<Value>,
@@ -144,7 +174,11 @@ pub struct LiveRunSnapshot {
     pub last_summary: String,
     pub native_session_id: Option<String>,
     pub native_turn_id: Option<String>,
+    pub pre_watermark_session: Option<String>,
+    pub pre_run_watermark: u64,
     pub partial_output: String,
+    pub latest_commentary: String,
+    pub commentary_log: Vec<String>,
     pub cancel_requested: bool,
     pub decisions: Vec<Value>,
 }
@@ -165,7 +199,11 @@ impl From<&LivePrismRun> for LiveRunSnapshot {
             last_summary: run.last_summary.clone(),
             native_session_id: run.native_session_id.clone(),
             native_turn_id: run.native_turn_id.clone(),
+            pre_watermark_session: run.pre_watermark_session.clone(),
+            pre_run_watermark: run.pre_run_watermark,
             partial_output: run.partial_output.clone(),
+            latest_commentary: run.latest_commentary.clone(),
+            commentary_log: run.commentary_log.iter().cloned().collect(),
             cancel_requested: run.cancel_requested.load(Ordering::Acquire),
             decisions: run.decisions.iter().cloned().collect(),
         }
@@ -199,6 +237,11 @@ impl HubState {
             *entry += 1;
             *entry
         };
+        let summary_limit = if kind.eq_ignore_ascii_case("agent.message.completed") {
+            MAX_COMMENTARY_BYTES
+        } else {
+            MAX_SUMMARY_BYTES
+        };
         let queue = self
             .room_events
             .entry(conversation_id.to_owned())
@@ -214,7 +257,7 @@ impl HubState {
             model,
             kind: sanitize_summary(kind),
             state: sanitize_summary(state),
-            summary: sanitize_summary(summary),
+            summary: sanitize_bounded(summary, summary_limit),
             timestamp_unix_ms,
             decision: None,
         });
@@ -249,7 +292,12 @@ impl HubState {
                 last_summary: String::new(),
                 native_session_id: None,
                 native_turn_id: None,
+                pre_watermark_session: None,
+                pre_run_watermark: 0,
                 partial_output: String::new(),
+                latest_commentary: String::new(),
+                commentary_log: VecDeque::new(),
+                in_flight_commentary: String::new(),
                 cancel_requested: Arc::new(AtomicBool::new(false)),
                 decisions: VecDeque::new(),
                 last_chunk_emit_ms: 0,
@@ -341,6 +389,36 @@ impl PrismEventHub {
         self.changed.notify_all();
     }
 
+    pub fn bind_run_session_watermark(
+        &self,
+        conversation_id: &str,
+        run_id: &str,
+        agent_id: &str,
+        session_id: &str,
+        watermark: u64,
+    ) {
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let now = now_ms();
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let run = guard.ensure_run(
+            conversation_id,
+            run_id,
+            agent_id,
+            None,
+            None,
+            "running",
+            now,
+        );
+        if run.native_session_id.is_none() {
+            run.native_session_id = Some(trimmed.to_owned());
+        }
+        run.pre_watermark_session = Some(trimmed.to_owned());
+        run.pre_run_watermark = watermark;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn transition_run(
         &self,
@@ -421,6 +499,17 @@ impl PrismEventHub {
             } else {
                 None
             };
+        let is_message_completed = lower_kind == "agent.message.completed";
+        let completed_message_text = if is_message_completed {
+            frame
+                .get("payload")
+                .and_then(|p| p.get("text"))
+                .or_else(|| frame.get("text"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        };
         let summary = stream_frame_summary(kind, frame);
         let sanitized_kind = sanitize_summary(kind);
 
@@ -437,11 +526,35 @@ impl PrismEventHub {
             );
             run.last_activity_at_ms = now;
             run.event_count += 1;
+            let mut commentary_completed = false;
             if let Some(delta) = chunk_text {
                 let remaining = MAX_PARTIAL_OUTPUT_BYTES.saturating_sub(run.partial_output.len());
                 if remaining > 0 {
                     let take = delta.floor_char_boundary(delta.len().min(remaining));
                     run.partial_output.push_str(&delta[..take]);
+                }
+                if run.in_flight_commentary.len() < MAX_COMMENTARY_BYTES * 2 {
+                    run.in_flight_commentary.push_str(delta);
+                    let preview = sanitize_bounded(&run.in_flight_commentary, MAX_COMMENTARY_BYTES);
+                    if !preview.is_empty() {
+                        run.latest_commentary = preview;
+                    }
+                }
+            } else if let Some(full_msg) = completed_message_text {
+                run.in_flight_commentary.clear();
+                let clean = sanitize_bounded(full_msg, MAX_COMMENTARY_BYTES);
+                if !clean.is_empty() {
+                    run.latest_commentary = clean.clone();
+                    if run.commentary_log.back() != Some(&clean) {
+                        if run.commentary_log.len() >= MAX_COMMENTARY_LOG {
+                            run.commentary_log.pop_front();
+                        }
+                        run.commentary_log.push_back(clean);
+                        commentary_completed = true;
+                    }
+                }
+                if !run.partial_output.is_empty() && !run.partial_output.ends_with("\n\n") {
+                    run.partial_output.push_str("\n\n");
                 }
             }
             let mut captured_identity = false;
@@ -459,8 +572,9 @@ impl PrismEventHub {
             }
             let same_kind = sanitized_kind == run.last_kind;
             let same_as_last = same_kind && summary == run.last_summary;
-            let should_throttle =
-                !captured_identity && (is_chunk || same_as_last || (same_kind && is_heartbeat));
+            let should_throttle = !captured_identity
+                && !commentary_completed
+                && (is_chunk || same_as_last || (same_kind && is_heartbeat));
             let emit = if should_throttle {
                 if now.saturating_sub(run.last_chunk_emit_ms) >= CHUNK_THROTTLE_MS {
                     run.last_chunk_emit_ms = now;

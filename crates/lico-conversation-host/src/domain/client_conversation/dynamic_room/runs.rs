@@ -115,6 +115,12 @@ fn enrich_run_entry(
         entry["progressEventsCount"] = json!(snap.event_count);
         entry["lastProgressKind"] = json!(snap.last_kind);
         entry["lastProgressSummary"] = json!(snap.last_summary);
+        if !snap.latest_commentary.is_empty() {
+            entry["latestCommentary"] = json!(snap.latest_commentary);
+        }
+        if !snap.commentary_log.is_empty() {
+            entry["commentaryLog"] = json!(snap.commentary_log);
+        }
         if approvals_reader.is_some() && !snap.decisions.is_empty() {
             entry["approvalDecisions"] = json!(snap.decisions);
         }
@@ -631,11 +637,16 @@ pub(super) fn read(
                 end,
             });
         }
+        let live_start = live_snapshot
+            .as_ref()
+            .filter(|s| s.pre_watermark_session.as_deref() == Some(session_id))
+            .map(|s| s.pre_run_watermark)
+            .unwrap_or(0);
         lico_a4aa_bridge::prism_artifacts::capture_window(
             &run.agent_id,
             session_id,
             &effective_turn,
-            0,
+            live_start,
         )
     });
     let mut scope = prism::RunReadScope::new(&run.actor_id, room, id, &run.agent_id);
@@ -1131,6 +1142,9 @@ fn drive(
         .as_deref()
         .and_then(|sid| lico_a4aa_bridge::prism_artifacts::probe_watermark(agent_id, sid))
         .unwrap_or(0);
+    if let (Some(h), Some(sid)) = (&hub, prior_session_id.as_deref()) {
+        h.bind_run_session_watermark(conversation_id, summon_id, agent_id, sid, pre_run_watermark);
+    }
     let board_rev_before = store
         .room_blackboard(conversation_id)
         .map(|b| b.revision)

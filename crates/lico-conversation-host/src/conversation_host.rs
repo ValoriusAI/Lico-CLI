@@ -751,6 +751,7 @@ pub fn serve_host() -> Result<()> {
 
 fn open_conversation(root: &Path) -> Result<(ConversationService, PersistentConversationRuntime)> {
     let service = ConversationService::open(root)?;
+    service.store().cold_recover()?;
     service.store().recover_prism_runs()?;
     let runtime = PersistentConversationRuntime::new(service.store().clone());
     let service = super::stdio_rpc::bind_conversation_runtime(service, &runtime, None);

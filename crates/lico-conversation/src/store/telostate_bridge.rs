@@ -1095,6 +1095,70 @@ impl ConversationStore {
         Ok((event, task))
     }
 
+    /// Count unresolved (`Suspended`) HITL decision cards in `conversation_id`.
+    pub fn suspended_decision_count(&self, conversation_id: &str) -> StoreResult<usize> {
+        validate_identifier(conversation_id, "conversation_id")?;
+        self.with_connection(|db| {
+            let exists: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='telostate_tasks')",
+                [],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                return Ok(0);
+            }
+            let count: i64 = db.query_row(
+                "SELECT COUNT(*) FROM telostate_tasks WHERE dialogue_id = ?1 AND kind = 'decision' AND phase = 'suspended'",
+                [conversation_id],
+                |r| r.get(0),
+            )?;
+            Ok(count.max(0) as usize)
+        })
+    }
+
+    fn recent_decision_batch_lines(&self, conversation_id: &str) -> StoreResult<Vec<String>> {
+        let page = self.page_events(conversation_id, None, 32)?;
+        let mut lines = Vec::new();
+        for event in page.events.iter().rev() {
+            let meta = event
+                .parts
+                .iter()
+                .find(|part| part.kind == EventPartKind::Metadata)
+                .and_then(|part| serde_json::from_str::<Value>(&part.content).ok());
+            let kind = meta
+                .as_ref()
+                .and_then(|value| value.get("kind"))
+                .and_then(Value::as_str);
+            match kind {
+                Some("decision_response") => {
+                    if let Some(m) = meta.as_ref() {
+                        let tid = m.get("taskId").and_then(Value::as_str).unwrap_or_default();
+                        let cid = m
+                            .get("chosenOptionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let note = m
+                            .get("note")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if !tid.is_empty() && !cid.is_empty() {
+                            let line = match note {
+                                Some(n) => format!("[Decision Selected] ({tid}) {cid} — {n}"),
+                                None => format!("[Decision Selected] ({tid}) {cid}"),
+                            };
+                            lines.push(line);
+                        }
+                    }
+                }
+                Some("decision_request") => continue,
+                _ => break,
+            }
+        }
+        lines.reverse();
+        Ok(lines)
+    }
+
     /// Law 5: Record the human's chosen option for a decision card and wake the
     /// `Suspended` `Telostate` `Task` (`Suspended -> Pending`).
     pub fn resolve_decision(
@@ -1108,15 +1172,32 @@ impl ConversationStore {
         validate_identifier(conversation_id, "conversation_id")?;
         validate_required_text(task_id, "task_id")?;
         validate_required_text(chosen_option_id, "chosen_option_id")?;
+        let task = self.with_telostate(|ts| {
+            ts.wake_task(WakeTaskRequest {
+                task_id: task_id.to_owned(),
+                updated_at_ms: Some(now_ms()),
+            })
+            .map_err(|e| anyhow!("telostate_wake_task_failed: {e}"))
+        })?;
+        let remaining = self.suspended_decision_count(conversation_id).unwrap_or(0);
         let response_json = json!({
             "kind": "decision_response",
             "taskId": task_id,
             "chosenOptionId": chosen_option_id,
             "note": note,
         });
-        let readable = match note.map(str::trim).filter(|n| !n.is_empty()) {
-            Some(note) => format!("[Decision Selected] {chosen_option_id} — {note}"),
-            None => format!("[Decision Selected] {chosen_option_id}"),
+        let single_line = match note.map(str::trim).filter(|n| !n.is_empty()) {
+            Some(note) => format!("[Decision Selected] ({task_id}) {chosen_option_id} — {note}"),
+            None => format!("[Decision Selected] ({task_id}) {chosen_option_id}"),
+        };
+        let readable = if remaining == 0 {
+            let mut batch = self
+                .recent_decision_batch_lines(conversation_id)
+                .unwrap_or_default();
+            batch.push(single_line);
+            batch.join("\n")
+        } else {
+            single_line
         };
         let event = self.append_event(
             conversation_id,
@@ -1138,13 +1219,6 @@ impl ConversationStore {
             Some(task_id),
             true,
         )?;
-        let task = self.with_telostate(|ts| {
-            ts.wake_task(WakeTaskRequest {
-                task_id: task_id.to_owned(),
-                updated_at_ms: Some(now_ms()),
-            })
-            .map_err(|e| anyhow!("telostate_wake_task_failed: {e}"))
-        })?;
         Ok((event, task))
     }
 
@@ -1350,7 +1424,9 @@ mod cross_os_scope_tests {
 
     #[test]
     fn derives_identical_workspace_coordinate_for_mac_and_windows_paths() {
-        let mac = derive_workspace_coordinate("/Users/__nonexistent_host__/DevSpace/LicoLand/LicoUp-CLI").unwrap();
+        let mac =
+            derive_workspace_coordinate("/Users/__nonexistent_host__/DevSpace/LicoLand/LicoUp-CLI")
+                .unwrap();
         let win = derive_workspace_coordinate(r"D:\DevSpace\LicoLand\LicoUp-CLI").unwrap();
         let win_verbatim =
             derive_workspace_coordinate(r"\\?\D:\DevSpace\LicoLand\LicoUp-CLI").unwrap();

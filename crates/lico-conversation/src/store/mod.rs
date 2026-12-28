@@ -557,6 +557,31 @@ pub struct ConversationRuntimeScope {
     pub event_id: String,
 }
 
+fn live_conversation_host_active(portable_root: &Path) -> bool {
+    let owner_lock = portable_root
+        .join("client-state")
+        .join("conversation-runtime")
+        .join("host-owner.lock");
+    if !owner_lock.is_file() {
+        return false;
+    }
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&owner_lock)
+    else {
+        return false;
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(_)) => false,
+    }
+}
+
 impl ConversationStore {
     fn admit_arrival(&self) -> anyhow::Result<Option<std::fs::File>> {
         self.data_root
@@ -585,7 +610,9 @@ impl ConversationStore {
             governance: Arc::new(OnceLock::new()),
         };
         store.with_connection(|connection| initialize_schema(connection))?;
-        store.cold_recover()?;
+        if !live_conversation_host_active(portable_root) {
+            store.cold_recover()?;
+        }
         Ok(store)
     }
 

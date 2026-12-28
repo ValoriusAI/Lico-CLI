@@ -636,9 +636,14 @@ impl ConversationService {
                 let (event, task) =
                     self.store
                         .request_decision(conversation_id, author, &request)?;
+                let remaining = self.store.suspended_decision_count(conversation_id)?;
+                if let Some(hub) = self.host.prism.as_ref().and_then(|rt| rt.event_hub()) {
+                    hub.notify_durable_event(conversation_id);
+                }
                 Ok(json!({
                     "event": event,
                     "task": task,
+                    "remainingSuspendedDecisions": remaining,
                 }))
             }
             "decision.resolve" => {
@@ -650,9 +655,14 @@ impl ConversationService {
                 let (event, task) =
                     self.store
                         .resolve_decision(conversation_id, author, task_id, choice, note)?;
+                let remaining = self.store.suspended_decision_count(conversation_id)?;
+                if let Some(hub) = self.host.prism.as_ref().and_then(|rt| rt.event_hub()) {
+                    hub.notify_durable_event(conversation_id);
+                }
                 Ok(json!({
                     "event": event,
                     "task": task,
+                    "remainingSuspendedDecisions": remaining,
                 }))
             }
             "blob.get" => {
@@ -682,9 +692,11 @@ impl ConversationService {
                 let params: lico_conversation::room_verbs::SayParams =
                     serde_json::from_value(Value::Object(object.clone()))
                         .map_err(|_| anyhow!("invalid_request"))?;
-                Ok(serde_json::to_value(
-                    lico_conversation::room_verbs::room_say(&self.store, &params)?,
-                )?)
+                let result = lico_conversation::room_verbs::room_say(&self.store, &params)?;
+                if let Some(hub) = self.host.prism.as_ref().and_then(|rt| rt.event_hub()) {
+                    hub.notify_durable_event(&result.room_id);
+                }
+                Ok(serde_json::to_value(result)?)
             }
             "room.board" => {
                 let params: lico_conversation::room_verbs::BoardParams =
@@ -791,7 +803,7 @@ impl ConversationService {
                         Some(_) => return Err(anyhow!("invalid_request")),
                     };
                 let specialists = super::dynamic_room::post_targets(object.get("mentions"))?;
-                self.persist_posted_message(
+                let out = self.persist_posted_message(
                     conversation_id,
                     author,
                     content,
@@ -801,7 +813,11 @@ impl ConversationService {
                         membership_ids: &mentioned_membership_ids,
                         specialists: &specialists,
                     },
-                )
+                )?;
+                if let Some(hub) = self.host.prism.as_ref().and_then(|rt| rt.event_hub()) {
+                    hub.notify_durable_event(conversation_id);
+                }
+                Ok(out)
             }
             "conversation.message.delete" => {
                 self.store.delete_posted_message(

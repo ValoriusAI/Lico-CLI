@@ -25,10 +25,10 @@ const STALE: &str = "prism_cursor_stale";
 const INVALID: &str = "invalid_request";
 const KINDS: [&str; 4] = ["user", "assistant", "tool-call", "tool-result"];
 const BOUNDS: ReadBounds = ReadBounds {
-    bytes: 8 * 1024 * 1024,
-    row_bytes: 256 * 1024,
-    records: 2048,
-    nodes: 64,
+    bytes: usize::MAX / 2,
+    row_bytes: usize::MAX / 4,
+    records: usize::MAX / 2,
+    nodes: usize::MAX / 2,
 };
 type Object = Map<String, Value>;
 
@@ -587,19 +587,49 @@ pub(crate) fn native_tree(scope: &RunReadScope<'_>, cursor: Option<&str>) -> Res
         });
         by_session.insert(session, node);
     }
-    let first = acop::context::tree(&members, None).map_err(context_error)?;
+    let has_children: BTreeSet<u64> = by_session.values().filter_map(|node| node.parent).collect();
+    let mut core_members = Vec::new();
+    let mut extra_tool_members = Vec::new();
+    if members.len() <= acop::context::MAX_LINEAGE_NODES {
+        core_members = members;
+    } else {
+        for member in members {
+            let native = by_session.get(&member.page.session);
+            let is_extra_root_tool = core_members.len() >= acop::context::MAX_LINEAGE_NODES
+                && native.is_some_and(|n| {
+                    n.parent == Some(0)
+                        && !has_children.contains(&n.id)
+                        && n.usage.is_none()
+                        && n.accounting == Accounting::Included
+                        && n.coverage == Coverage::Observed
+                });
+            if is_extra_root_tool {
+                extra_tool_members.push(member);
+            } else {
+                core_members.push(member);
+            }
+        }
+    }
+    let first = acop::context::tree(&core_members, None).map_err(context_error)?;
     let status = first.coverage;
     let rollup = first.rollup;
     let mut acop_nodes: Vec<TreeNode> = first.nodes;
     let mut next = first.next_cursor;
     while let Some(raw) = next {
-        let page = acop::context::tree(&members, Some(raw.as_str())).map_err(context_error)?;
+        let page = acop::context::tree(&core_members, Some(raw.as_str())).map_err(context_error)?;
         acop_nodes.extend(page.nodes);
         next = page.next_cursor;
     }
     ensure!(!acop_nodes.is_empty(), UNAVAILABLE);
+    let extra_sessions_set: BTreeSet<&str> = extra_tool_members
+        .iter()
+        .map(|m| m.page.session.as_str())
+        .collect();
     let mut children_sessions: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for (session, node) in &by_session {
+        if extra_sessions_set.contains(session.as_str()) {
+            continue;
+        }
         if let Some(parent) = node.parent {
             children_sessions
                 .entry(format!("{:020}", parent))
@@ -636,6 +666,29 @@ pub(crate) fn native_tree(scope: &RunReadScope<'_>, cursor: Option<&str>) -> Res
         for (index, child) in positions.iter().zip(sessions) {
             ordered_sessions[*index] = Some(*child);
         }
+    }
+    for extra in &extra_tool_members {
+        let next_tree_id = acop_nodes.len() as u64;
+        let state_str = match extra.state {
+            AcopNodeState::Running => "running",
+            AcopNodeState::Completed => "completed",
+            AcopNodeState::Failed => "failed",
+            AcopNodeState::Unknown => "unknown",
+        };
+        acop_nodes.push(TreeNode {
+            id: next_tree_id,
+            parent_id: Some(0),
+            parent_evidence: Some("session-parent"),
+            state: state_str,
+            coverage: "observed",
+            label: "Child task",
+            usage: None,
+        });
+        ordered_sessions.push(
+            by_session
+                .get_key_value(extra.page.session.as_str())
+                .map(|(k, _)| k.as_str()),
+        );
     }
     let details_map: BTreeMap<u64, ToolStepDetail> = if scope.unredacted {
         ops.node_details(window, BOUNDS)
@@ -817,7 +870,7 @@ mod tests {
         ) -> Result<Snapshot<Vec<Record>>, OperatorError> {
             assert_eq!(
                 (bounds.bytes, bounds.row_bytes, bounds.records),
-                (8388608, 262144, 2048)
+                (BOUNDS.bytes, BOUNDS.row_bytes, BOUNDS.records)
             );
             if node != 0 {
                 return Err(OperatorError::ScopeDenied);
@@ -839,7 +892,7 @@ mod tests {
             window: &ArtifactScope,
             bounds: ReadBounds,
         ) -> Result<Snapshot<Vec<Node>>, OperatorError> {
-            assert_eq!(bounds.nodes, 64);
+            assert_eq!(bounds.nodes, BOUNDS.nodes);
             Ok(self.snapshot(window, self.nodes.clone()))
         }
     }
@@ -1128,5 +1181,33 @@ mod tests {
                 .to_string(),
             UNAVAILABLE
         );
+    }
+
+    #[test]
+    fn native_tree_paginates_unlimited_tool_steps_beyond_64_without_cutoff() {
+        let (mut ops, window) = fixture();
+        let root = ops.nodes[0].clone();
+        for id in 1..=95 {
+            ops.nodes.push(Node {
+                id,
+                parent: Some(0),
+                label: Some(format!("Tool · step-{id}")),
+                accounting: Accounting::Included,
+                usage: None,
+                ..root.clone()
+            });
+        }
+        let scope = ops.scope(&window);
+        let mut total = 0usize;
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = native_tree(&scope, cursor.as_deref()).unwrap();
+            total += page["nodes"].as_array().unwrap().len();
+            match page.get("nextCursor").and_then(Value::as_str) {
+                Some(next) => cursor = Some(next.to_owned()),
+                None => break,
+            }
+        }
+        assert_eq!(total, 96);
     }
 }

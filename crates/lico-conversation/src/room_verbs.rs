@@ -242,6 +242,8 @@ pub struct SayResult {
     pub task_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_phase: Option<TaskPhase>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_suspended_decisions: Option<usize>,
 }
 
 impl SayResult {
@@ -276,13 +278,31 @@ pub fn room_say(store: &ConversationStore, params: &SayParams) -> StoreResult<Sa
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow!("decision_choice_required"))?;
+        let inferred_owner = if params.author_membership_id.is_none() {
+            store.get(&room_id).ok().and_then(|conv| {
+                conv.memberships
+                    .into_iter()
+                    .find(|m| {
+                        m.status == crate::client_conversation::MembershipStatus::Active
+                            && m.principal.kind == crate::client_conversation::PrincipalKind::Human
+                    })
+                    .map(|m| m.id)
+            })
+        } else {
+            None
+        };
+        let actor = params
+            .author_membership_id
+            .as_deref()
+            .or(inferred_owner.as_deref());
         let (event, task) = store.resolve_decision(
             &room_id,
-            params.author_membership_id.as_deref(),
+            actor,
             task_id,
             choice,
             params.resolve_note.as_deref(),
         )?;
+        let remaining = store.suspended_decision_count(&room_id)?;
         return Ok(SayResult {
             ok: true,
             room_id,
@@ -292,6 +312,7 @@ pub fn room_say(store: &ConversationStore, params: &SayParams) -> StoreResult<Sa
             collisions: Vec::new(),
             task_id: Some(task.task_id),
             task_phase: Some(task.phase),
+            remaining_suspended_decisions: Some(remaining),
         });
     }
 
@@ -299,6 +320,7 @@ pub fn room_say(store: &ConversationStore, params: &SayParams) -> StoreResult<Sa
     if let Some(req) = &params.decision_request {
         let (event, task) =
             store.request_decision(&room_id, params.author_membership_id.as_deref(), req)?;
+        let remaining = store.suspended_decision_count(&room_id)?;
         return Ok(SayResult {
             ok: true,
             room_id,
@@ -308,6 +330,7 @@ pub fn room_say(store: &ConversationStore, params: &SayParams) -> StoreResult<Sa
             collisions: Vec::new(),
             task_id: Some(task.task_id),
             task_phase: Some(task.phase),
+            remaining_suspended_decisions: Some(remaining),
         });
     }
 
@@ -421,6 +444,7 @@ pub fn room_say(store: &ConversationStore, params: &SayParams) -> StoreResult<Sa
         collisions,
         task_id,
         task_phase: None,
+        remaining_suspended_decisions: None,
     })
 }
 
