@@ -4965,7 +4965,7 @@ mod tests {
             host_home.path(),
             &json!({
                 "conversationId": "lico-group-default",
-                "stationUrl": "wss://hel1-station.badtower.com/room",
+                "stationUrl": "wss://station.badtower.com/room",
                 "bearerToken": "station-inv-1",
             }),
         )
@@ -5025,7 +5025,7 @@ mod tests {
             host_home.path(),
             &json!({
                 "conversationId": "lico-group-default",
-                "stationUrl": "wss://hel1-station.badtower.com/room",
+                "stationUrl": "wss://station.badtower.com/room",
                 "bearerToken": "station-inv-cross-epoch",
             }),
         )
@@ -5241,7 +5241,7 @@ mod tests {
             host_home.path(),
             &json!({
                 "conversationId": "lico-group-default",
-                "stationUrl": "wss://hel1-station.badtower.com/room",
+                "stationUrl": "wss://station.badtower.com/room",
                 "bearerToken": "station-inv-cursor-regression",
             }),
         )
@@ -5385,7 +5385,7 @@ mod tests {
             mac_home.path(),
             &json!({
                 "conversationId": "conv-multi-1",
-                "stationUrl": "wss://hel1-station.badtower.com/room",
+                "stationUrl": "wss://station.badtower.com/room",
                 "bearerToken": "secret-bearer-token-r1",
             }),
         )

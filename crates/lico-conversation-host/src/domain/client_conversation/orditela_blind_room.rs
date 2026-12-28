@@ -2192,6 +2192,15 @@ pub fn execute_meshrix_plugin_rpc(
         "unbind" => lico_network::meshrix_plugin::unbind_in(&data_home),
         "plans" => lico_network::meshrix_plugin::list_plans_in(&data_home, params),
         "plan_get" | "plan-get" => lico_network::meshrix_plugin::get_plan_in(&data_home, params),
+        "plan_upsert" | "plan-upsert" => {
+            lico_network::meshrix_plugin::upsert_plan_in(&data_home, params)
+        }
+        "plan_patch" | "plan-patch" => {
+            lico_network::meshrix_plugin::patch_plan_in(&data_home, params)
+        }
+        "task_set" | "task-set" => {
+            lico_network::meshrix_plugin::set_task_status_in(&data_home, params)
+        }
         "room_attach" | "room-attach" => {
             let owned_store;
             let s = match store {
@@ -2533,7 +2542,7 @@ mod tests {
             .attach_meshrix_plan(
                 "conv-continuity-1",
                 "plan-cloud-42",
-                "https://hel1-gateway.meshrix.io",
+                "https://gateway.meshrix.io",
                 Some("Overnight Windows Continuity"),
             )
             .expect("attach plan");
@@ -2623,10 +2632,7 @@ mod tests {
             .expect("win plan links");
         assert_eq!(win_links.len(), 1);
         assert_eq!(win_links[0].plan_id, "plan-cloud-42");
-        assert_eq!(
-            win_links[0].meshrix_origin,
-            "https://hel1-gateway.meshrix.io"
-        );
+        assert_eq!(win_links[0].meshrix_origin, "https://gateway.meshrix.io");
         assert_eq!(win_links[0].last_verified_seq, 9);
         assert_eq!(
             win_links[0].last_verified_head_root.as_deref(),

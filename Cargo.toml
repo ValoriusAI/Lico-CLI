@@ -156,9 +156,9 @@ icu_segmenter = { version = "2", features = ["compiled_data", "lstm"] }
 interprocess = "2.4"
 libc = "0.2"
 # Layer 1: Zero-I/O Cordinary cryptographic protocol kernel + Pactium light-client verifier.
-cordinary = { path = "../Cordinary/crates/cordinary" }
+cordinary = { path = "../../LicoLand/Cordinary/crates/cordinary" }
 # Layer 2: Async Cordinary endpoint client & BadTower.js mailbox/blind-room carrier.
-cordinary-client = { path = "../Cordinary/crates/cordinary-client" }
+cordinary-client = { path = "../../LicoLand/Cordinary/crates/cordinary-client" }
 # Host-neutral local Orditela execution SDK (in-process kernel + persistent orditela-shim IPC).
 orditela-sdk = { path = "../../Orditela/crates/orditela-sdk" }
 log = "0.4"

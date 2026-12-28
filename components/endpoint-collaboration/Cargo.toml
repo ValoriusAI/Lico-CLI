@@ -13,4 +13,4 @@ description = "Optional endpoint collaboration package (org.licoland.feature.end
 # The consumer-owned port declaration this package implements: custody, durable
 # state, clock and carrier, with no SDK type in its signature
 # (`cordinary_client::ports`).
-cordinary-client = { path = "../../../Cordinary/crates/cordinary-client", version = "=0.3.0" }
+cordinary-client = { path = "../../../../LicoLand/Cordinary/crates/cordinary-client", version = "=0.3.0" }

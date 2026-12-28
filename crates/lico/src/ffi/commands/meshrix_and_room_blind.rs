@@ -147,6 +147,9 @@ pub(super) fn handle_meshrix_bind(command: AdmittedCommand) -> Result<CliExecuti
             .map_err(|_| anyhow!("meshrix_trusted_signer_invalid"))?;
         map.insert("trustedSigners".to_owned(), parsed);
     }
+    if command.option_flag("discover-signers") {
+        map.insert("discoverSigners".to_owned(), json!(true));
+    }
     Ok(CliExecution::Json(execute_meshrix_plugin_rpc(
         None,
         "bind",
@@ -187,6 +190,75 @@ pub(super) fn handle_meshrix_plan_get(command: AdmittedCommand) -> Result<CliExe
     Ok(CliExecution::Json(execute_meshrix_plugin_rpc(
         None,
         "plan-get",
+        &Value::Object(map),
+    )?))
+}
+
+pub(super) fn handle_meshrix_plan_upsert(command: AdmittedCommand) -> Result<CliExecution> {
+    let mut map = base_object(&command);
+    insert_opt_str(&mut map, &command, "plan-id", "planId");
+    insert_opt_str(&mut map, &command, "title", "title");
+    insert_opt_str(&mut map, &command, "description", "description");
+    insert_opt_str(&mut map, &command, "status", "status");
+    let mut tasks = match map.get("tasks").and_then(Value::as_array) {
+        Some(existing) => existing.clone(),
+        None => Vec::new(),
+    };
+    if let Some(tasks_raw) = command.option_text("tasks-json") {
+        let parsed: Value =
+            serde_json::from_str(tasks_raw).map_err(|_| anyhow!("meshrix_tasks_invalid"))?;
+        match parsed {
+            Value::Array(arr) => tasks.extend(arr),
+            other => tasks.push(other),
+        }
+    }
+    for task in command.option_texts("task") {
+        tasks.push(json!(task));
+    }
+    if !tasks.is_empty() {
+        map.insert("tasks".to_owned(), Value::Array(tasks));
+    }
+    Ok(CliExecution::Json(execute_meshrix_plugin_rpc(
+        None,
+        "plan-upsert",
+        &Value::Object(map),
+    )?))
+}
+
+pub(super) fn handle_meshrix_plan_patch(command: AdmittedCommand) -> Result<CliExecution> {
+    let mut map = base_object(&command);
+    insert_opt_str(&mut map, &command, "plan-id", "planId");
+    insert_opt_str(&mut map, &command, "title", "title");
+    insert_opt_str(&mut map, &command, "description", "description");
+    insert_opt_str(&mut map, &command, "status", "status");
+    let add_tasks = command.option_texts("add-task");
+    if !add_tasks.is_empty() {
+        map.insert("addTasks".to_owned(), json!(add_tasks));
+    }
+    let complete_tasks = command.option_texts("complete-task");
+    if !complete_tasks.is_empty() {
+        map.insert("completeTasks".to_owned(), json!(complete_tasks));
+    }
+    Ok(CliExecution::Json(execute_meshrix_plugin_rpc(
+        None,
+        "plan-patch",
+        &Value::Object(map),
+    )?))
+}
+
+pub(super) fn handle_meshrix_task_set(command: AdmittedCommand) -> Result<CliExecution> {
+    let mut map = base_object(&command);
+    insert_opt_str(&mut map, &command, "plan-id", "planId");
+    insert_opt_str(&mut map, &command, "task-id", "taskId");
+    insert_opt_str(&mut map, &command, "status", "status");
+    if command.option_flag("done") {
+        map.insert("status".to_owned(), json!("completed"));
+    } else if command.option_flag("open") {
+        map.insert("status".to_owned(), json!("open"));
+    }
+    Ok(CliExecution::Json(execute_meshrix_plugin_rpc(
+        None,
+        "task-set",
         &Value::Object(map),
     )?))
 }

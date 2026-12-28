@@ -445,6 +445,7 @@ impl CommandTable {
             mut required_json,
             option_flags,
             option_text,
+            option_text_values,
             mut option_json,
             pending_json,
         } = validated;
@@ -463,6 +464,7 @@ impl CommandTable {
             required_json,
             option_flags,
             option_text,
+            option_text_values,
             option_json,
         })
     }
@@ -479,6 +481,7 @@ struct ValidatedCommandArguments {
     required_json: BTreeMap<&'static str, Value>,
     option_flags: BTreeSet<&'static str>,
     option_text: BTreeMap<&'static str, String>,
+    option_text_values: BTreeMap<&'static str, Vec<String>>,
     option_json: BTreeMap<&'static str, Value>,
     pending_json: Vec<PendingJson>,
 }
@@ -491,6 +494,7 @@ pub struct AdmittedCommand {
     required_json: BTreeMap<&'static str, Value>,
     option_flags: BTreeSet<&'static str>,
     option_text: BTreeMap<&'static str, String>,
+    option_text_values: BTreeMap<&'static str, Vec<String>>,
     option_json: BTreeMap<&'static str, Value>,
 }
 
@@ -549,6 +553,13 @@ impl AdmittedCommand {
 
     pub fn option_text(&self, name: &str) -> Option<&str> {
         self.option_text.get(name).map(String::as_str)
+    }
+
+    pub fn option_texts(&self, name: &str) -> &[String] {
+        self.option_text_values
+            .get(name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     pub fn option_json(&self, name: &str) -> Option<&Value> {
@@ -612,6 +623,7 @@ fn validate_command_arguments(
     let required_json = BTreeMap::new();
     let mut option_flags = BTreeSet::new();
     let mut option_text = BTreeMap::new();
+    let mut option_text_values: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
     let option_json = BTreeMap::new();
     let mut pending_json = Vec::new();
     let mut cursor = path.len();
@@ -683,6 +695,10 @@ fn validate_command_arguments(
                     };
                     match spec.value_kind {
                         RequiredArgumentKind::Text => {
+                            option_text_values
+                                .entry(spec.name)
+                                .or_default()
+                                .push(raw.clone());
                             option_text.insert(spec.name, raw.clone());
                         }
                         RequiredArgumentKind::Json => pending_json.push(PendingJson {
@@ -718,6 +734,7 @@ fn validate_command_arguments(
         required_json,
         option_flags,
         option_text,
+        option_text_values,
         option_json,
         pending_json,
     })
@@ -3226,6 +3243,13 @@ fn build_command_table() -> CommandTable {
         value_kind: RequiredArgumentKind::Text,
         required: false,
     };
+    let opt_text_repeat = |name: &'static str| OptionSpec {
+        name,
+        arity: OptionArity::Value,
+        repeatable: true,
+        value_kind: RequiredArgumentKind::Text,
+        required: false,
+    };
     let opt_flag = |name: &'static str| OptionSpec {
         name,
         arity: OptionArity::Boolean,
@@ -3357,6 +3381,7 @@ fn build_command_table() -> CommandTable {
             opt_text("label"),
             opt_text("account-label"),
             opt_text("trusted-signers-json"),
+            opt_flag("discover-signers"),
             opt_stdin_json,
             opt_json_flag,
         ])),
@@ -3416,6 +3441,65 @@ fn build_command_table() -> CommandTable {
         cardinality: CommandCardinality::Options,
         handler: meshrix_and_room_blind::handle_meshrix_plan_get,
         help: "Fetch one authorized Meshrix plan and verify its single authoritative Pactium ledger head.",
+    });
+    table.register_command(CommandSpec {
+        source_module: "meshrix_and_room_blind.rs",
+        handler_name: "handle_meshrix_plan_upsert",
+        path: &["plugin", "meshrix", "plan-upsert"],
+        required_positionals: &[],
+        options: Box::leak(Box::new([
+            opt_text("plan-id"),
+            opt_text("title"),
+            opt_text("description"),
+            opt_text("status"),
+            opt_text_repeat("task"),
+            opt_text("tasks-json"),
+            opt_stdin_json,
+            opt_json_flag,
+        ])),
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: meshrix_and_room_blind::handle_meshrix_plan_upsert,
+        help: "Create or update an authorized Meshrix long-term plan and verify its Pactium head.",
+    });
+    table.register_command(CommandSpec {
+        source_module: "meshrix_and_room_blind.rs",
+        handler_name: "handle_meshrix_plan_patch",
+        path: &["plugin", "meshrix", "plan-patch"],
+        required_positionals: &[],
+        options: Box::leak(Box::new([
+            opt_text("plan-id"),
+            opt_text("title"),
+            opt_text("description"),
+            opt_text("status"),
+            opt_text_repeat("add-task"),
+            opt_text_repeat("complete-task"),
+            opt_stdin_json,
+            opt_json_flag,
+        ])),
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: meshrix_and_room_blind::handle_meshrix_plan_patch,
+        help: "Patch an authorized Meshrix plan (metadata, add/complete tasks) and verify its Pactium head.",
+    });
+    table.register_command(CommandSpec {
+        source_module: "meshrix_and_room_blind.rs",
+        handler_name: "handle_meshrix_task_set",
+        path: &["plugin", "meshrix", "task-set"],
+        required_positionals: &[],
+        options: Box::leak(Box::new([
+            opt_text("plan-id"),
+            opt_text("task-id"),
+            opt_text("status"),
+            opt_flag("done"),
+            opt_flag("open"),
+            opt_stdin_json,
+            opt_json_flag,
+        ])),
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: meshrix_and_room_blind::handle_meshrix_task_set,
+        help: "Set one task status on an authorized Meshrix plan after verified read-modify-write.",
     });
     table.register_command(CommandSpec {
         source_module: "meshrix_and_room_blind.rs",

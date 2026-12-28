@@ -92,6 +92,10 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
+    #[cfg(windows)]
+    {
+        lico_foundation::platform::file_security::harden_private_path(dir)?;
+    }
     Ok(())
 }
 
@@ -114,6 +118,10 @@ fn write_private_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     {
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(windows)]
+    {
+        lico_foundation::platform::file_security::harden_private_path(&tmp)?;
     }
     fs::rename(&tmp, path)?;
     Ok(())
@@ -162,25 +170,33 @@ fn http_agent() -> ureq::Agent {
         .build()
 }
 
-fn fetch_json_with_fallback(
-    binding: &PersistedMeshrixBinding,
+fn send_json_with_fallback(
+    origin: &str,
+    bearer_token: &str,
+    method: &str,
     candidate_paths: &[String],
+    body: Option<&Value>,
 ) -> Result<Value> {
     let agent = http_agent();
     let mut last_err = None;
     for path in candidate_paths {
-        let url = format!("{}{}", binding.origin, path);
-        match agent
-            .get(&url)
-            .set("Authorization", &format!("Bearer {}", binding.bearer_token))
-            .set("Accept", "application/json")
-            .call()
-        {
+        let url = format!("{origin}{path}");
+        let req = agent
+            .request(method, &url)
+            .set("Authorization", &format!("Bearer {bearer_token}"))
+            .set("Accept", "application/json");
+        let resp = match body {
+            Some(payload) => req
+                .set("Content-Type", "application/json")
+                .send_json(payload),
+            None => req.call(),
+        };
+        match resp {
             Ok(resp) => {
-                let body: Value = resp
+                let parsed: Value = resp
                     .into_json()
                     .map_err(|_| anyhow!("meshrix_response_invalid_json"))?;
-                return Ok(body);
+                return Ok(parsed);
             }
             Err(ureq::Error::Status(404, _)) => {
                 last_err = Some(anyhow!("meshrix_endpoint_not_found"));
@@ -198,6 +214,170 @@ fn fetch_json_with_fallback(
         }
     }
     Err(last_err.unwrap_or_else(|| anyhow!("meshrix_gateway_unreachable")))
+}
+
+fn fetch_json_with_fallback(
+    binding: &PersistedMeshrixBinding,
+    candidate_paths: &[String],
+) -> Result<Value> {
+    send_json_with_fallback(
+        &binding.origin,
+        &binding.bearer_token,
+        "GET",
+        candidate_paths,
+        None,
+    )
+}
+
+fn parse_trusted_signers_array(arr: &[Value]) -> Result<Vec<MeshrixTrustedSignerConfig>> {
+    arr.iter()
+        .map(|v| serde_json::from_value(v.clone()).context("meshrix_trusted_signer_invalid"))
+        .collect::<Result<Vec<_>>>()
+}
+
+fn extract_discovered_trusted_signers(body: &Value) -> Result<Vec<MeshrixTrustedSignerConfig>> {
+    let candidate = body
+        .get("trustedSigners")
+        .or_else(|| body.get("pactiumTrustedSigners"))
+        .or_else(|| body.get("signers"))
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty());
+    let arr = match candidate {
+        Some(arr) => arr,
+        None => body
+            .get("plans")
+            .or_else(|| body.get("items"))
+            .and_then(Value::as_array)
+            .and_then(|plans| {
+                plans.iter().find_map(|p| {
+                    p.get("trustedSigners")
+                        .or_else(|| p.get("pactiumTrustedSigners"))
+                        .and_then(Value::as_array)
+                        .filter(|arr| !arr.is_empty())
+                })
+            })
+            .ok_or_else(|| anyhow!("meshrix_trusted_signers_discovery_empty"))?,
+    };
+    let signers = parse_trusted_signers_array(arr)?;
+    ensure!(
+        !signers.is_empty(),
+        "meshrix_trusted_signers_discovery_empty"
+    );
+    for signer in &signers {
+        ensure!(
+            !signer.key_id.trim().is_empty() && !signer.public_key_b64.trim().is_empty(),
+            "meshrix_trusted_signer_invalid"
+        );
+        BASE64
+            .decode(&signer.public_key_b64)
+            .context("meshrix_trusted_signer_pubkey_invalid")?;
+    }
+    Ok(signers)
+}
+
+fn validate_plan_id(raw: &str) -> Result<String> {
+    let plan_id = raw.trim();
+    ensure!(!plan_id.is_empty(), "meshrix_plan_id_required");
+    ensure!(
+        plan_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.')),
+        "meshrix_plan_id_invalid"
+    );
+    Ok(plan_id.to_owned())
+}
+
+fn normalize_task_status(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => "open".to_owned(),
+        "done" | "complete" | "completed" => "completed".to_owned(),
+        "open" | "todo" | "ready" | "pending" => "open".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Parse a flat shorthand task string into a canonical task object:
+/// - `"t1[completed]=任务标题"` -> `{"id":"t1","title":"任务标题","status":"completed"}`
+/// - `"t1=任务标题"` -> `{"id":"t1","title":"任务标题","status":"open"}`
+/// - `"任务标题"` -> `{"id":"t-<short>","title":"任务标题","status":"open"}`
+pub fn parse_task_shorthand(raw: &str) -> Result<Value> {
+    let trimmed = raw.trim();
+    ensure!(!trimmed.is_empty(), "meshrix_task_empty");
+    if let Some((lhs, rhs)) = trimmed.split_once('=') {
+        let lhs = lhs.trim();
+        let title = rhs.trim();
+        ensure!(!title.is_empty(), "meshrix_task_title_required");
+        let (id, status) = if let Some((id_part, rest)) = lhs.split_once('[')
+            && let Some(status_part) = rest.strip_suffix(']')
+        {
+            (id_part.trim(), normalize_task_status(status_part))
+        } else {
+            (lhs, "open".to_owned())
+        };
+        ensure!(!id.is_empty(), "meshrix_task_id_required");
+        ensure!(
+            id.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.')),
+            "meshrix_task_id_invalid"
+        );
+        return Ok(json!({
+            "id": id,
+            "title": title,
+            "status": status,
+        }));
+    }
+    let short = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    Ok(json!({
+        "id": format!("t-{short}"),
+        "title": trimmed,
+        "status": "open",
+    }))
+}
+
+fn parse_task_value(val: &Value) -> Result<Value> {
+    match val {
+        Value::String(s) => parse_task_shorthand(s),
+        Value::Object(map) => {
+            let id = map
+                .get("id")
+                .or_else(|| map.get("taskId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("meshrix_task_id_required"))?;
+            ensure!(
+                id.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.')),
+                "meshrix_task_id_invalid"
+            );
+            let title = map
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("meshrix_task_title_required"))?;
+            let status = map
+                .get("status")
+                .and_then(Value::as_str)
+                .map(normalize_task_status)
+                .unwrap_or_else(|| "open".to_owned());
+            let mut out = map.clone();
+            out.insert("id".to_owned(), json!(id));
+            out.insert("title".to_owned(), json!(title));
+            out.insert("status".to_owned(), json!(status));
+            Ok(Value::Object(out))
+        }
+        _ => bail!("meshrix_task_invalid"),
+    }
+}
+
+fn parse_tasks_from_value(val: &Value) -> Result<Vec<Value>> {
+    match val {
+        Value::Array(arr) => arr.iter().map(parse_task_value).collect(),
+        Value::String(s) => Ok(vec![parse_task_shorthand(s)?]),
+        Value::Object(_) => Ok(vec![parse_task_value(val)?]),
+        _ => bail!("meshrix_tasks_invalid"),
+    }
 }
 
 /// Verify a `Meshrix` plan-tree `Pactium` proof payload directly against
@@ -450,13 +630,28 @@ pub fn bind_in(data_home: &Path, input: &Value) -> Result<Value> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let trusted_signers: Vec<MeshrixTrustedSignerConfig> = match input.get("trustedSigners") {
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .map(|v| serde_json::from_value(v.clone()).context("meshrix_trusted_signer_invalid"))
-            .collect::<Result<Vec<_>>>()?,
+    let mut trusted_signers: Vec<MeshrixTrustedSignerConfig> = match input.get("trustedSigners") {
+        Some(Value::Array(arr)) => parse_trusted_signers_array(arr)?,
         _ => Vec::new(),
     };
+    let discover_signers = input
+        .get("discoverSigners")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if trusted_signers.is_empty() && discover_signers {
+        let body = if let Some(snapshot) = input.get("offlinePlansSnapshot") {
+            snapshot.clone()
+        } else {
+            send_json_with_fallback(
+                &origin,
+                &bearer_token,
+                "GET",
+                &["/api/plans".to_owned(), "/api/v1/plans".to_owned()],
+                None,
+            )?
+        };
+        trusted_signers = extract_discovered_trusted_signers(&body)?;
+    }
     let now = now_unix_ms();
     let existing = load_binding(data_home)?;
     let bound_at_unix_ms = existing
@@ -576,46 +771,20 @@ pub fn get_plan(input: &Value) -> Result<Value> {
     get_plan_in(&data_home()?, input)
 }
 
-pub fn get_plan_in(data_home: &Path, input: &Value) -> Result<Value> {
-    let mut binding = require_binding(data_home)?;
-    let plan_id = input
-        .get("planId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("meshrix_plan_id_required"))?;
-    ensure!(
-        plan_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.')),
-        "meshrix_plan_id_invalid"
-    );
-
-    let allow_unverified_tofu = input
-        .get("allowUnverifiedTofu")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    let payload = if let Some(snapshot) = input.get("offlinePlanSnapshot") {
-        snapshot.clone()
-    } else {
-        fetch_json_with_fallback(
-            &binding,
-            &[
-                format!("/api/plans/{plan_id}"),
-                format!("/api/v1/plans/{plan_id}"),
-            ],
-        )?
-    };
-
+fn verify_and_persist_plan_response(
+    data_home: &Path,
+    mut binding: PersistedMeshrixBinding,
+    plan_id: &str,
+    payload: Value,
+    expected_prev_seq: Option<u64>,
+    expected_prev_root: Option<&str>,
+    allow_unverified_tofu: bool,
+) -> Result<Value> {
     let stored_prev = binding
         .verified_plan_heads
         .get(plan_id)
         .map(|h| (h.seq, Some(h.root.as_str())));
-    let caller_prev = input
-        .get("expectedPrevSeq")
-        .and_then(Value::as_u64)
-        .map(|seq| (seq, input.get("expectedPrevRoot").and_then(Value::as_str)));
+    let caller_prev = expected_prev_seq.map(|seq| (seq, expected_prev_root));
     let previous_verified = match (stored_prev, caller_prev) {
         (Some(a), Some(b)) => {
             if b.0 > a.0 {
@@ -690,6 +859,231 @@ pub fn get_plan_in(data_home: &Path, input: &Value) -> Result<Value> {
     }))
 }
 
+pub fn get_plan_in(data_home: &Path, input: &Value) -> Result<Value> {
+    let binding = require_binding(data_home)?;
+    let plan_id = validate_plan_id(input.get("planId").and_then(Value::as_str).unwrap_or(""))?;
+    let allow_unverified_tofu = input
+        .get("allowUnverifiedTofu")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let payload = if let Some(snapshot) = input.get("offlinePlanSnapshot") {
+        snapshot.clone()
+    } else {
+        fetch_json_with_fallback(
+            &binding,
+            &[
+                format!("/api/plans/{plan_id}"),
+                format!("/api/v1/plans/{plan_id}"),
+            ],
+        )?
+    };
+
+    verify_and_persist_plan_response(
+        data_home,
+        binding,
+        &plan_id,
+        payload,
+        input.get("expectedPrevSeq").and_then(Value::as_u64),
+        input.get("expectedPrevRoot").and_then(Value::as_str),
+        allow_unverified_tofu,
+    )
+}
+
+/// Create or replace an authorized long-term plan via `POST /api/plans`,
+/// verifying the returned `Pactium` ledger head before persisting it.
+pub fn upsert_plan(input: &Value) -> Result<Value> {
+    upsert_plan_in(&data_home()?, input)
+}
+
+pub fn upsert_plan_in(data_home: &Path, input: &Value) -> Result<Value> {
+    let binding = require_binding(data_home)?;
+    let plan_id = validate_plan_id(input.get("planId").and_then(Value::as_str).unwrap_or(""))?;
+    let mut body = serde_json::Map::new();
+    body.insert("planId".to_owned(), json!(plan_id));
+    if let Some(title) = input
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body.insert("title".to_owned(), json!(title));
+    }
+    if let Some(desc) = input
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body.insert("description".to_owned(), json!(desc));
+    }
+    if let Some(status) = input
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body.insert("status".to_owned(), json!(status));
+    }
+    if let Some(tasks_val) = input.get("tasks") {
+        let tasks = parse_tasks_from_value(tasks_val)?;
+        body.insert("tasks".to_owned(), Value::Array(tasks));
+    }
+
+    let payload = if let Some(snapshot) = input.get("offlinePlanSnapshot") {
+        snapshot.clone()
+    } else {
+        send_json_with_fallback(
+            &binding.origin,
+            &binding.bearer_token,
+            "POST",
+            &["/api/plans".to_owned(), "/api/v1/plans".to_owned()],
+            Some(&Value::Object(body)),
+        )?
+    };
+    verify_and_persist_plan_response(data_home, binding, &plan_id, payload, None, None, false)
+}
+
+/// Patch an authorized long-term plan via `PATCH /api/plans/{plan_id}`,
+/// verifying the returned `Pactium` ledger head before persisting it.
+pub fn patch_plan(input: &Value) -> Result<Value> {
+    patch_plan_in(&data_home()?, input)
+}
+
+pub fn patch_plan_in(data_home: &Path, input: &Value) -> Result<Value> {
+    let binding = require_binding(data_home)?;
+    let plan_id = validate_plan_id(input.get("planId").and_then(Value::as_str).unwrap_or(""))?;
+    let mut body = serde_json::Map::new();
+    if let Some(title) = input
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body.insert("title".to_owned(), json!(title));
+    }
+    if let Some(desc) = input
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body.insert("description".to_owned(), json!(desc));
+    }
+    if let Some(status) = input
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body.insert("status".to_owned(), json!(status));
+    }
+    if let Some(tasks_val) = input.get("tasks") {
+        body.insert(
+            "tasks".to_owned(),
+            Value::Array(parse_tasks_from_value(tasks_val)?),
+        );
+    }
+    if let Some(add_val) = input.get("addTasks").or_else(|| input.get("addTask")) {
+        body.insert(
+            "addTasks".to_owned(),
+            Value::Array(parse_tasks_from_value(add_val)?),
+        );
+    }
+    if let Some(complete_val) = input
+        .get("completeTasks")
+        .or_else(|| input.get("completeTask"))
+    {
+        let ids: Vec<Value> = match complete_val {
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(|s| json!(s))
+                .collect(),
+            Value::String(s) if !s.trim().is_empty() => vec![json!(s.trim())],
+            _ => bail!("meshrix_complete_tasks_invalid"),
+        };
+        body.insert("completeTasks".to_owned(), Value::Array(ids));
+    }
+
+    let payload = if let Some(snapshot) = input.get("offlinePlanSnapshot") {
+        snapshot.clone()
+    } else {
+        send_json_with_fallback(
+            &binding.origin,
+            &binding.bearer_token,
+            "PATCH",
+            &[
+                format!("/api/plans/{plan_id}"),
+                format!("/api/v1/plans/{plan_id}"),
+            ],
+            Some(&Value::Object(body)),
+        )?
+    };
+    verify_and_persist_plan_response(data_home, binding, &plan_id, payload, None, None, false)
+}
+
+/// Update one task's status after fetching and verifying the current plan head
+/// via `get_plan_in`, then patch via `PATCH /api/plans/{plan_id}` and verify
+/// the returned `Pactium` ledger head before persisting it.
+pub fn set_task_status(input: &Value) -> Result<Value> {
+    set_task_status_in(&data_home()?, input)
+}
+
+pub fn set_task_status_in(data_home: &Path, input: &Value) -> Result<Value> {
+    let plan_id = validate_plan_id(input.get("planId").and_then(Value::as_str).unwrap_or(""))?;
+    let task_id = input
+        .get("taskId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("meshrix_task_id_required"))?;
+    let new_status = normalize_task_status(
+        input
+            .get("status")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("meshrix_task_status_required"))?,
+    );
+
+    let current = get_plan_in(data_home, &json!({ "planId": plan_id }))?;
+    let mut tasks = current["tasks"]
+        .as_array()
+        .cloned()
+        .ok_or_else(|| anyhow!("meshrix_pactium_tasks_missing"))?;
+    let mut matched = false;
+    for task in &mut tasks {
+        let id = task
+            .get("id")
+            .or_else(|| task.get("taskId"))
+            .and_then(Value::as_str);
+        if id == Some(task_id)
+            && let Some(obj) = task.as_object_mut()
+        {
+            obj.insert("status".to_owned(), json!(new_status));
+            matched = true;
+        }
+    }
+    ensure!(matched, "meshrix_task_not_found");
+
+    let binding = require_binding(data_home)?;
+    let patch_body = json!({ "tasks": tasks });
+    let payload = if let Some(snapshot) = input.get("offlinePlanSnapshot") {
+        snapshot.clone()
+    } else {
+        send_json_with_fallback(
+            &binding.origin,
+            &binding.bearer_token,
+            "PATCH",
+            &[
+                format!("/api/plans/{plan_id}"),
+                format!("/api/v1/plans/{plan_id}"),
+            ],
+            Some(&patch_body),
+        )?
+    };
+    verify_and_persist_plan_response(data_home, binding, &plan_id, payload, None, None, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -707,14 +1101,14 @@ mod tests {
         let bound = bind_in(
             tmp.path(),
             &json!({
-                "origin": "https://hel1-gateway.meshrix.io/",
+                "origin": "https://gateway.meshrix.io/",
                 "bearerToken": "secret-meshrix-token-do-not-leak",
                 "accountLabel": "work-account",
             }),
         )
         .unwrap();
         assert_eq!(bound["bound"], true);
-        assert_eq!(bound["origin"], "https://hel1-gateway.meshrix.io");
+        assert_eq!(bound["origin"], "https://gateway.meshrix.io");
         assert!(!bound.to_string().contains("secret-meshrix-token"));
 
         let st = status_in(tmp.path()).unwrap();
@@ -925,5 +1319,219 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("meshrix_trusted_signers_required"));
+    }
+
+    fn sign_plan_response(
+        seed: &[u8; 32],
+        plan_id: &str,
+        title: &str,
+        seq: u64,
+        tasks: Vec<Value>,
+    ) -> Value {
+        let leaf_hashes: Vec<String> = tasks
+            .iter()
+            .map(|t| rfc6962_leaf_hash_value(t).unwrap())
+            .collect();
+        let root = compute_rfc6962_merkle_root(&leaf_hashes).unwrap();
+        let domain = ENVELOPE_DOMAIN_LEDGER_HEAD;
+        let core = json!({
+            "v": 1,
+            "cryptoSuite": PACTIUM_CRYPTO_SUITE,
+            "domain": domain,
+            "planId": plan_id,
+            "seq": seq,
+            "root": root,
+            "taskCount": tasks.len(),
+        });
+        let signing_input = envelope_signing_input(domain, &core).unwrap();
+        let sig = RustCryptoProvider.ml_dsa_87_sign(seed, &signing_input);
+        let mut envelope = core;
+        envelope["signatures"] = json!([{
+            "keyId": "meshrix-authority-1",
+            "alg": "ml-dsa-87",
+            "sig": BASE64.encode(&sig),
+        }]);
+        json!({
+            "planId": plan_id,
+            "title": title,
+            "tasks": tasks,
+            "pactiumHead": {
+                "seq": seq,
+                "root": root,
+                "leafHashes": leaf_hashes,
+                "envelope": envelope,
+            }
+        })
+    }
+
+    #[test]
+    fn parses_flat_shorthand_tasks() {
+        let t1 = parse_task_shorthand("t1=任务标题").unwrap();
+        assert_eq!(t1["id"], "t1");
+        assert_eq!(t1["title"], "任务标题");
+        assert_eq!(t1["status"], "open");
+
+        let t2 = parse_task_shorthand("t2[completed]=已完成").unwrap();
+        assert_eq!(t2["id"], "t2");
+        assert_eq!(t2["title"], "已完成");
+        assert_eq!(t2["status"], "completed");
+
+        let t3 = parse_task_shorthand("纯标题任务").unwrap();
+        assert!(t3["id"].as_str().unwrap().starts_with("t-"));
+        assert_eq!(t3["title"], "纯标题任务");
+        assert_eq!(t3["status"], "open");
+    }
+
+    #[test]
+    fn discover_signers_and_upsert_patch_task_set_verify_ml_dsa_87_and_advance_seq() {
+        let tmp = tempfile::tempdir().unwrap();
+        let seed = [0x77_u8; 32];
+        let pk = RustCryptoProvider.ml_dsa_87_public(&seed);
+        let pk_b64 = BASE64.encode(&pk);
+
+        let initial_tasks = vec![
+            json!({"id": "t1", "title": "Init", "status": "open"}),
+            json!({"id": "t2", "title": "Verify", "status": "completed"}),
+        ];
+        let seq1_resp =
+            sign_plan_response(&seed, "plan-write-1", "Long Term", 1, initial_tasks.clone());
+        let seq2_tasks = vec![
+            json!({"id": "t1", "title": "Init", "status": "open"}),
+            json!({"id": "t2", "title": "Verify", "status": "completed"}),
+            json!({"id": "t3", "title": "Ship", "status": "open"}),
+        ];
+        let seq2_resp = sign_plan_response(&seed, "plan-write-1", "Long Term", 2, seq2_tasks);
+        let seq3_tasks = vec![
+            json!({"id": "t1", "title": "Init", "status": "completed"}),
+            json!({"id": "t2", "title": "Verify", "status": "completed"}),
+            json!({"id": "t3", "title": "Ship", "status": "open"}),
+        ];
+        let seq3_resp = sign_plan_response(&seed, "plan-write-1", "Long Term", 3, seq3_tasks);
+
+        let discover_body = json!({
+            "trustedSigners": [{
+                "keyId": "meshrix-authority-1",
+                "alg": "ml-dsa-87",
+                "publicKeyB64": pk_b64,
+            }],
+            "plans": []
+        })
+        .to_string();
+        let seq1_body = seq1_resp.to_string();
+        let seq2_body = seq2_resp.to_string();
+        let seq3_body = seq3_resp.to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let replies = [
+                ("GET /api/plans", discover_body),
+                ("POST /api/plans", seq1_body),
+                ("PATCH /api/plans/plan-write-1", seq2_body.clone()),
+                ("GET /api/plans/plan-write-1", seq2_body),
+                ("PATCH /api/plans/plan-write-1", seq3_body),
+            ];
+            for (expected_line, body) in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0_u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    req.starts_with(expected_line),
+                    "expected {expected_line}, got: {}",
+                    req.lines().next().unwrap_or("")
+                );
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+
+        let bound = bind_in(
+            tmp.path(),
+            &json!({
+                "origin": format!("http://{addr}"),
+                "bearerToken": "scoped-tok-write",
+                "discoverSigners": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(bound["trustedSignerCount"], 1);
+
+        let upserted = upsert_plan_in(
+            tmp.path(),
+            &json!({
+                "planId": "plan-write-1",
+                "title": "Long Term",
+                "tasks": ["t1=Init", "t2[completed]=Verify"],
+            }),
+        )
+        .unwrap();
+        assert_eq!(upserted["pactiumVerification"]["verified"], true);
+        assert_eq!(upserted["pactiumVerification"]["headSeq"], 1);
+
+        let patched = patch_plan_in(
+            tmp.path(),
+            &json!({
+                "planId": "plan-write-1",
+                "addTasks": ["t3=Ship"],
+            }),
+        )
+        .unwrap();
+        assert_eq!(patched["pactiumVerification"]["verified"], true);
+        assert_eq!(patched["pactiumVerification"]["headSeq"], 2);
+
+        let toggled = set_task_status_in(
+            tmp.path(),
+            &json!({
+                "planId": "plan-write-1",
+                "taskId": "t1",
+                "status": "completed",
+            }),
+        )
+        .unwrap();
+        assert_eq!(toggled["pactiumVerification"]["verified"], true);
+        assert_eq!(toggled["pactiumVerification"]["headSeq"], 3);
+        assert_eq!(toggled["tasks"][0]["status"], "completed");
+
+        server.join().unwrap();
+
+        let persisted = load_binding(tmp.path()).unwrap().unwrap();
+        assert_eq!(persisted.verified_plan_heads["plan-write-1"].seq, 3);
+
+        // Stale rollback response on patch must fail closed!
+        let err = patch_plan_in(
+            tmp.path(),
+            &json!({
+                "planId": "plan-write-1",
+                "title": "Rollback Attempt",
+                "offlinePlanSnapshot": seq1_resp,
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("meshrix_pactium_rollback_detected")
+        );
+
+        // Empty discovery response must fail closed!
+        let tmp_empty = tempfile::tempdir().unwrap();
+        let err = bind_in(
+            tmp_empty.path(),
+            &json!({
+                "origin": format!("http://{addr}"),
+                "bearerToken": "tok",
+                "discoverSigners": true,
+                "offlinePlansSnapshot": { "plans": [] },
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("meshrix_trusted_signers_discovery_empty")
+        );
     }
 }
