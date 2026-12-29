@@ -4,6 +4,30 @@ version = 4
 
 [[package]]
 name = "a4aa"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c47703457ccb141fb1dfccc488001c902d86c7a916ba6abb6bccd905f8e3dcd"
+dependencies = [
+ "acop 0.2.1",
+ "agent-client-protocol",
+ "ahe 0.1.3",
+ "async-trait",
+ "command-group",
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror",
+ "token-usage-detector 0.2.2",
+ "tokio",
+ "tokio-util",
+ "ureq",
+]
+
+[[package]]
+name = "a4aa"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a3651880de51fd9fcb9f7cd132ab1fddb129e610f89194da59675659a0733985"
@@ -32,9 +56,18 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7f9c1cb9563769cdb96892bedc9f3eb0bae78220d2cd8082312f884f475785e"
 dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "a4aa-claude"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d56c30d3d25b9b58835fb1268c1415ba4d9d07a5188b36b8057ebdcff4d1bb2"
+dependencies = [
+ "a4aa 0.5.2",
 ]
 
 [[package]]
@@ -43,10 +76,19 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aea0cbe65fc06f29c408ec8e62c9643425e8598ca52ae46e34778022ac96693"
 dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
  "serde",
  "serde_json",
  "uuid",
+]
+
+[[package]]
+name = "a4aa-codex"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b46bb0cfd3a0888851278b2922e743a182ef72fdf2a95a272af78a7b2cd89c7c"
+dependencies = [
+ "a4aa 0.5.2",
 ]
 
 [[package]]
@@ -55,7 +97,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "37f97bf571b972b471daf4a44b8977d5ea258d750d3a5ca99ede7005cf091158"
 dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
  "serde",
  "serde_json",
 ]
@@ -66,7 +108,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2656544eaf19f1e9224edc307f8d05d72d929831a69a0ad64ff1f7b916fb65f"
 dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
 ]
 
 [[package]]
@@ -75,7 +117,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a0af063574d9f05ce32d16223087a6a4638cde4ec375446aa9342760f98ac8e1"
 dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
 ]
 
 [[package]]
@@ -84,7 +126,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e84b852cd61eea0e3b6ddc1e1a1cea82ca1c318492969fab807f399251959333"
 dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
 ]
 
 [[package]]
@@ -93,7 +135,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40362312a292f62cb05ee4c5aa3180814b2dd06ddaf6b2e5fa8f4ae46f01c184"
 dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
 ]
 
 [[package]]
@@ -102,10 +144,10 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7366d597e3c197c15b20575dff0c962dfa3a605dbd1c4555729878fade0ebc60"
 dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
  "a4aa-antigravity",
- "a4aa-claude",
- "a4aa-codex",
+ "a4aa-claude 0.6.0",
+ "a4aa-codex 0.6.0",
  "a4aa-command-code",
  "a4aa-copilot",
  "a4aa-cursor",
@@ -129,7 +171,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed0cd1fe2c32db939535ecc593d77ab4b329cc1827971c63eebe96dd86edb9bb"
 dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
  "serde",
  "serde_json",
 ]
@@ -140,7 +182,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1447f5c9cafee642ba3ae757d82b5847bc0424020bdddccf64410de19f0e56cf"
 dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
 ]
 
 [[package]]
@@ -149,7 +191,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c274478ee1a7fe1e72c55f013e2ed4d82ff3b70fa8917a1eddbc0dcb7bbf333f"
 dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
 ]
 
 [[package]]
@@ -158,7 +200,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f3794c254175fda17efe78ded8f89377fe4637d6751720d7bf2cd99a117315c"
 dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
  "serde",
  "serde_json",
 ]
@@ -169,7 +211,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8b299121aa230765e24ebe973cd33f75a8230fb03602c822caddfde546dab75"
 dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
  "serde",
  "serde_json",
  "url",
@@ -182,7 +224,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d42678b41276ea8bbcd9cd811cd1fd096142bfe7f278f467d4c0473613e40e7"
 dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
 ]
 
 [[package]]
@@ -191,7 +233,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf6e68a40bf54e3b943a4ae6d43662390d6fe4b3cde5b2e8eb7e7bd30113b8fc"
 dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
 ]
 
 [[package]]
@@ -200,7 +242,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dbf25bffc67db18542a916af3eba2acb35a40480e79423679611a5867eeac7cb"
 dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
  "serde",
  "serde_json",
  "uuid",
@@ -212,7 +254,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c5d4e0a0afdf84509026b4ad9fbb93c310488a40a10b545b85d8b3ae0bce4d82"
 dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
  "serde",
  "serde_json",
  "url",
@@ -225,7 +267,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "42d0750ac54546cb3a277287411747f02f2320a84517a5b06dd1d55f241c885a"
 dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
  "serde",
  "serde_json",
  "uuid",
@@ -321,7 +363,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "37f5e62c3ea2313d2f425f1c61db10c7b22187e7d0c352165eac8af75ec66bdf"
 dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
  "acop-usage-core",
  "regex",
  "rusqlite",
@@ -350,7 +392,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "59e9752cf60bcb8c83b4acc8aa767bb117b7c32843c8e1d3a10ba95fb576b4e9"
 dependencies = [
- "a4aa-claude",
+ "a4aa-claude 0.6.0",
  "acop 0.3.0",
  "serde",
  "serde_json",
@@ -363,7 +405,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "36646a940007281ad326ed76e2064304888e9f66f8034da653e6c10c34e8ca18"
 dependencies = [
- "a4aa-codex",
+ "a4aa-codex 0.6.0",
  "acop 0.3.0",
  "serde",
  "serde_json",
@@ -655,10 +697,10 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cbfae8e8c3e3380e1fb4ff16137a2bd1cae8dab3637c39977126a50effe08577"
 dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
  "a4aa-antigravity",
- "a4aa-claude",
- "a4aa-codex",
+ "a4aa-claude 0.6.0",
+ "a4aa-codex 0.6.0",
  "a4aa-command-code",
  "a4aa-copilot",
  "a4aa-cursor",
@@ -684,11 +726,22 @@ dependencies = [
 
 [[package]]
 name = "ahe"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e856130159c3379e0655eb428b153a27cd486e480cf340eb13f3f605c4bba9b"
+dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ahe"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9a81c5c43dec600891e1e486d469d00473b2508779ed4f24088c5c0cca6f7109"
 dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
  "regex",
  "serde",
  "serde_json",
@@ -878,6 +931,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
 
 [[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+
+[[package]]
 name = "async-trait"
 version = "0.1.92"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -954,6 +1013,19 @@ name = "bitflags"
 version = "2.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4388bee8683e3d04af747c73422af53102d2bd24d9eadb6cbc100baef4b43f8"
+
+[[package]]
+name = "blake3"
+version = "1.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
+dependencies = [
+ "arrayvec",
+ "cc",
+ "cfg-if",
+ "constant_time_eq",
+ "cpufeatures 0.3.0",
+]
 
 [[package]]
 name = "block-buffer"
@@ -1248,12 +1320,62 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
 
 [[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "convert_case"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "633458d4ef8c78b72454de2d54fd6ab2e60f9e02be22f3c6104cdc8a4e0fceb9"
 dependencies = [
  "unicode-segmentation",
+]
+
+[[package]]
+name = "cordinary"
+version = "0.3.0"
+source = "git+https://github.com/Sublica/Cordinary.git?rev=83c2a66d711059dc5d2236e6e317963d850b3e9f#83c2a66d711059dc5d2236e6e317963d850b3e9f"
+dependencies = [
+ "chacha20poly1305 0.11.0",
+ "ed25519-dalek 3.0.0",
+ "getrandom 0.4.3",
+ "hkdf 0.13.0",
+ "hmac 0.13.0",
+ "ml-dsa",
+ "ml-kem",
+ "ryu-js",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "unicode-normalization",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "cordinary-client"
+version = "0.3.0"
+source = "git+https://github.com/Sublica/Cordinary.git?rev=83c2a66d711059dc5d2236e6e317963d850b3e9f#83c2a66d711059dc5d2236e6e317963d850b3e9f"
+dependencies = [
+ "cordinary",
+ "futures-util",
+ "getrandom 0.4.3",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "url",
+ "webpki-roots 1.0.11",
+ "zeroize",
 ]
 
 [[package]]
@@ -2712,9 +2834,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.186"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libdbus-sys"
@@ -2743,67 +2865,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "lico-catalog-convergence"
-version = "0.5.0"
+name = "lico"
+version = "0.6.1"
 dependencies = [
- "anyhow",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "time",
-]
-
-[[package]]
-name = "licoarc"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40b4fe371118f8aa2822a795b55ae395c77f1df29f173ec1408e7d2efcb8576a"
-dependencies = [
- "chacha20poly1305 0.11.0",
- "ed25519-dalek 3.0.0",
- "hkdf 0.13.0",
- "hmac 0.13.0",
- "ml-dsa",
- "ml-kem",
- "ryu-js",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "x25519-dalek",
- "zeroize",
-]
-
-[[package]]
-name = "licoarc-client"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8bb36b7a370b736b6f095f409a52b5ff95fa9eff59db3fd105c482203c79436"
-dependencies = [
- "anyhow",
- "futures-util",
- "getrandom 0.4.3",
- "licoarc",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite",
- "url",
- "webpki-roots 1.0.11",
- "zeroize",
-]
-
-[[package]]
-name = "licoup"
-version = "0.5.0"
-dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
  "a4aa-antigravity",
- "a4aa-claude",
- "a4aa-codex",
+ "a4aa-claude 0.6.0",
+ "a4aa-codex 0.6.0",
  "a4aa-copilot",
  "a4aa-devin",
  "a4aa-dsh",
@@ -2831,13 +2899,15 @@ dependencies = [
  "acop-pi",
  "acop-usage-source 0.3.0",
  "agent-statistics 0.5.0",
- "ahe",
+ "ahe 0.2.0",
  "anyhow",
  "balance-detector",
  "base64 0.22.1",
  "block2",
  "chacha20poly1305 0.10.1",
  "command-group",
+ "cordinary",
+ "cordinary-client",
  "core-foundation",
  "core-foundation-sys",
  "credential-lease",
@@ -2852,30 +2922,36 @@ dependencies = [
  "icu_segmenter",
  "interprocess",
  "libc",
+ "lico-a4aa-bridge",
+ "lico-agent-adapter-sdk",
+ "lico-agent-drivers",
+ "lico-agent-lico-agent",
+ "lico-agent-lico-core",
+ "lico-agent-runtime",
+ "lico-agent-targets",
+ "lico-application",
  "lico-catalog-convergence",
- "licoarc-client",
- "licoup-a4aa-bridge",
- "licoup-agent-adapter-sdk",
- "licoup-agent-adapters",
- "licoup-agent-drivers",
- "licoup-agent-lico-agent",
- "licoup-agent-lico-core",
- "licoup-agent-runtime",
- "licoup-agent-targets",
- "licoup-application",
- "licoup-client-state",
- "licoup-conversation",
- "licoup-extension-contracts",
- "licoup-foundation",
- "licoup-model-catalog",
- "licoup-platform-bridges",
- "licoup-private-gateway",
- "licoup-project",
- "licoup-public-gateway",
- "licoup-state-machine-codegen",
- "licoup-workflow",
- "licoup-workflow-runtime",
- "licoup-workflow-store",
+ "lico-client-state",
+ "lico-contracts",
+ "lico-conversation",
+ "lico-conversation-host",
+ "lico-custody",
+ "lico-extension-contracts",
+ "lico-extensions-host",
+ "lico-foundation",
+ "lico-llm-gateway",
+ "lico-mcp",
+ "lico-model-catalog",
+ "lico-network",
+ "lico-private-gateway",
+ "lico-project",
+ "lico-public-gateway",
+ "lico-runtime-adapters",
+ "lico-sandbox",
+ "lico-state-machine-codegen",
+ "lico-workflow",
+ "lico-workflow-runtime",
+ "lico-workflow-store",
  "log",
  "metera-sdk 0.3.0",
  "mime_guess",
@@ -2913,53 +2989,47 @@ dependencies = [
 ]
 
 [[package]]
-name = "licoup-a4aa-bridge"
-version = "0.5.0"
+name = "lico-a4aa-bridge"
+version = "0.6.1"
 dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
  "a4aa-dialects",
  "acop-usage-core",
  "agents-with-profiles",
- "ahe",
+ "ahe 0.2.0",
+ "rusqlite",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "virtual-agent",
 ]
 
 [[package]]
-name = "licoup-agent-adapter-sdk"
-version = "0.5.0"
+name = "lico-agent-adapter-sdk"
+version = "0.6.1"
 dependencies = [
- "licoup-state-machine-codegen",
+ "lico-state-machine-codegen",
  "serde",
  "serde_json",
  "sha2 0.10.9",
 ]
 
 [[package]]
-name = "licoup-agent-adapters"
-version = "0.5.0"
-dependencies = [
- "licoup-agent-runtime",
-]
-
-[[package]]
-name = "licoup-agent-drivers"
-version = "0.5.0"
+name = "lico-agent-drivers"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "fs2",
- "licoup-a4aa-bridge",
- "licoup-agent-adapter-sdk",
- "licoup-agent-adapters",
- "licoup-agent-runtime",
- "licoup-agent-targets",
- "licoup-application",
- "licoup-client-state",
- "licoup-conversation",
- "licoup-foundation",
- "licoup-state-machine-codegen",
+ "lico-a4aa-bridge",
+ "lico-agent-adapter-sdk",
+ "lico-agent-runtime",
+ "lico-agent-targets",
+ "lico-application",
+ "lico-client-state",
+ "lico-conversation",
+ "lico-foundation",
+ "lico-state-machine-codegen",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2970,71 +3040,89 @@ dependencies = [
 ]
 
 [[package]]
-name = "licoup-agent-lico-agent"
-version = "0.5.0"
+name = "lico-agent-lico-agent"
+version = "0.6.1"
 dependencies = [
- "licoup-agent-adapter-sdk",
- "licoup-agent-lico-core",
- "licoup-agent-targets",
- "licoup-extension-contracts",
- "licoup-foundation",
+ "lico-agent-adapter-sdk",
+ "lico-agent-lico-core",
+ "lico-agent-targets",
+ "lico-extension-contracts",
+ "lico-foundation",
  "serde_json",
  "uuid",
 ]
 
 [[package]]
-name = "licoup-agent-lico-core"
-version = "0.5.0"
+name = "lico-agent-lico-core"
+version = "0.6.1"
 dependencies = [
- "licoup-foundation",
+ "lico-foundation",
  "serde_json",
  "uuid",
 ]
 
 [[package]]
-name = "licoup-agent-runtime"
-version = "0.5.0"
+name = "lico-agent-runtime"
+version = "0.6.1"
 dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
+ "anyhow",
+ "base64 0.22.1",
+ "orditela-sdk",
  "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
-name = "licoup-agent-targets"
-version = "0.5.0"
+name = "lico-agent-targets"
+version = "0.6.1"
 dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
  "a4aa-devin",
  "a4aa-dsh",
  "a4aa-factory",
  "anyhow",
  "libc",
- "licoup-agent-lico-core",
- "licoup-client-state",
- "licoup-foundation",
+ "lico-agent-lico-core",
+ "lico-client-state",
+ "lico-foundation",
  "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
  "toml 0.8.23",
  "uuid",
 ]
 
 [[package]]
-name = "licoup-application"
-version = "0.5.0"
+name = "lico-application"
+version = "0.6.1"
 dependencies = [
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "licoup-client-state"
-version = "0.5.0"
+name = "lico-catalog-convergence"
+version = "0.6.1"
+dependencies = [
+ "anyhow",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "time",
+]
+
+[[package]]
+name = "lico-client-state"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "collection-store 0.2.1",
  "fs2",
- "licoup-foundation",
+ "lico-foundation",
  "nix 0.27.1",
  "regex",
  "serde",
@@ -3043,18 +3131,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "licoup-collaboration"
-version = "0.5.0"
+name = "lico-contracts"
+version = "0.6.1"
 dependencies = [
- "anyhow",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "thiserror",
 ]
 
 [[package]]
-name = "licoup-conversation"
-version = "0.5.0"
+name = "lico-conversation"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "aor",
@@ -3066,9 +3153,9 @@ dependencies = [
  "aor-resource",
  "aor-verify",
  "aor-wait",
- "licoup-application",
- "licoup-foundation",
- "licoup-state-machine-codegen",
+ "lico-application",
+ "lico-foundation",
+ "lico-state-machine-codegen",
  "proptest",
  "rusqlite",
  "serde",
@@ -3080,10 +3167,150 @@ dependencies = [
 ]
 
 [[package]]
-name = "licoup-extension-contracts"
-version = "0.5.0"
+name = "lico-conversation-host"
+version = "0.6.1"
 dependencies = [
- "licoup-application",
+ "a4aa 0.6.0",
+ "a4aa-antigravity",
+ "a4aa-claude 0.6.0",
+ "a4aa-codex 0.6.0",
+ "a4aa-copilot",
+ "a4aa-devin",
+ "a4aa-dsh",
+ "a4aa-factory",
+ "a4aa-hermes",
+ "a4aa-kilo-code",
+ "a4aa-kimi-code",
+ "a4aa-open-claw",
+ "a4aa-opencode",
+ "a4aa-pi",
+ "acativa",
+ "acop 0.3.0",
+ "acop-antigravity",
+ "acop-claude",
+ "acop-codex",
+ "acop-copilot",
+ "acop-devin",
+ "acop-dsh",
+ "acop-factory",
+ "acop-hermes",
+ "acop-kilo-code",
+ "acop-kimi-code",
+ "acop-openclaw",
+ "acop-opencode",
+ "acop-pi",
+ "acop-usage-source 0.3.0",
+ "agent-statistics 0.5.0",
+ "ahe 0.2.0",
+ "anyhow",
+ "balance-detector",
+ "base64 0.22.1",
+ "chacha20poly1305 0.10.1",
+ "command-group",
+ "ed25519-dalek 2.2.0",
+ "flate2",
+ "fs2",
+ "hkdf 0.12.4",
+ "icu_segmenter",
+ "interprocess",
+ "libc",
+ "lico-a4aa-bridge",
+ "lico-agent-adapter-sdk",
+ "lico-agent-drivers",
+ "lico-agent-lico-agent",
+ "lico-agent-lico-core",
+ "lico-agent-runtime",
+ "lico-agent-targets",
+ "lico-application",
+ "lico-catalog-convergence",
+ "lico-client-state",
+ "lico-contracts",
+ "lico-conversation",
+ "lico-foundation",
+ "lico-model-catalog",
+ "lico-network",
+ "lico-private-gateway",
+ "lico-project",
+ "lico-runtime-adapters",
+ "lico-sandbox",
+ "lico-workflow",
+ "lico-workflow-runtime",
+ "lico-workflow-store",
+ "log",
+ "metera-sdk 0.3.0",
+ "nix 0.27.1",
+ "orditela-sdk",
+ "rand_chacha 0.3.1",
+ "rand_core 0.6.4",
+ "regex",
+ "rusqlite",
+ "same-file",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tar",
+ "tempfile",
+ "thiserror",
+ "time",
+ "toml 0.8.23",
+ "trash",
+ "ureq",
+ "url",
+ "uuid",
+ "widestring",
+ "windows-sys 0.61.2",
+ "zeroize",
+ "zip",
+ "zstd",
+]
+
+[[package]]
+name = "lico-custody"
+version = "0.6.1"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "block2",
+ "chacha20poly1305 0.10.1",
+ "cordinary",
+ "core-foundation",
+ "core-foundation-sys",
+ "credential-lease",
+ "credential-lease-keychain",
+ "dbus-secret-service",
+ "hkdf 0.12.4",
+ "interprocess",
+ "libc",
+ "lico-contracts",
+ "lico-foundation",
+ "lico-private-gateway",
+ "nix 0.27.1",
+ "objc2",
+ "objc2-foundation",
+ "objc2-local-authentication",
+ "rand_core 0.6.4",
+ "security-framework",
+ "security-framework-sys",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "time",
+ "uuid",
+ "widestring",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "lico-extension-contracts"
+version = "0.6.1"
+dependencies = [
+ "lico-application",
  "regex",
  "semver",
  "serde",
@@ -3093,8 +3320,37 @@ dependencies = [
 ]
 
 [[package]]
-name = "licoup-foundation"
-version = "0.5.0"
+name = "lico-extensions-host"
+version = "0.6.1"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chacha20poly1305 0.10.1",
+ "ed25519-dalek 2.2.0",
+ "fs2",
+ "libc",
+ "lico-application",
+ "lico-extension-contracts",
+ "lico-foundation",
+ "lico-state-machine-codegen",
+ "rand_core 0.6.4",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "time",
+ "ureq",
+ "url",
+ "uuid",
+ "zeroize",
+ "zip",
+]
+
+[[package]]
+name = "lico-foundation"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3115,12 +3371,54 @@ dependencies = [
 ]
 
 [[package]]
-name = "licoup-model-catalog"
-version = "0.5.0"
+name = "lico-llm-gateway"
+version = "0.6.1"
+dependencies = [
+ "anyhow",
+ "credential-lease",
+ "libc",
+ "lico-agent-targets",
+ "lico-contracts",
+ "lico-custody",
+ "lico-extension-contracts",
+ "lico-foundation",
+ "lico-private-gateway",
+ "nix 0.27.1",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lico-mcp"
+version = "0.6.1"
+dependencies = [
+ "anyhow",
+ "fs2",
+ "lico-application",
+ "lico-contracts",
+ "lico-foundation",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "time",
+ "toml 0.8.23",
+ "ureq",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "lico-model-catalog"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "flate2",
- "licoup-foundation",
+ "lico-foundation",
  "regex",
  "serde",
  "serde_json",
@@ -3132,16 +3430,40 @@ dependencies = [
 ]
 
 [[package]]
-name = "licoup-platform-bridges"
-version = "0.5.0"
+name = "lico-network"
+version = "0.6.1"
 dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "cordinary",
+ "cordinary-client",
+ "fs2",
+ "libc",
+ "lico-contracts",
+ "lico-custody",
+ "lico-extension-contracts",
+ "lico-foundation",
+ "lico-llm-gateway",
+ "lico-private-gateway",
+ "lico-public-gateway",
+ "log",
+ "rand_core 0.6.4",
+ "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "time",
+ "tokio",
+ "ureq",
+ "url",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
-name = "licoup-private-gateway"
-version = "0.5.0"
+name = "lico-private-gateway"
+version = "0.6.1"
 dependencies = [
  "a4mp",
  "agent-statistics 0.5.0",
@@ -3155,8 +3477,8 @@ dependencies = [
  "futures",
  "http",
  "libc",
- "licoup-extension-contracts",
- "licoup-foundation",
+ "lico-extension-contracts",
+ "lico-foundation",
  "rand_core 0.6.4",
  "serde",
  "serde_json",
@@ -3168,11 +3490,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "licoup-project"
-version = "0.5.0"
+name = "lico-project"
+version = "0.6.1"
 dependencies = [
  "anyhow",
- "licoup-foundation",
+ "lico-foundation",
  "rusqlite",
  "serde",
  "serde_json",
@@ -3180,43 +3502,103 @@ dependencies = [
 ]
 
 [[package]]
-name = "licoup-public-gateway"
-version = "0.5.0"
+name = "lico-public-gateway"
+version = "0.6.1"
 dependencies = [
  "a4mc",
  "a4mc-telegram",
  "anyhow",
  "fairliny-registrar",
- "licoup-application",
- "licoup-extension-contracts",
- "licoup-foundation",
+ "lico-application",
+ "lico-extension-contracts",
+ "lico-foundation",
  "serde_json",
+ "sha2 0.10.9",
  "uuid",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
-name = "licoup-public-gateway-entry"
-version = "0.5.0"
+name = "lico-public-gateway-entry"
+version = "0.6.1"
 dependencies = [
  "anyhow",
- "licoup",
- "licoup-foundation",
- "licoup-public-gateway",
+ "lico-foundation",
+ "lico-public-gateway",
  "serde_json",
 ]
 
 [[package]]
-name = "licoup-state-machine-codegen"
-version = "0.5.0"
+name = "lico-runtime-adapters"
+version = "0.6.1"
+dependencies = [
+ "a4aa 0.6.0",
+ "a4aa-antigravity",
+ "a4aa-claude 0.6.0",
+ "a4aa-codex 0.6.0",
+ "a4aa-copilot",
+ "a4aa-devin",
+ "a4aa-dsh",
+ "a4aa-factory",
+ "a4aa-hermes",
+ "a4aa-kilo-code",
+ "a4aa-kimi-code",
+ "a4aa-open-claw",
+ "a4aa-opencode",
+ "a4aa-pi",
+ "acop-antigravity",
+ "acop-codex",
+ "acop-pi",
+ "anyhow",
+ "balance-detector",
+ "base64 0.22.1",
+ "command-group",
+ "cordinary-client",
+ "lico-a4aa-bridge",
+ "lico-agent-adapter-sdk",
+ "lico-agent-drivers",
+ "lico-agent-lico-agent",
+ "lico-agent-lico-core",
+ "lico-agent-targets",
+ "lico-catalog-convergence",
+ "lico-client-state",
+ "lico-contracts",
+ "lico-conversation",
+ "lico-foundation",
+ "lico-model-catalog",
+ "lico-private-gateway",
+ "nix 0.27.1",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "time",
+ "trash",
+ "ureq",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "lico-sandbox"
+version = "0.6.1"
+dependencies = [
+ "anyhow",
+ "uuid",
+]
+
+[[package]]
+name = "lico-state-machine-codegen"
+version = "0.6.1"
 dependencies = [
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "licoup-workflow"
-version = "0.5.0"
+name = "lico-workflow"
+version = "0.6.1"
 dependencies = [
  "acativa",
  "anyhow",
@@ -3226,17 +3608,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "licoup-workflow-runtime"
-version = "0.5.0"
+name = "lico-workflow-runtime"
+version = "0.6.1"
 dependencies = [
  "acativa",
  "anyhow",
  "fs2",
- "licoup-conversation",
- "licoup-foundation",
- "licoup-model-catalog",
- "licoup-workflow",
- "licoup-workflow-store",
+ "lico-conversation",
+ "lico-foundation",
+ "lico-model-catalog",
+ "lico-workflow",
+ "lico-workflow-store",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3245,13 +3627,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "licoup-workflow-store"
-version = "0.5.0"
+name = "lico-workflow-store"
+version = "0.6.1"
 dependencies = [
  "acativa",
  "anyhow",
- "licoup-foundation",
- "licoup-workflow",
+ "lico-foundation",
+ "lico-workflow",
  "rusqlite",
  "serde",
  "serde_json",
@@ -3639,6 +4021,85 @@ name = "opaque-debug"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
+
+[[package]]
+name = "orditela-core"
+version = "0.1.0"
+source = "git+https://github.com/Sublica/Orditela.git?rev=a74f2ec6c6e869144a93e6a019b516e02296f832#a74f2ec6c6e869144a93e6a019b516e02296f832"
+
+[[package]]
+name = "orditela-evolution"
+version = "0.1.0"
+source = "git+https://github.com/Sublica/Orditela.git?rev=a74f2ec6c6e869144a93e6a019b516e02296f832#a74f2ec6c6e869144a93e6a019b516e02296f832"
+dependencies = [
+ "orditela-policy-eval",
+ "orditela-policy-ir",
+ "serde",
+ "sha2 0.10.9",
+ "wasmi",
+]
+
+[[package]]
+name = "orditela-policy-eval"
+version = "0.1.0"
+source = "git+https://github.com/Sublica/Orditela.git?rev=a74f2ec6c6e869144a93e6a019b516e02296f832#a74f2ec6c6e869144a93e6a019b516e02296f832"
+dependencies = [
+ "orditela-policy-ir",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "orditela-policy-ir"
+version = "0.1.0"
+source = "git+https://github.com/Sublica/Orditela.git?rev=a74f2ec6c6e869144a93e6a019b516e02296f832#a74f2ec6c6e869144a93e6a019b516e02296f832"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "orditela-sandbox"
+version = "0.1.0"
+source = "git+https://github.com/Sublica/Orditela.git?rev=a74f2ec6c6e869144a93e6a019b516e02296f832#a74f2ec6c6e869144a93e6a019b516e02296f832"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "orditela-sdk"
+version = "0.1.0"
+source = "git+https://github.com/Sublica/Orditela.git?rev=a74f2ec6c6e869144a93e6a019b516e02296f832#a74f2ec6c6e869144a93e6a019b516e02296f832"
+dependencies = [
+ "a4aa 0.5.2",
+ "a4aa-claude 0.5.0",
+ "a4aa-codex 0.5.0",
+ "base64 0.22.1",
+ "orditela-core",
+ "orditela-evolution",
+ "orditela-policy-eval",
+ "orditela-policy-ir",
+ "orditela-sandbox",
+ "orditela-shell",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "orditela-shell"
+version = "0.1.0"
+source = "git+https://github.com/Sublica/Orditela.git?rev=a74f2ec6c6e869144a93e6a019b516e02296f832#a74f2ec6c6e869144a93e6a019b516e02296f832"
+dependencies = [
+ "orditela-core",
+ "orditela-sandbox",
+]
 
 [[package]]
 name = "parking"
@@ -4160,9 +4621,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.4"
+version = "1.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190"
+checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
 dependencies = [
  "bitflags 2.13.0",
  "errno",
@@ -4684,9 +5145,9 @@ dependencies = [
 [[package]]
 name = "telostate"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9bd4703f84939e0d598bc26e2dd908b75452a5bb752df9205960f760aa5bebf"
+source = "git+https://github.com/Unka-Malloc/Telostate.git?rev=95e9b1b795c8731bd38f848bbb1478c08d5e4f5c#95e9b1b795c8731bd38f848bbb1478c08d5e4f5c"
 dependencies = [
+ "blake3",
  "rusqlite",
  "serde",
  "serde_json",
@@ -5118,6 +5579,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
 
 [[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
+
+[[package]]
 name = "unicode-segmentation"
 version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5239,7 +5709,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ad06bd5ab143cb47862309bda85e3592e7a840164e113090c92bd6e573df4e62"
 dependencies = [
- "a4aa",
+ "a4aa 0.6.0",
  "agents-with-profiles",
  "serde",
  "serde_json",
