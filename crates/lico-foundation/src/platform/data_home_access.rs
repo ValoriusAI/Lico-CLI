@@ -40,17 +40,81 @@ impl Drop for ProcessDataHomeAccess {
     }
 }
 
+struct LockedFile(Option<File>);
+
+impl LockedFile {
+    fn lock_shared(file: File) -> io::Result<Self> {
+        FileExt::lock_shared(&file)?;
+        Ok(Self(Some(file)))
+    }
+
+    fn try_lock_shared(file: File) -> io::Result<Self> {
+        FileExt::try_lock_shared(&file)?;
+        Ok(Self(Some(file)))
+    }
+
+    fn lock_exclusive(file: File) -> io::Result<Self> {
+        FileExt::lock_exclusive(&file)?;
+        Ok(Self(Some(file)))
+    }
+
+    fn try_lock_exclusive(file: File) -> io::Result<Self> {
+        FileExt::try_lock_exclusive(&file)?;
+        Ok(Self(Some(file)))
+    }
+
+    fn unlock(mut self) -> io::Result<()> {
+        if let Some(file) = self.0.take() {
+            FileExt::unlock(&file)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        // Explicit `flock(LOCK_UN)` releases the kernel open-file-description lock
+        // immediately, even if a concurrent thread is mid-`fork()..execve()` and a
+        // short-lived child briefly holds a duplicated descriptor.
+        if let Some(file) = self.0.take() {
+            let _ = FileExt::unlock(&file);
+        }
+    }
+}
+
 /// The exclusive authority held while the selected root is copied and saved.
 pub struct DataHomeRelocationLease {
-    _admission: File,
-    _access: File,
+    // `_access` is declared before `_admission` so dropping the lease unlocks
+    // the access lock before reopening the admission barrier.
+    _access: LockedFile,
+    _admission: LockedFile,
+}
+
+#[cfg(all(test, unix))]
+impl DataHomeRelocationLease {
+    fn duplicate_descriptors(&self) -> (File, File) {
+        (
+            self._admission
+                .0
+                .as_ref()
+                .expect("admission lock held")
+                .try_clone()
+                .expect("dup admission fd"),
+            self._access
+                .0
+                .as_ref()
+                .expect("access lock held")
+                .try_clone()
+                .expect("dup access fd"),
+        )
+    }
 }
 
 /// Admission barrier held while owned services stop. Existing process leases
 /// may drain, but no new root users can start before the exclusive access
 /// lease is acquired.
 pub struct DataHomeRelocationAdmission {
-    _admission: File,
+    _admission: LockedFile,
     access_path: PathBuf,
 }
 
@@ -59,26 +123,28 @@ impl DataHomeRelocationAdmission {
     /// closed. The barrier prevents a new reader from racing this observation.
     pub fn process_access_drained(&self) -> Result<bool> {
         let access = open_lock(&self.access_path)?;
-        match FileExt::try_lock_exclusive(&access) {
-            Ok(()) => Ok(true),
+        match LockedFile::try_lock_exclusive(access) {
+            Ok(guard) => {
+                let _ = guard.unlock();
+                Ok(true)
+            }
             Err(error) if lock_is_contended(&error) => Ok(false),
             Err(_) => Err(anyhow!("data-home relocation lease failed")),
         }
     }
 
     pub fn wait_for_process_access(self) -> Result<DataHomeRelocationLease> {
-        let access = open_lock(&self.access_path)?;
-        FileExt::lock_exclusive(&access)
+        let access = LockedFile::lock_exclusive(open_lock(&self.access_path)?)
             .map_err(|_| anyhow!("data-home relocation lease failed"))?;
         Ok(DataHomeRelocationLease {
-            _admission: self._admission,
             _access: access,
+            _admission: self._admission,
         })
     }
 }
 
 struct DataHomeAccessLease {
-    _access: File,
+    _access: LockedFile,
 }
 
 /// Acquire the shared process lease from the current per-user locator area.
@@ -143,20 +209,21 @@ fn coordination_paths(locator: &Path) -> Result<(PathBuf, PathBuf)> {
 
 fn acquire_data_home_access_at(locator: &Path) -> Result<DataHomeAccessLease> {
     let (admission_path, access_path) = prepare_coordination_files(locator)?;
-    let admission = open_lock(&admission_path)?;
     // Readers must not queue behind an active relocation barrier. A process
     // admitted after the barrier releases could still carry an old inherited
     // LICOUP_HOME and write the source after the locator has switched.
-    match FileExt::try_lock_shared(&admission) {
-        Ok(()) => {}
+    let admission = match LockedFile::try_lock_shared(open_lock(&admission_path)?) {
+        Ok(guard) => guard,
         Err(error) if lock_is_contended(&error) => {
             bail!("data-home relocation is in progress")
         }
         Err(_) => bail!("data-home access admission failed"),
-    }
-    let access = open_lock(&access_path)?;
-    FileExt::lock_shared(&access).map_err(|_| anyhow!("data-home access lease failed"))?;
-    FileExt::unlock(&admission).map_err(|_| anyhow!("data-home access admission failed"))?;
+    };
+    let access = LockedFile::lock_shared(open_lock(&access_path)?)
+        .map_err(|_| anyhow!("data-home access lease failed"))?;
+    admission
+        .unlock()
+        .map_err(|_| anyhow!("data-home access admission failed"))?;
     Ok(DataHomeAccessLease { _access: access })
 }
 
@@ -174,8 +241,7 @@ fn acquire_data_home_relocation_admission_at(
     locator: &Path,
 ) -> Result<DataHomeRelocationAdmission> {
     let (admission_path, access_path) = prepare_coordination_files(locator)?;
-    let admission = open_lock(&admission_path)?;
-    FileExt::lock_exclusive(&admission)
+    let admission = LockedFile::lock_exclusive(open_lock(&admission_path)?)
         .map_err(|_| anyhow!("data-home relocation admission failed"))?;
     Ok(DataHomeRelocationAdmission {
         _admission: admission,
@@ -186,19 +252,19 @@ fn acquire_data_home_relocation_admission_at(
 #[cfg(test)]
 fn try_acquire_data_home_access_at(locator: &Path) -> Result<Option<DataHomeAccessLease>> {
     let (admission_path, access_path) = prepare_coordination_files(locator)?;
-    let admission = open_lock(&admission_path)?;
-    match FileExt::try_lock_shared(&admission) {
-        Ok(()) => {}
+    let admission = match LockedFile::try_lock_shared(open_lock(&admission_path)?) {
+        Ok(guard) => guard,
         Err(error) if lock_is_contended(&error) => return Ok(None),
         Err(_) => return Err(anyhow!("data-home access admission failed")),
-    }
-    let access = open_lock(&access_path)?;
-    match FileExt::try_lock_shared(&access) {
-        Ok(()) => {}
+    };
+    let access = match LockedFile::try_lock_shared(open_lock(&access_path)?) {
+        Ok(guard) => guard,
         Err(error) if lock_is_contended(&error) => return Ok(None),
         Err(_) => return Err(anyhow!("data-home access lease failed")),
-    }
-    FileExt::unlock(&admission).map_err(|_| anyhow!("data-home access admission failed"))?;
+    };
+    admission
+        .unlock()
+        .map_err(|_| anyhow!("data-home access admission failed"))?;
     Ok(Some(DataHomeAccessLease { _access: access }))
 }
 
@@ -206,21 +272,19 @@ fn try_acquire_data_home_relocation_lease_at(
     locator: &Path,
 ) -> Result<Option<DataHomeRelocationLease>> {
     let (admission_path, access_path) = prepare_coordination_files(locator)?;
-    let admission = open_lock(&admission_path)?;
-    match FileExt::try_lock_exclusive(&admission) {
-        Ok(()) => {}
+    let admission = match LockedFile::try_lock_exclusive(open_lock(&admission_path)?) {
+        Ok(guard) => guard,
         Err(error) if lock_is_contended(&error) => return Ok(None),
         Err(_) => return Err(anyhow!("data-home relocation admission failed")),
-    }
-    let access = open_lock(&access_path)?;
-    match FileExt::try_lock_exclusive(&access) {
-        Ok(()) => {}
+    };
+    let access = match LockedFile::try_lock_exclusive(open_lock(&access_path)?) {
+        Ok(guard) => guard,
         Err(error) if lock_is_contended(&error) => return Ok(None),
         Err(_) => return Err(anyhow!("data-home relocation lease failed")),
-    }
+    };
     Ok(Some(DataHomeRelocationLease {
-        _admission: admission,
         _access: access,
+        _admission: admission,
     }))
 }
 
@@ -483,6 +547,30 @@ mod tests {
             .status()
             .unwrap();
         assert!(result.success());
+        let _ = std::fs::remove_dir_all(fixture);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lease_drop_unlocks_immediately_even_when_descriptors_are_duplicated() {
+        let fixture = std::env::temp_dir().join(format!(
+            "licoup-data-home-dup-drop-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let locator = fixture.join("config/data-home");
+        std::fs::create_dir_all(locator.parent().unwrap()).unwrap();
+
+        let lease = try_acquire_data_home_relocation_lease_at(&locator)
+            .unwrap()
+            .expect("exclusive lease acquired");
+        let (_inherited_admission_fd, _inherited_access_fd) = lease.duplicate_descriptors();
+        assert!(try_acquire_data_home_access_at(&locator).unwrap().is_none());
+
+        drop(lease);
+        assert!(
+            try_acquire_data_home_access_at(&locator).unwrap().is_some(),
+            "explicit unlock on drop must release flock even while duplicated fds remain open"
+        );
         let _ = std::fs::remove_dir_all(fixture);
     }
 }
