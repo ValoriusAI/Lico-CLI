@@ -489,7 +489,7 @@ fn configured_command_fallback_has_been_removed() {
 fn invalid_explicit_runtime_bounds_are_rejected_instead_of_clamped() {
     for (field, value) in [
         ("timeoutMs", json!(999)),
-        ("timeoutMs", json!(30 * 60 * 1_000_u64 + 1)),
+        ("timeoutMs", json!(-1)),
         ("maxStdoutBytes", json!(0)),
         ("maxStdoutBytes", json!(64 * 1024 * 1024_u64 + 1)),
         ("maxStderrBytes", json!(0)),
@@ -505,6 +505,17 @@ fn invalid_explicit_runtime_bounds_are_rejected_instead_of_clamped() {
             RuntimeAdapterError::InvalidRuntimeSetting { field }
         );
     }
+
+    let long_turn = json!({
+        "agent": "claude-code",
+        "text": "synthetic prompt",
+        "binary": "/runtime/must-not-launch",
+        "timeoutMs": 30 * 60 * 1_000_u64 + 1
+    });
+    assert_eq!(
+        send_message(&crate::target_port::agent_target_port(), &long_turn).unwrap_err(),
+        RuntimeAdapterError::ExecutableUnavailable
+    );
 }
 
 /// Every driver reads its working directory from the request, so the resolved

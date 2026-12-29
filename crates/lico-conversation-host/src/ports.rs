@@ -385,6 +385,10 @@ pub trait VendorLaneControlPort: Send + Sync {
     fn runtime_connection_flags(&self, params: &Value, agent_id: &str) -> Result<(bool, bool)>;
     fn hermes_tui_gateway_runtime_protocol(&self) -> &'static str;
     fn owned_serve_specs(&self) -> Vec<lico_agent_drivers::local_service::ServeSpec>;
+    /// Optional live session activity snapshot for bound room seats (e.g. Antigravity Desktop Hub).
+    fn probe_native_session_activity(&self, _adapter_id: &str, _session_id: &str) -> Option<Value> {
+        None
+    }
 }
 
 static VENDOR_LANE_CONTROL_PORT: OnceLock<Arc<dyn VendorLaneControlPort>> = OnceLock::new();
@@ -398,6 +402,12 @@ pub fn install_vendor_lane_control_port(
 
 pub fn vendor_lane_control() -> Option<&'static Arc<dyn VendorLaneControlPort>> {
     VENDOR_LANE_CONTROL_PORT.get()
+}
+
+pub fn probe_native_session_activity(adapter_id: &str, session_id: &str) -> Option<Value> {
+    VENDOR_LANE_CONTROL_PORT
+        .get()
+        .and_then(|port| port.probe_native_session_activity(adapter_id, session_id))
 }
 
 static VENDOR_WORK_CONTEXT_PORT: OnceLock<Arc<dyn VendorWorkContextPort>> = OnceLock::new();

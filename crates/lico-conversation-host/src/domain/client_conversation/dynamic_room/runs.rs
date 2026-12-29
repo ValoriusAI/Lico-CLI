@@ -142,6 +142,185 @@ fn enrich_run_entry(
     (is_active, stalled, has_pending_approval)
 }
 
+fn summarize_unfinalized_event_parts(ev: &lico_conversation::ConversationEvent) -> String {
+    for part in ev.parts.iter().rev() {
+        match part.kind {
+            EventPartKind::ToolCall => return "正在调用工具...".to_owned(),
+            EventPartKind::Reasoning => return "正在思考与分析...".to_owned(),
+            EventPartKind::Text if !part.content.trim().is_empty() => {
+                return "正在输出回复...".to_owned();
+            }
+            EventPartKind::Metadata => {
+                if let Ok(meta) = serde_json::from_str::<Value>(&part.content)
+                    && let Some(stage) = meta.get("lifecycle").and_then(Value::as_str)
+                {
+                    return match stage {
+                        "responding" => "正在生成回复...".to_owned(),
+                        "processing" => "正在思考与处理...".to_owned(),
+                        "accepted" | "submitted" => "已接收消息，正在启动...".to_owned(),
+                        _ => continue,
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+    "正在工作中...".to_owned()
+}
+
+fn collect_live_seat_runs(
+    store: &ConversationStore,
+    room: &str,
+    latest_event_seq: u64,
+    existing_runs: &[Value],
+    now_ms: i64,
+) -> Vec<Value> {
+    let Ok(conversation) = store.get(room) else {
+        return Vec::new();
+    };
+    if !conversation.is_group {
+        return Vec::new();
+    }
+    let active_memberships: std::collections::HashMap<String, String> = conversation
+        .memberships
+        .iter()
+        .filter(|m| {
+            m.status == MembershipStatus::Active && m.principal.kind == PrincipalKind::Agent
+        })
+        .filter_map(|m| {
+            let agent = m.principal.agent_id.as_deref()?.trim();
+            (!agent.is_empty()).then(|| (m.id.clone(), agent.to_owned()))
+        })
+        .collect();
+    if active_memberships.is_empty() {
+        return Vec::new();
+    }
+
+    let mut covered_seats = std::collections::HashSet::new();
+    let mut covered_agents = std::collections::HashSet::new();
+    for entry in existing_runs {
+        let state = entry["state"].as_str().unwrap_or_default();
+        if is_terminal_state(state) {
+            continue;
+        }
+        if let Some(seat_id) = entry["seatId"].as_str().filter(|s| !s.is_empty()) {
+            covered_seats.insert(seat_id.to_owned());
+        }
+        if let Some(agent_id) = entry["agentId"].as_str().filter(|s| !s.is_empty()) {
+            covered_agents.insert(agent_id.to_owned());
+        }
+    }
+
+    let mut seat_runs = Vec::new();
+
+    // 1. Bound native session live activity (e.g. Antigravity Desktop Hub + transcript tail).
+    if let Ok(references) = store.native_session_references(room) {
+        for reference in references {
+            if covered_seats.contains(&reference.membership_id)
+                || covered_agents.contains(&reference.agent_id)
+                || !active_memberships.contains_key(&reference.membership_id)
+            {
+                continue;
+            }
+            if let Some(mut activity) = crate::ports::probe_native_session_activity(
+                &reference.agent_id,
+                &reference.native_session_id,
+            ) && let Some(obj) = activity.as_object_mut()
+            {
+                obj.insert(
+                    "runId".to_owned(),
+                    json!(format!("seat-live:{}", reference.membership_id)),
+                );
+                obj.insert("seatId".to_owned(), json!(reference.membership_id));
+                obj.insert("agentId".to_owned(), json!(reference.agent_id));
+                obj.insert("posture".to_owned(), json!("seat"));
+                obj.insert("mode".to_owned(), json!("live"));
+                obj.insert("stalled".to_owned(), json!(false));
+                obj.insert("pendingApprovals".to_owned(), json!([]));
+                obj.insert("approvalDecisions".to_owned(), json!([]));
+                covered_seats.insert(reference.membership_id);
+                covered_agents.insert(reference.agent_id);
+                seat_runs.push(activity);
+            }
+        }
+    }
+
+    // 2. Unfinalized in-flight room message events authored by any active agent seat.
+    let after_seq = (latest_event_seq as i64 - 16).max(0);
+    if let Ok(page) = store.page_events(room, Some(after_seq), 20) {
+        for ev in page.events.into_iter().rev() {
+            if ev.finalized || ev.kind != EventKind::Message {
+                continue;
+            }
+            let Some(author_id) = ev.author_membership_id.as_deref() else {
+                continue;
+            };
+            let Some(agent_id) = active_memberships.get(author_id) else {
+                continue;
+            };
+            if covered_seats.contains(author_id) || covered_agents.contains(agent_id) {
+                continue;
+            }
+            let last_part_ms = ev
+                .parts
+                .last()
+                .map(|p| p.created_at_unix_ms)
+                .filter(|&ts| ts > 0)
+                .unwrap_or(ev.created_at_unix_ms);
+            let summary = summarize_unfinalized_event_parts(&ev);
+            let handle = ev
+                .correlation_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&ev.id);
+            seat_runs.push(json!({
+                "runId": format!("seat-turn:{handle}"),
+                "seatId": author_id,
+                "agentId": agent_id,
+                "state": "running",
+                "posture": "seat",
+                "mode": "live",
+                "model": ev.runtime_model.unwrap_or_default(),
+                "reasoningEffort": ev.runtime_reasoning_effort.unwrap_or_default(),
+                "createdAtUnixMs": ev.created_at_unix_ms,
+                "updatedAtUnixMs": last_part_ms,
+                "lastActivityAtUnixMs": last_part_ms,
+                "idleMs": (now_ms - last_part_ms).max(0),
+                "progressEventsCount": ev.parts.len() as u64,
+                "lastProgressKind": "lifecycle",
+                "lastProgressSummary": summary,
+                "latestCommentary": summary,
+                "commentaryLog": [],
+                "stalled": false,
+                "pendingApprovals": [],
+                "approvalDecisions": [],
+                "cancelRequested": false,
+            }));
+            covered_seats.insert(author_id.to_owned());
+            covered_agents.insert(agent_id.clone());
+        }
+    }
+
+    seat_runs
+}
+
+fn seat_runs_fingerprint(seat_runs: &[Value]) -> Vec<(String, String, u64, String)> {
+    seat_runs
+        .iter()
+        .map(|r| {
+            (
+                r["runId"].as_str().unwrap_or_default().to_owned(),
+                r["state"].as_str().unwrap_or_default().to_owned(),
+                r["progressEventsCount"].as_u64().unwrap_or(0),
+                r["lastProgressSummary"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+        })
+        .collect()
+}
+
 pub(super) fn list_runs(
     store: &ConversationStore,
     object: &Map<String, Value>,
@@ -172,6 +351,11 @@ pub(super) fn list_runs(
         if is_active {
             active_count += 1;
         }
+    }
+    if state_filter.is_none() || state_filter == Some("running") {
+        let seat_runs = collect_live_seat_runs(store, room, latest_event_seq, &runs, now_ms);
+        active_count += seat_runs.len();
+        runs.extend(seat_runs);
     }
     Ok(json!({
         "ok": true,
@@ -222,6 +406,7 @@ pub(super) fn wait_runs(
         since_progress_seq.is_some() || (since_event_seq.is_none() && !wait_all_settled);
     let approvals_reader = approvals_reader(actor);
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut entry_seat_fp: Option<Vec<(String, String, u64, String)>> = None;
 
     loop {
         let durable_gen = hub.map(|h| h.latest_durable_gen(room)).unwrap_or(0);
@@ -271,9 +456,35 @@ pub(super) fn wait_runs(
                 }
             }
         }
-        let settled_ready = (wait_all_settled || filter_watched)
-            && watched_active == 0
-            && (wait_all_settled || watched_count > 0);
+        let seat_runs = collect_live_seat_runs(store, room, latest_event_seq, &all_runs, now_ms);
+        let current_seat_fp = seat_runs_fingerprint(&seat_runs);
+        let has_active_seats = !seat_runs.is_empty();
+        for seat_run in seat_runs {
+            let id = seat_run["runId"].as_str().unwrap_or_default().to_owned();
+            let watched = !filter_watched || run_ids.iter().any(|target| target == &id);
+            active_count += 1;
+            if watched {
+                watched_count += 1;
+                watched_active += 1;
+            }
+            all_runs.push(seat_run);
+        }
+        let (seat_progressed, seat_settled) = match &entry_seat_fp {
+            None => {
+                entry_seat_fp = Some(current_seat_fp);
+                (false, false)
+            }
+            Some(initial) => {
+                let changed = initial != &current_seat_fp;
+                let settled =
+                    !initial.is_empty() && current_seat_fp.is_empty() && active_count == 0;
+                (changed && !settled, settled)
+            }
+        };
+        let settled_ready = seat_settled
+            || ((wait_all_settled || filter_watched)
+                && watched_active == 0
+                && (wait_all_settled || watched_count > 0));
         let approval_wake = has_pending_approval
             && (since_progress_seq.is_none()
                 || latest_progress_seq > effective_since_progress
@@ -284,7 +495,9 @@ pub(super) fn wait_runs(
             Some("settled")
         } else if !stalled_run_ids.is_empty() {
             Some("stalled")
-        } else if wait_for_progress && latest_progress_seq > effective_since_progress {
+        } else if wait_for_progress
+            && (latest_progress_seq > effective_since_progress || seat_progressed)
+        {
             Some("progress")
         } else if since_event_seq.is_some_and(|s| latest_event_seq > s) {
             Some("event")
@@ -364,6 +577,8 @@ pub(super) fn wait_runs(
         if let Some(h) = hub {
             let slice = if let Some(t) = stall_timeout_ms {
                 remaining.min(Duration::from_millis(t.clamp(25, 250)))
+            } else if has_active_seats {
+                remaining.min(Duration::from_millis(500))
             } else if since_event_seq.is_none() {
                 // Pure progress/run wait: park on the Condvar for the entire
                 // remaining window with zero periodic SQLite wakeups.

@@ -1110,7 +1110,7 @@ fn browse_cache_serves_warm_pages_identically_and_counts_work() {
     .unwrap();
     assert_eq!(first["sessions"], without_cache["sessions"]);
     assert!(
-        cache_root.join("history-projections.json").is_file(),
+        cache_root.join("history-projections.sqlite3").is_file(),
         "the cache file is written beneath the requested root"
     );
 }
@@ -1206,11 +1206,15 @@ fn browse_cache_discards_whole_cache_on_schema_mismatch() {
         )],
     );
     let cache_root = temp_dir("browse-cache-schema-root");
-    fs::write(
-        cache_root.join("history-projections.json"),
-        json!({"schema": "licoup.history-projection-cache/v0", "entries": []}).to_string(),
-    )
-    .unwrap();
+    {
+        let conn =
+            rusqlite::Connection::open(cache_root.join("history-projections.sqlite3")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO meta (key, value) VALUES ('schema', 'licoup.history-projection-cache/v0');",
+        )
+        .unwrap();
+    }
 
     let (listed, counters) = browse_with_counters(&home, &cache_root);
     assert_eq!(counters.cache_discards, 1);

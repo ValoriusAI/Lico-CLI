@@ -487,12 +487,10 @@ fn clamp_large_json_strings(value: &mut Value, max_str_bytes: usize) {
         "name",
     ];
     match value {
-        Value::String(s) => {
-            if s.len() > max_str_bytes {
-                let cut = s.floor_char_boundary(max_str_bytes);
-                s.truncate(cut);
-                s.push_str("…[truncated]");
-            }
+        Value::String(s) if s.len() > max_str_bytes => {
+            let cut = s.floor_char_boundary(max_str_bytes);
+            s.truncate(cut);
+            s.push_str("…[truncated]");
         }
         Value::Array(items) => {
             for item in items {

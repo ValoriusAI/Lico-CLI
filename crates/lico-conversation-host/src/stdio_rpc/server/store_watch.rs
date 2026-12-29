@@ -22,6 +22,8 @@ struct StoreSnapshot {
     event_sequences: BTreeMap<String, i64>,
     blackboard_revisions: BTreeMap<String, i64>,
     prism_run_updates: BTreeMap<String, i64>,
+    native_transcript_marks: BTreeMap<String, (u64, u64)>,
+    native_transcript_paths: Vec<PathBuf>,
 }
 
 /// Process-wide conversation store change hub so in-process writes AND
@@ -102,11 +104,57 @@ fn read_store_snapshot(db_path: &Path) -> Option<StoreSnapshot> {
             prism_run_updates.insert(row.0, row.1);
         }
     }
+    let mut native_transcript_marks: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut native_transcript_paths = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && let Ok(mut stmt) = conn.prepare(
+            "SELECT s.conversation_id, s.native_session_id
+             FROM conversation_native_sessions s
+             JOIN conversations c ON c.id = s.conversation_id
+             JOIN memberships m ON m.id = s.membership_id AND m.conversation_id = s.conversation_id
+             JOIN principals p ON p.id = m.principal_id
+             WHERE c.is_group = 1 AND c.archived_at IS NULL AND p.agent_id = 'antigravity'",
+        )
+        && let Ok(rows) =
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+    {
+        for (conv_id, sess_id) in rows.flatten() {
+            let trimmed = sess_id.trim();
+            if trimmed.is_empty()
+                || trimmed.contains('/')
+                || trimmed.contains('\\')
+                || trimmed.contains("..")
+            {
+                continue;
+            }
+            let logs = home
+                .join(".gemini/antigravity/brain")
+                .join(trimmed)
+                .join(".system_generated/logs/transcript.jsonl");
+            if let Ok(meta) = std::fs::metadata(&logs) {
+                let len = meta.len();
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                let entry = native_transcript_marks.entry(conv_id).or_insert((0, 0));
+                entry.0 = entry.0.wrapping_add(len);
+                entry.1 = entry.1.max(mtime);
+                if native_transcript_paths.len() < 8 && !native_transcript_paths.contains(&logs) {
+                    native_transcript_paths.push(logs);
+                }
+            }
+        }
+    }
     Some(StoreSnapshot {
         revisions,
         event_sequences,
         blackboard_revisions,
         prism_run_updates,
+        native_transcript_marks,
+        native_transcript_paths,
     })
 }
 
@@ -134,6 +182,11 @@ fn diff_snapshots(prev: &StoreSnapshot, next: &StoreSnapshot) -> Vec<String> {
     }
     for (id, ts) in &next.prism_run_updates {
         if prev.prism_run_updates.get(id) != Some(ts) && !changed.contains(id) {
+            changed.push(id.clone());
+        }
+    }
+    for (id, mark) in &next.native_transcript_marks {
+        if prev.native_transcript_marks.get(id) != Some(mark) && !changed.contains(id) {
             changed.push(id.clone());
         }
     }
@@ -314,6 +367,26 @@ fn watch_loop_kqueue<W: Write>(
     let mut dir_fd: Option<i32> = None;
     let mut db_fd: Option<i32> = None;
     let mut wal_fd: Option<i32> = None;
+    let mut transcript_fds: BTreeMap<PathBuf, i32> = BTreeMap::new();
+
+    let sync_transcript_fds = |paths: &[PathBuf], fds: &mut BTreeMap<PathBuf, i32>| {
+        fds.retain(|path, fd| {
+            if paths.contains(path) {
+                true
+            } else {
+                unsafe { libc::close(*fd) };
+                false
+            }
+        });
+        for path in paths {
+            if !fds.contains_key(path)
+                && let Some(fd) = open_evtonly(path)
+            {
+                register_vnode(kq, fd);
+                fds.insert(path.clone(), fd);
+            }
+        }
+    };
 
     let refresh_fds =
         |dir_fd: &mut Option<i32>, db_fd: &mut Option<i32>, wal_fd: &mut Option<i32>| {
@@ -338,6 +411,7 @@ fn watch_loop_kqueue<W: Write>(
             }
         };
     refresh_fds(&mut dir_fd, &mut db_fd, &mut wal_fd);
+    sync_transcript_fds(&last.native_transcript_paths, &mut transcript_fds);
 
     let mut events = [libc::kevent {
         ident: 0,
@@ -414,6 +488,7 @@ fn watch_loop_kqueue<W: Write>(
             refresh_fds(&mut dir_fd, &mut db_fd, &mut wal_fd);
 
             if let Some(next) = read_store_snapshot(db_path) {
+                sync_transcript_fds(&next.native_transcript_paths, &mut transcript_fds);
                 let changed_ids = diff_snapshots(last, &next);
                 if !changed_ids.is_empty() {
                     *sequence += 1;
@@ -430,12 +505,18 @@ fn watch_loop_kqueue<W: Write>(
                     {
                         break;
                     }
+                } else {
+                    last.native_transcript_paths = next.native_transcript_paths;
                 }
             }
         } else {
             // Re-attach WAL/DB fds lazily if the database was created after subscribe.
             refresh_fds(&mut dir_fd, &mut db_fd, &mut wal_fd);
         }
+    }
+
+    for (_, fd) in transcript_fds {
+        unsafe { libc::close(fd) };
     }
 
     if let Some(fd) = wal_fd {

@@ -560,6 +560,17 @@ impl VendorLaneControlPort for HostVendorLaneControl {
             crate::platform::kilo_code_host::CONTROL_SPEC,
         ]
     }
+
+    fn probe_native_session_activity(&self, adapter_id: &str, session_id: &str) -> Option<Value> {
+        match adapter_id {
+            "antigravity" => {
+                crate::platform::vendor_runtime::antigravity::probe_live_session_activity(
+                    session_id,
+                )
+            }
+            _ => None,
+        }
+    }
 }
 
 struct HostCliBridge;

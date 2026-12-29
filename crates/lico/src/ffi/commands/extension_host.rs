@@ -412,9 +412,9 @@ mod tests {
         );
     }
 
-    /// The bounded wait options are bounds, not suggestions.
+    /// Invalid wait options are refused; values above 10 minutes are permitted.
     #[test]
-    fn a_wait_option_beyond_the_bound_is_refused() {
+    fn invalid_wait_options_are_refused_without_artificial_ten_minute_cap() {
         assert!(super::millis_option(Some("0"), "await-ms").is_ok());
         assert_eq!(
             super::millis_option(Some("not-a-number"), "await-ms")
@@ -422,7 +422,12 @@ mod tests {
                 .to_string(),
             "extension_host_await-ms_invalid"
         );
-        assert!(super::millis_option(Some("600001"), "await-ms").is_err());
+        assert!(super::millis_option(Some("-1"), "await-ms").is_err());
+        assert_eq!(
+            super::millis_option(Some("600001"), "await-ms")
+                .expect("above 10 minutes is permitted"),
+            Some(600_001)
+        );
     }
 
     /// A package that was never installed is refused by the store's own record

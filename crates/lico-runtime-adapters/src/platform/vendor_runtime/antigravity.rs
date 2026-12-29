@@ -2130,9 +2130,26 @@ fn execute_desktop_hub_turn(
                 {
                     saw_activity = true;
                     #[cfg(unix)]
-                    if val.get("tool_calls").is_some() || val.get("thinking").is_some() {
+                    if let Some(tools) = val.get("tool_calls").and_then(Value::as_array)
+                        && let Some(first_tool) = tools
+                            .first()
+                            .and_then(|item| item.get("name"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    {
                         turn_event_emit::emit_agent_processing(
-                            session_id, &turn_id, "activity", None,
+                            session_id,
+                            &turn_id,
+                            "tool",
+                            Some(first_tool),
+                        );
+                    } else if val.get("thinking").is_some() {
+                        turn_event_emit::emit_agent_processing(
+                            session_id,
+                            &turn_id,
+                            "reasoning",
+                            None,
                         );
                     }
                     if let Some(content) = val
@@ -2347,4 +2364,403 @@ fn process_outcome_replay(payload: &str) -> Option<ProcessOutcomeReplay> {
             .and_then(Value::as_bool)
             .unwrap_or(false),
     })
+}
+
+// ---------------------------------------------------------------------------
+// Live Desktop Hub session activity probe for Prism room seats
+// ---------------------------------------------------------------------------
+
+const LIVE_PROBE_CACHE_TTL: Duration = Duration::from_millis(300);
+const LIVE_TRANSCRIPT_TAIL_BYTES: u64 = 64 * 1024;
+const MAX_LIVE_COMMENTARY_ITEMS: usize = 6;
+
+type LiveActivityCacheMap = std::collections::HashMap<String, (Instant, Option<Value>)>;
+
+static LIVE_ACTIVITY_CACHE: std::sync::OnceLock<std::sync::Mutex<LiveActivityCacheMap>> =
+    std::sync::OnceLock::new();
+
+fn valid_antigravity_session_id(session_id: &str) -> bool {
+    let trimmed = session_id.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 128
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+        && !trimmed.contains("..")
+        && !trimmed.contains('\0')
+}
+
+/// Probes whether a bound Antigravity Desktop conversation is actively running
+/// (`RUN_STATE_RUNNING` or `RUN_STATE_CANCELLING`) and extracts its current
+/// behavior step from the bounded tail of `transcript.jsonl`.
+pub fn probe_live_session_activity(session_id: &str) -> Option<Value> {
+    let trimmed = session_id.trim();
+    if !valid_antigravity_session_id(trimmed) {
+        return None;
+    }
+    let cache =
+        LIVE_ACTIVITY_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_at, cached_val)) = guard.get(trimmed)
+        && cached_at.elapsed() < LIVE_PROBE_CACHE_TTL
+    {
+        return cached_val.clone();
+    }
+
+    let computed = compute_live_session_activity(trimmed);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 64 {
+            guard.retain(|_, (ts, _)| ts.elapsed() < Duration::from_secs(10));
+        }
+        guard.insert(trimmed.to_owned(), (Instant::now(), computed.clone()));
+    }
+    computed
+}
+
+fn compute_live_session_activity(session_id: &str) -> Option<Value> {
+    let hub = discover_antigravity_desktop_hub()?;
+    let run_state = desktop_hub_get_run_state(&hub, session_id)?;
+    let state = match run_state.as_str() {
+        "RUN_STATE_RUNNING" => "running",
+        "RUN_STATE_CANCELLING" => "cancelling",
+        _ => return None,
+    };
+
+    let logs_dir = hub
+        .home
+        .join(".gemini/antigravity/brain")
+        .join(session_id)
+        .join(".system_generated/logs");
+    let compact = logs_dir.join("transcript.jsonl");
+    let target = if compact.is_file() {
+        compact
+    } else {
+        logs_dir.join("transcript_full.jsonl")
+    };
+    let fallback_ms = fs::metadata(&target)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_else(now_epoch_ms);
+    let tail = read_bounded_utf8_tail(&target, LIVE_TRANSCRIPT_TAIL_BYTES).unwrap_or_default();
+    let parsed = parse_desktop_transcript_tail_activity(&tail, fallback_ms);
+    let now_ms = now_epoch_ms();
+    let last_activity_ms = parsed.last_activity_ms.max(parsed.started_at_ms);
+    Some(json!({
+        "state": state,
+        "cancelRequested": state == "cancelling",
+        "model": parsed.model,
+        "createdAtUnixMs": parsed.started_at_ms,
+        "updatedAtUnixMs": last_activity_ms,
+        "lastActivityAtUnixMs": last_activity_ms,
+        "idleMs": (now_ms - last_activity_ms).max(0),
+        "progressEventsCount": parsed.progress_count,
+        "lastProgressKind": parsed.last_kind,
+        "lastProgressSummary": parsed.last_summary,
+        "latestCommentary": parsed.last_summary,
+        "commentaryLog": parsed.commentary_log,
+    }))
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn read_bounded_utf8_tail(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(max_bytes);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    file.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    if start > 0 {
+        // Drop partial leading line after mid-file seek.
+        text.split_once('\n').map(|(_, rest)| rest.to_owned())
+    } else {
+        Some(text.into_owned())
+    }
+}
+
+#[derive(Debug, Default, Eq, PartialEq)]
+struct TranscriptTailActivity {
+    model: String,
+    started_at_ms: i64,
+    last_activity_ms: i64,
+    progress_count: u64,
+    last_kind: String,
+    last_summary: String,
+    commentary_log: Vec<String>,
+}
+
+fn unquote_transcript_arg(raw: &Value) -> Option<String> {
+    let s = raw.as_str()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.starts_with('"')
+        && s.ends_with('"')
+        && let Ok(inner) = serde_json::from_str::<String>(s)
+    {
+        let trimmed = inner.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    Some(s.trim_matches('"').trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+fn basename_only(raw_path: &str) -> Option<String> {
+    let normalized = raw_path.trim().trim_end_matches(['/', '\\']);
+    let base = normalized.rsplit(['/', '\\']).next()?.trim();
+    (!base.is_empty() && base != "." && base != "..").then(|| base.to_owned())
+}
+
+fn summarize_planner_step(val: &Value) -> Option<(&'static str, String)> {
+    if let Some(tools) = val.get("tool_calls").and_then(Value::as_array)
+        && !tools.is_empty()
+    {
+        // Prefer high-level `update_focus` or `update_steps` if present in the batch.
+        for call in tools {
+            let name = call.get("name").and_then(Value::as_str).unwrap_or_default();
+            let args = call.get("args");
+            if name == "update_focus"
+                && let Some(focus) = args
+                    .and_then(|a| a.get("focus"))
+                    .and_then(unquote_transcript_arg)
+            {
+                return Some(("focus", focus));
+            }
+            if name == "update_steps"
+                && let Some(raw_steps) = args.and_then(|a| a.get("steps"))
+            {
+                let steps_val = if let Some(s) = raw_steps.as_str() {
+                    serde_json::from_str::<Value>(s).ok()
+                } else {
+                    Some(raw_steps.clone())
+                };
+                if let Some(arr) = steps_val.as_ref().and_then(Value::as_array)
+                    && let Some(title) = arr.iter().find_map(|item| {
+                        (item.get("status").and_then(Value::as_str) == Some("in_progress"))
+                            .then(|| item.get("title").and_then(Value::as_str))
+                            .flatten()
+                    })
+                {
+                    let trimmed = title.trim();
+                    if !trimmed.is_empty() {
+                        return Some(("step", trimmed.to_owned()));
+                    }
+                }
+            }
+        }
+        // Otherwise summarize the primary actionable tool call without leaking paths.
+        for call in tools {
+            let name = call
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim();
+            if name.is_empty() || name == "update_focus" || name == "update_steps" {
+                continue;
+            }
+            let args = call.get("args");
+            let summary = match name {
+                "run_command" => args
+                    .and_then(|a| a.get("toolSummary"))
+                    .and_then(unquote_transcript_arg)
+                    .map(|s| format!("执行命令 · {s}"))
+                    .unwrap_or_else(|| "执行终端命令".to_owned()),
+                "read_file" => args
+                    .and_then(|a| a.get("Path"))
+                    .and_then(unquote_transcript_arg)
+                    .and_then(|p| basename_only(&p))
+                    .map(|b| format!("读取 {b}"))
+                    .unwrap_or_else(|| "读取文件".to_owned()),
+                "edit_file" => args
+                    .and_then(|a| a.get("Path"))
+                    .and_then(unquote_transcript_arg)
+                    .and_then(|p| basename_only(&p))
+                    .map(|b| format!("编辑 {b}"))
+                    .unwrap_or_else(|| "编辑文件".to_owned()),
+                "write_file" => args
+                    .and_then(|a| a.get("Path"))
+                    .and_then(unquote_transcript_arg)
+                    .and_then(|p| basename_only(&p))
+                    .map(|b| format!("写入 {b}"))
+                    .unwrap_or_else(|| "写入文件".to_owned()),
+                "invoke_subagent" => args
+                    .and_then(|a| a.get("Role"))
+                    .and_then(unquote_transcript_arg)
+                    .map(|r| format!("协同子智能体 · {r}"))
+                    .unwrap_or_else(|| "协同子智能体".to_owned()),
+                "search_web" => "检索网络资料".to_owned(),
+                other => format!("调用 {other}"),
+            };
+            return Some(("tool", summary));
+        }
+    }
+    if val
+        .get("thinking")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Some(("thinking", "正在思考与分析...".to_owned()));
+    }
+    None
+}
+
+fn truncate_clean(s: &str, max_chars: usize) -> String {
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        let mut out: String = collapsed.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn parse_rfc3339_utc_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() < 20 || !s.ends_with('Z') {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: i64 = s.get(5..7)?.parse().ok()?;
+    let day: i64 = s.get(8..10)?.parse().ok()?;
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let min: i64 = s.get(14..16)?.parse().ok()?;
+    let sec: i64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let millis: i64 = if s.as_bytes().get(19) == Some(&b'.') {
+        let frac = &s[20..s.len() - 1];
+        let mut ms = 0_i64;
+        for i in 0..3 {
+            ms *= 10;
+            if let Some(d) = frac
+                .as_bytes()
+                .get(i)
+                .and_then(|b| (*b as char).to_digit(10))
+            {
+                ms += i64::from(d);
+            }
+        }
+        ms
+    } else {
+        0
+    };
+    // Howard Hinnant civil-from-days inverse (days since 1970-01-01).
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let total_secs = days * 86_400 + hour * 3_600 + min * 60 + sec;
+    Some(total_secs * 1_000 + millis)
+}
+
+fn parse_desktop_transcript_tail_activity(tail: &str, fallback_ms: i64) -> TranscriptTailActivity {
+    let parsed_lines: Vec<Value> = tail
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect();
+    // Scope to the active turn starting at the last USER_INPUT if present.
+    let turn_start_idx = parsed_lines
+        .iter()
+        .rposition(|v| v.get("type").and_then(Value::as_str) == Some("USER_INPUT"))
+        .unwrap_or(0);
+    let slice = &parsed_lines[turn_start_idx..];
+
+    let mut out = TranscriptTailActivity {
+        started_at_ms: fallback_ms,
+        last_activity_ms: fallback_ms,
+        last_kind: "thinking".to_owned(),
+        last_summary: "正在思考与处理...".to_owned(),
+        ..Default::default()
+    };
+    let mut saw_start = false;
+    for item in slice {
+        if let Some(ts) = item
+            .get("created_at")
+            .and_then(Value::as_str)
+            .and_then(parse_rfc3339_utc_ms)
+        {
+            if !saw_start {
+                out.started_at_ms = ts;
+                saw_start = true;
+            }
+            if ts >= out.last_activity_ms || out.last_activity_ms == fallback_ms {
+                out.last_activity_ms = ts;
+            }
+        }
+        if let Some(step_idx) = item.get("step_index").and_then(Value::as_u64) {
+            out.progress_count = out.progress_count.max(step_idx);
+        } else {
+            out.progress_count = out.progress_count.saturating_add(1);
+        }
+        if item.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
+            continue;
+        }
+        if let Some(model) = item
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            out.model = model.to_owned();
+        }
+        if let Some((kind, raw_summary)) = summarize_planner_step(item) {
+            let clean = truncate_clean(&raw_summary, 110);
+            out.last_kind = kind.to_owned();
+            out.last_summary.clone_from(&clean);
+            if kind != "thinking"
+                && out.commentary_log.last().map(String::as_str) != Some(clean.as_str())
+            {
+                if out.commentary_log.len() >= MAX_LIVE_COMMENTARY_ITEMS {
+                    out.commentary_log.remove(0);
+                }
+                out.commentary_log.push(clean);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod live_activity_tests {
+    use super::*;
+
+    #[test]
+    fn transcript_tail_activity_extracts_focus_tool_basenames_and_timestamps() {
+        let fixture = concat!(
+            r#"{"step_index":10,"type":"USER_INPUT","created_at":"2026-12-29T12:00:00Z"}"#,
+            "\n",
+            r#"{"step_index":11,"type":"PLANNER_RESPONSE","created_at":"2026-12-29T12:00:05Z","model":"gemini-4-carbon-high","thinking":"ok","tool_calls":[{"name":"update_focus","args":{"focus":"\"Tracing Prism live status\""}},{"name":"read_file","args":{"Path":"\"/secret/local/dir/pane.dart\""}}]}"#,
+            "\n",
+            r#"{"step_index":12,"type":"PLANNER_RESPONSE","created_at":"2026-12-29T12:00:12Z","model":"gemini-4-carbon-high","tool_calls":[{"name":"edit_file","args":{"Path":"\"/secret/local/dir/runs.rs\""}}]}"#,
+            "\n",
+            r#"{"step_index":13,"type":"PLANNER_RESPONSE","created_at":"2026-12-29T12:00:19Z","model":"gemini-4-carbon-high","tool_calls":[{"name":"run_command","args":{"toolSummary":"\"Run workspace unit tests\""}}]}"#,
+        );
+        let parsed = parse_desktop_transcript_tail_activity(fixture, 1_000);
+        assert_eq!(parsed.model, "gemini-4-carbon-high");
+        assert_eq!(parsed.progress_count, 13);
+        assert_eq!(parsed.last_kind, "tool");
+        assert_eq!(parsed.last_summary, "执行命令 · Run workspace unit tests");
+        assert_eq!(
+            parsed.commentary_log,
+            vec![
+                "Tracing Prism live status".to_owned(),
+                "编辑 runs.rs".to_owned(),
+                "执行命令 · Run workspace unit tests".to_owned(),
+            ]
+        );
+        assert!(!parsed.commentary_log.iter().any(|s| s.contains("/secret")));
+        assert_eq!(parsed.last_activity_ms - parsed.started_at_ms, 19_000);
+    }
 }
