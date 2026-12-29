@@ -11,7 +11,7 @@ jobs:
     if: >-
       (github.event_name == 'push' && (github.ref_name == 'nightly' || github.ref_name == 'main')) ||
       (github.event_name == 'pull_request' && (github.base_ref == 'nightly' || github.base_ref == 'main'))
-    runs-on: macos-26
+    runs-on: macos-26-intel
     permissions:
       contents: read
     steps:
@@ -48,7 +48,7 @@ jobs:
     if: >-
       (github.event_name == 'push' && (github.ref_name == 'release' || github.ref_name == 'macos-release-candidate' || startsWith(github.ref_name, 'release-candidate/'))) ||
       (github.event_name == 'pull_request' && github.base_ref == 'release')
-    runs-on: macos-26
+    runs-on: macos-26-intel
     permissions:
       contents: read
     steps:
