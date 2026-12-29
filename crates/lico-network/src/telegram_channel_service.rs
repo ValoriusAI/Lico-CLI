@@ -214,36 +214,49 @@ pub fn ensure_started() -> Result<()> {
 
 /// Stop the recorded channel process, if any, and clear the ready marker.
 pub fn service_stop() -> Result<Value> {
-    let paths = ChannelPaths::resolve()?;
-    let record = running_record(&paths)?;
-    let mut stopped = false;
-    if let Some(record) = record {
-        #[cfg(unix)]
-        {
-            unsafe {
-                let _ = libc::kill(record.pid as i32, libc::SIGTERM);
-            }
-            stopped = true;
-        }
-        #[cfg(not(unix))]
-        {
-            let mut command = Command::new("taskkill");
-            lico_foundation::platform::launch::hide_console_window(&mut command);
-            let _ = command
-                .args(["/PID", &record.pid.to_string(), "/T", "/F"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            stopped = true;
-        }
-    }
-    clear_pid_record(&paths.pid)?;
+    let stopped = stop_recorded(&ChannelPaths::resolve()?, terminate_channel)?;
     let _ = telegram::clear_ready();
     Ok(json!({
         "ok": true,
         "schemaVersion": "licoup.telegram-channel-service.v1",
         "state": if stopped { "stopped" } else { "absent" },
     }))
+}
+
+fn stop_recorded(paths: &ChannelPaths, send: impl FnOnce(u32) -> Result<()>) -> Result<bool> {
+    let Some(record) = running_record(paths)? else {
+        return Ok(false);
+    };
+    send(record.pid)?;
+    clear_pid_record(&paths.pid)?;
+    Ok(true)
+}
+
+fn terminate_channel(pid: u32) -> Result<()> {
+    #[cfg(unix)]
+    let sent = {
+        let pid = libc::pid_t::try_from(pid)
+            .ok()
+            .filter(|&id| id > 0)
+            .ok_or_else(|| anyhow!("telegram_channel_stop_failed"))?;
+        // SAFETY: the positive PID targets a single process, never a group.
+        unsafe { libc::kill(pid, libc::SIGTERM) == 0 }
+    };
+    #[cfg(not(unix))]
+    let sent = {
+        let mut command = Command::new("taskkill");
+        lico_foundation::platform::launch::hide_console_window(&mut command);
+        command
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    if !sent {
+        return Err(anyhow!("telegram_channel_stop_failed"));
+    }
+    Ok(())
 }
 
 /// Report the channel process state without spawning anything.
@@ -258,4 +271,41 @@ pub fn service_status() -> Result<Value> {
         "packageId": TELEGRAM_CHANNEL_PACKAGE_ID,
         "tokenConfigured": telegram::token_configured().unwrap_or(false),
     }))
+}
+
+#[cfg(all(test, unix))]
+mod stop_tests {
+    use super::*;
+
+    #[test]
+    fn stop_preserves_the_record_on_signal_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_private_dir(dir.path()).unwrap();
+        let paths = ChannelPaths {
+            data_home: dir.path().into(),
+            pid: dir.path().join("channel.pid"),
+            log: dir.path().join("channel.log"),
+        };
+        let record = ChannelPidRecord {
+            pid: std::process::id(),
+            program: dir.path().join("fixture"),
+            started_at: 1,
+        };
+        write_pid_record(&paths.pid, &record).unwrap();
+        assert!(stop_recorded(&paths, |_| Err(anyhow!("refused"))).is_err());
+        assert_eq!(read_pid_record(&paths.pid).unwrap(), Some(record.clone()));
+        assert!(stop_recorded(&paths, |_| Ok(())).unwrap());
+        assert!(!paths.pid.exists());
+        for pid in [0, u32::MAX] {
+            write_pid_record(
+                &paths.pid,
+                &ChannelPidRecord {
+                    pid,
+                    ..record.clone()
+                },
+            )
+            .unwrap();
+            assert!(!stop_recorded(&paths, |_| panic!("unexpected signal")).unwrap());
+        }
+    }
 }

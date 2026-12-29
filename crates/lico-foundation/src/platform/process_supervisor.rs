@@ -372,6 +372,11 @@ pub struct OwnedProcessGroup {
     pid: u32,
 }
 
+#[cfg(unix)]
+fn unix_pid(pid: u32) -> Option<libc::pid_t> {
+    libc::pid_t::try_from(pid).ok().filter(|&value| value > 0)
+}
+
 impl OwnedProcessGroup {
     /// Verify the ownership record before any signal. The pid must be live and
     /// must be the leader of its own process group.
@@ -386,9 +391,12 @@ impl OwnedProcessGroup {
         }
         #[cfg(unix)]
         {
-            // SAFETY: getpgid only queries the process table.
-            let group = unsafe { libc::getpgid(self.pid as libc::pid_t) };
-            group > 0 && group as u32 == self.pid
+            let Some(pid) = unix_pid(self.pid) else {
+                return false;
+            };
+            // SAFETY: getpgid only queries the process table. Group 1 cannot
+            // be addressed by negation because kill(-1, ...) is a broadcast.
+            pid > 1 && unsafe { libc::getpgid(pid) == pid }
         }
         #[cfg(not(unix))]
         {
@@ -450,8 +458,11 @@ impl OwnedProcessGroup {
         #[cfg(unix)]
         {
             let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
-            // SAFETY: killpg with a negative pid addresses the verified group.
-            unsafe { libc::kill(-(self.pid as libc::pid_t), signal) == 0 }
+            let Some(pid) = unix_pid(self.pid).filter(|&id| id > 1) else {
+                return false;
+            };
+            // SAFETY: the verified group fits pid_t and -pid is strictly below -1.
+            unsafe { libc::kill(-pid, signal) == 0 }
         }
         #[cfg(windows)]
         {
@@ -490,7 +501,11 @@ pub fn probe_process_liveness(pid: u32) -> ProcessLivenessState {
     }
     #[cfg(unix)]
     {
-        if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+        let Some(native) = unix_pid(pid) else {
+            return ProcessLivenessState::Dead;
+        };
+        // SAFETY: a positive PID and signal zero only query one process.
+        if unsafe { libc::kill(native, 0) } != 0 {
             return match io::Error::last_os_error().raw_os_error() {
                 Some(libc::EPERM) => ProcessLivenessState::Alive,
                 Some(libc::ESRCH) => ProcessLivenessState::Dead,
@@ -553,11 +568,14 @@ fn owned_process_alive(pid: u32) -> bool {
 fn owned_process_is_zombie(pid: u32) -> bool {
     // XNU drops zombies from proc_pidinfo's view while they still answer
     // kill(pid, 0), so a successful kill followed by ESRCH here means zombie.
+    let Some(pid) = unix_pid(pid) else {
+        return false;
+    };
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
     let written = unsafe {
         libc::proc_pidinfo(
-            pid as i32,
+            pid,
             libc::PROC_PIDTBSDINFO,
             0,
             (&mut info as *mut libc::proc_bsdinfo).cast(),
@@ -781,6 +799,16 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::process::Stdio;
+
+    #[test]
+    fn invalid_pids_never_select_a_process_group() {
+        for pid in [0, i32::MAX as u32 + 1, u32::MAX] {
+            assert_eq!(unix_pid(pid), None);
+            assert_eq!(probe_process_liveness(pid), ProcessLivenessState::Dead);
+            assert!(OwnedProcessGroup::verify(pid).is_none());
+        }
+        assert!(OwnedProcessGroup::verify(1).is_none());
+    }
 
     #[test]
     fn termination_closes_pipe_retained_by_descendant() {

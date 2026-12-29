@@ -1143,13 +1143,22 @@ fn probe_health_response(port: u16, timeout: Duration) -> Option<String> {
     .then(|| text.into_owned())
 }
 
+#[cfg(unix)]
+fn unix_pid(pid: u32) -> Option<libc::pid_t> {
+    libc::pid_t::try_from(pid).ok().filter(|&value| value > 0)
+}
+
 fn pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
     #[cfg(unix)]
     {
-        let signaled = unsafe { libc::kill(pid as i32, 0) } == 0;
+        let Some(native) = unix_pid(pid) else {
+            return false;
+        };
+        // SAFETY: signal zero only checks this positive PID.
+        let signaled = unsafe { libc::kill(native, 0) } == 0;
         if !signaled && std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
             return false;
         }
@@ -1169,11 +1178,14 @@ fn pid_is_zombie(pid: u32) -> bool {
     // XNU drops zombies from proc_pidinfo's view while they still answer
     // kill(pid, 0), so after a successful kill an ESRCH here means zombie.
     // Other errors (e.g. EPERM for a foreign process) stay conservative.
+    let Some(pid) = unix_pid(pid) else {
+        return false;
+    };
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
     let written = unsafe {
         libc::proc_pidinfo(
-            pid as i32,
+            pid,
             libc::PROC_PIDTBSDINFO,
             0,
             (&mut info as *mut libc::proc_bsdinfo).cast(),
@@ -1202,7 +1214,9 @@ fn pid_is_zombie(_pid: u32) -> bool {
 fn terminate(pid: u32) -> Result<()> {
     #[cfg(unix)]
     {
-        let result = unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        let pid = unix_pid(pid).ok_or_else(|| anyhow!("llm_gateway_stop_failed"))?;
+        // SAFETY: only one positive, representable process ID is addressed.
+        let result = unsafe { libc::kill(pid, libc::SIGTERM) };
         if result == 0 {
             return Ok(());
         }
@@ -1390,6 +1404,15 @@ mod tests {
         atomic_write_private_text(&paths.pid, "not-a-pid-record").unwrap();
         assert_eq!(read_pid_record(&paths.pid).unwrap(), None);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gateway_rejects_invalid_native_pids() {
+        for pid in [0, u32::MAX] {
+            assert_eq!(unix_pid(pid), None);
+            assert!(!pid_alive(pid));
+        }
     }
 
     #[test]

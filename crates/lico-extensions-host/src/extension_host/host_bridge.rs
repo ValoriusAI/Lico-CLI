@@ -2549,11 +2549,11 @@ fn callback_capability(method: &str) -> Option<&'static str> {
 fn os_pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        if pid == 0 {
+        let Some(pid) = libc::pid_t::try_from(pid).ok().filter(|&id| id > 0) else {
             return false;
-        }
-        // SAFETY: kill(pid, 0) checks process existence without delivering a signal.
-        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+        };
+        // SAFETY: signal zero checks a single positive PID without delivering a signal.
+        unsafe { libc::kill(pid, 0) == 0 }
     }
     #[cfg(not(unix))]
     {
@@ -2565,6 +2565,13 @@ fn os_pid_alive(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_pids_are_not_live() {
+        assert!(!os_pid_alive(0));
+        assert!(!os_pid_alive(u32::MAX));
+    }
 
     fn sample_installed(
         source: PackageSource,
