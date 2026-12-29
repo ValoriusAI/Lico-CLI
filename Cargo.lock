@@ -1340,6 +1340,7 @@ dependencies = [
 [[package]]
 name = "cordinary"
 version = "0.3.0"
+source = "git+https://github.com/Sublica/Cordinary.git?rev=83c2a66d711059dc5d2236e6e317963d850b3e9f#83c2a66d711059dc5d2236e6e317963d850b3e9f"
 dependencies = [
  "chacha20poly1305 0.11.0",
  "ed25519-dalek 3.0.0",
@@ -1360,6 +1361,7 @@ dependencies = [
 [[package]]
 name = "cordinary-client"
 version = "0.3.0"
+source = "git+https://github.com/Sublica/Cordinary.git?rev=83c2a66d711059dc5d2236e6e317963d850b3e9f#83c2a66d711059dc5d2236e6e317963d850b3e9f"
 dependencies = [
  "cordinary",
  "futures-util",
@@ -4023,10 +4025,12 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 [[package]]
 name = "orditela-core"
 version = "0.1.0"
+source = "git+https://github.com/Sublica/Orditela.git?rev=a74f2ec6c6e869144a93e6a019b516e02296f832#a74f2ec6c6e869144a93e6a019b516e02296f832"
 
 [[package]]
 name = "orditela-evolution"
 version = "0.1.0"
+source = "git+https://github.com/Sublica/Orditela.git?rev=a74f2ec6c6e869144a93e6a019b516e02296f832#a74f2ec6c6e869144a93e6a019b516e02296f832"
 dependencies = [
  "orditela-policy-eval",
  "orditela-policy-ir",
@@ -4038,6 +4042,7 @@ dependencies = [
 [[package]]
 name = "orditela-policy-eval"
 version = "0.1.0"
+source = "git+https://github.com/Sublica/Orditela.git?rev=a74f2ec6c6e869144a93e6a019b516e02296f832#a74f2ec6c6e869144a93e6a019b516e02296f832"
 dependencies = [
  "orditela-policy-ir",
  "serde",
@@ -4048,6 +4053,7 @@ dependencies = [
 [[package]]
 name = "orditela-policy-ir"
 version = "0.1.0"
+source = "git+https://github.com/Sublica/Orditela.git?rev=a74f2ec6c6e869144a93e6a019b516e02296f832#a74f2ec6c6e869144a93e6a019b516e02296f832"
 dependencies = [
  "serde",
  "serde_json",
@@ -4056,6 +4062,7 @@ dependencies = [
 [[package]]
 name = "orditela-sandbox"
 version = "0.1.0"
+source = "git+https://github.com/Sublica/Orditela.git?rev=a74f2ec6c6e869144a93e6a019b516e02296f832#a74f2ec6c6e869144a93e6a019b516e02296f832"
 dependencies = [
  "libc",
 ]
@@ -4063,6 +4070,7 @@ dependencies = [
 [[package]]
 name = "orditela-sdk"
 version = "0.1.0"
+source = "git+https://github.com/Sublica/Orditela.git?rev=a74f2ec6c6e869144a93e6a019b516e02296f832#a74f2ec6c6e869144a93e6a019b516e02296f832"
 dependencies = [
  "a4aa 0.5.2",
  "a4aa-claude 0.5.0",
@@ -4087,6 +4095,7 @@ dependencies = [
 [[package]]
 name = "orditela-shell"
 version = "0.1.0"
+source = "git+https://github.com/Sublica/Orditela.git?rev=a74f2ec6c6e869144a93e6a019b516e02296f832#a74f2ec6c6e869144a93e6a019b516e02296f832"
 dependencies = [
  "orditela-core",
  "orditela-sandbox",
@@ -5136,6 +5145,7 @@ dependencies = [
 [[package]]
 name = "telostate"
 version = "0.1.0"
+source = "git+https://github.com/Unka-Malloc/Telostate.git?rev=95e9b1b795c8731bd38f848bbb1478c08d5e4f5c#95e9b1b795c8731bd38f848bbb1478c08d5e4f5c"
 dependencies = [
  "blake3",
  "rusqlite",

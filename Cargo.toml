@@ -99,7 +99,7 @@ a4aa-opencode = "=0.6.0"
 a4aa-pi = "=0.6.0"
 agents-with-profiles = { version = "=0.3.0", default-features = false, features = ["dialects", "presets"] }
 virtual-agent = "=0.2.0"
-telostate = { path = "../../Silverboom/Telostate/crates/telostate" }
+telostate = { git = "https://github.com/Unka-Malloc/Telostate.git", rev = "95e9b1b795c8731bd38f848bbb1478c08d5e4f5c" }
 aor = "=0.3.0"
 aor-close = "=0.3.0"
 aor-decision = "=0.3.0"
@@ -156,11 +156,11 @@ icu_segmenter = { version = "2", features = ["compiled_data", "lstm"] }
 interprocess = "2.4"
 libc = "0.2"
 # Layer 1: Zero-I/O Cordinary cryptographic protocol kernel + Pactium light-client verifier.
-cordinary = { path = "../../LicoLand/Cordinary/crates/cordinary" }
+cordinary = { git = "https://github.com/Sublica/Cordinary.git", rev = "83c2a66d711059dc5d2236e6e317963d850b3e9f" }
 # Layer 2: Async Cordinary endpoint client & BadTower.js mailbox/blind-room carrier.
-cordinary-client = { path = "../../LicoLand/Cordinary/crates/cordinary-client" }
+cordinary-client = { git = "https://github.com/Sublica/Cordinary.git", rev = "83c2a66d711059dc5d2236e6e317963d850b3e9f" }
 # Host-neutral local Orditela execution SDK (in-process kernel + persistent orditela-shim IPC).
-orditela-sdk = { path = "../../Orditela/crates/orditela-sdk" }
+orditela-sdk = { git = "https://github.com/Sublica/Orditela.git", rev = "a74f2ec6c6e869144a93e6a019b516e02296f832" }
 log = "0.4"
 mime_guess = "2.0"
 ml-dsa = { version = "=0.1.1", default-features = false, features = ["alloc", "zeroize"] }
