@@ -145,6 +145,11 @@ pub const ROUTES: &[RouteSpec] = &[
         "Select package resource",
     ),
     route(
+        &["extensions", "ui", "notices"],
+        &["extension-host", "ui-notices"],
+        "Read recent plugin notices",
+    ),
+    route(
         &["extensions", "ui", "catalog"],
         &["extension-host", "ui-catalog"],
         "List extension UI surfaces",

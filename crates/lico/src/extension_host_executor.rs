@@ -38,6 +38,11 @@ impl HostAgentExecutor for CoreHostAgentExecutor {
         request: &HostAgentExecuteRequest,
     ) -> Result<HostAgentExecuteResult, ApplicationFailure> {
         request.validate()?;
+        if let Some(code) =
+            lico_agent_runtime::orditela::extension_defense::rejection(&request.prompt)
+        {
+            return Err(refusal(&code).with_field("prompt"));
+        }
         let workspace = Path::new(&request.workspace_path);
         if !workspace.is_dir() {
             return Err(refusal("host_agent_workspace_unavailable").with_field("workspacePath"));
@@ -47,6 +52,7 @@ impl HostAgentExecutor for CoreHostAgentExecutor {
         let _ = crate::install_environment_ports();
         crate::agent_port::install();
 
+        let dispatch_params = build_agent_turn_params(data_home, request)?;
         let before_head = git_rev_parse(workspace, "HEAD");
         let session_id = format!("hb-{}", uuid::Uuid::new_v4().simple());
         let telos_id = format!("host-bridge:{package_id}:{session_id}");
@@ -99,8 +105,11 @@ impl HostAgentExecutor for CoreHostAgentExecutor {
             drop_slots: Vec::new(),
         });
 
-        let dispatch_params = build_agent_turn_params(data_home, request);
-        let turn_result = crate::send_agent_turn(&dispatch_params);
+        let turn_result = lico_agent_runtime::orditela::extension_defense::send(
+            data_home,
+            workspace,
+            &dispatch_params,
+        );
 
         match turn_result {
             Ok(response) => {
@@ -210,28 +219,34 @@ impl HostAgentExecutor for CoreHostAgentExecutor {
     }
 }
 
-fn build_agent_turn_params(data_home: &Path, request: &HostAgentExecuteRequest) -> Value {
+fn build_agent_turn_params(
+    data_home: &Path,
+    request: &HostAgentExecuteRequest,
+) -> Result<Value, ApplicationFailure> {
     let mut params = serde_json::Map::new();
     params.insert("text".to_owned(), json!(request.prompt));
     params.insert("cwd".to_owned(), json!(request.workspace_path));
     params.insert(
         "timeoutMs".to_owned(),
-        json!(request.timeout_ms.unwrap_or(120_000)),
+        json!(request.timeout_ms.unwrap_or(0)),
     );
     let (sandbox, permission_mode) = match request.sandbox_mode {
         HostSandboxMode::ReadOnly => ("read-only", "plan"),
-        HostSandboxMode::WorkspaceWrite => ("workspace-write", "acceptEdits"),
-        HostSandboxMode::FullAccess => ("danger-full-access", "bypassPermissions"),
+        HostSandboxMode::WorkspaceWrite => ("workspace-write", "default"),
+        HostSandboxMode::FullAccess => return Err(refusal("defense_rejected:full_access")),
     };
     params.insert("sandbox".to_owned(), json!(sandbox));
     params.insert("permissionMode".to_owned(), json!(permission_mode));
 
-    let va_root = data_home.join("virtual-agent");
-    let va_doc = lico_a4aa_bridge::profile_custody::virtual_agent::Store::open(&va_root)
-        .ok()
-        .and_then(|store| store.load().ok());
-
-    if let Some(role) = request.role_profile.as_deref() {
+    if let Some(agent) = &request.agent_id {
+        params.insert("agent".into(), json!(agent));
+    } else if let Some(role) = request.role_profile.as_deref() {
+        let va_doc = lico_a4aa_bridge::profile_custody::virtual_agent::Store::open_if_present(
+            lico_foundation::platform::paths::virtual_agent_home_read_only()
+                .map_err(|_| refusal("host_agent_profile_unavailable"))?,
+        )
+        .and_then(|store| store.map(|s| s.load()).transpose())
+        .map_err(|_| refusal("host_agent_profile_unavailable"))?;
         if lico_a4aa_bridge::profile_custody::parse_virtual_selector(role).is_some() {
             params.insert("virtualAgentSelector".to_owned(), json!(role));
         } else if va_doc
@@ -247,21 +262,29 @@ fn build_agent_turn_params(data_home: &Path, request: &HostAgentExecuteRequest) 
         } else {
             params.insert("agent".to_owned(), json!(role));
         }
-    } else if let Some(doc) = va_doc {
-        if doc.bindings.contains_key("default") {
-            params.insert("virtualAgentBinding".to_owned(), json!("default"));
-        } else if let Some(first_binding) = doc.bindings.keys().next() {
-            params.insert("virtualAgentBinding".to_owned(), json!(first_binding));
-        } else if let Some(first_profile) = doc.profiles.keys().next() {
-            params.insert("virtualAgentProfile".to_owned(), json!(first_profile));
-        } else {
-            params.insert("agent".to_owned(), json!("codex"));
-        }
     } else {
-        params.insert("agent".to_owned(), json!("codex"));
+        let view = match std::fs::read(data_home.join("client-state/current-client-view.json")) {
+            Ok(raw) => serde_json::from_slice::<Value>(&raw)
+                .map_err(|_| refusal("host_agent_selection_invalid"))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Null,
+            Err(_) => return Err(refusal("host_agent_selection_unavailable")),
+        };
+        let candidates = lico_agent_targets::domain::targets::local_conversation_targets(
+            &crate::target_port::agent_target_port(),
+        )
+        .map_err(|_| refusal("host_agent_inventory_unavailable"))?;
+        let selected = candidates
+            .iter()
+            .filter(|c| {
+                c.supported_actions
+                    .iter()
+                    .any(|a| a == "runtime.message.send")
+            })
+            .min_by_key(|c| view["agentId"] != c.target)
+            .ok_or_else(|| refusal("host_agent_not_found"))?;
+        params.insert("agent".into(), json!(selected.target));
     }
-
-    Value::Object(params)
+    Ok(Value::Object(params))
 }
 
 fn sandbox_mode_wire(mode: HostSandboxMode) -> &'static str {

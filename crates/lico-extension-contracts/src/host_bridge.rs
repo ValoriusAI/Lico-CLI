@@ -670,6 +670,8 @@ pub struct HostAgentExecuteRequest {
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     #[serde(default)]
     pub sandbox_mode: HostSandboxMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -689,6 +691,11 @@ impl HostAgentExecuteRequest {
         }
         if self.prompt.trim().is_empty() {
             return Err(refusal::new("host_agent_execute_invalid", STAGE).with_field("prompt"));
+        }
+        if self.agent_id.as_deref().is_some_and(|id| {
+            id.trim().is_empty() || id.len() > MAX_ID_BYTES || self.role_profile.is_some()
+        }) {
+            return Err(refusal::new("host_agent_execute_invalid", STAGE).with_field("agentId"));
         }
         if self
             .role_profile

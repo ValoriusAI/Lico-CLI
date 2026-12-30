@@ -156,10 +156,14 @@ fn offline_quota_catalog_and_scan_complete_on_fresh_home_and_clean_eof() {
     cmd.env_clear().env("PATH","/usr/bin:/bin:/usr/sbin:/sbin")
         .env("HOME",&root).env("TMPDIR",&root).env("LICOUP_HOME",&data).current_dir("/")
         .arg("-D").arg(format!("HELPER={}",binary.display()))
+        .arg("-D").arg(format!("FIXTURE={}",root.display()))
         .args(["-p",concat!(
             "(version 1)(allow default)(deny network*)",
             "(allow network* (local unix-socket) (remote unix-socket))",
             "(deny file-read-data file-write* (subpath \"/Users\"))",
+            // A repository-local TMPDIR may itself be below /Users. Keep the
+            // synthetic home writable while denying every other user file.
+            "(allow file-read-data file-write* (subpath (param \"FIXTURE\")))",
             "(allow file-read* (literal (param \"HELPER\")))",
             "(deny process-exec)(allow process-exec (literal (param \"HELPER\")) (subpath \"/usr/bin\") (subpath \"/bin\"))"
         )])

@@ -36,7 +36,7 @@ pub(crate) fn install() -> std::result::Result<(), &'static str> {
     install_remote_acp_history_port(Arc::new(HostRemoteAcpHistory))?;
     install_local_service_port(Arc::new(HostLocalServices))?;
     install_data_home_transition_port(Arc::new(HostDataHomeTransition))?;
-    install_resident_plugin_reconciler(Arc::new(HostResidentPluginReconciler))?;
+    install_resident_plugin_reconciler(Arc::new(HostResidentPluginReconciler::default()))?;
     install_vendor_work_context_port(Arc::new(HostVendorWorkContext))?;
     install_vendor_lane_control_port(Arc::new(HostVendorLaneControl))?;
     install_strategy_script_command(crate::platform::process_sandbox::strategy_script_command)?;
@@ -263,24 +263,43 @@ impl DataHomeTransitionPort for HostDataHomeTransition {
     }
 }
 
-struct HostResidentPluginReconciler;
+#[derive(Default)]
+struct HostResidentPluginReconciler {
+    supervisors: std::sync::Mutex<
+        std::collections::BTreeMap<
+            std::path::PathBuf,
+            crate::platform::extension_host::HostBridgeSupervisor,
+        >,
+    >,
+}
 
 impl ResidentPluginReconciler for HostResidentPluginReconciler {
     fn reconcile(&self, data_root: &Path) {
-        if let Ok(supervisor) = crate::platform::extension_host::HostBridgeSupervisor::open(
-            data_root,
-            crate::platform::extension_host::isolation::IsolationMode::Restricted,
-        ) {
-            let _ = supervisor.reconcile_resident_plugins();
+        let mut map = self.supervisors.lock().unwrap_or_else(|e| e.into_inner());
+        let supervisor = match map.entry(data_root.to_owned()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                match crate::platform::extension_host::HostBridgeSupervisor::open(data_root, None) {
+                    Ok(s) => entry.insert(s),
+                    Err(e) => {
+                        eprintln!("resident plugin supervisor: {}", e.code);
+                        return;
+                    }
+                }
+            }
+        };
+        if let Err(e) = supervisor.reconcile_resident_plugins() {
+            eprintln!("resident plugin reconcile: {}", e.code);
         }
     }
-
     fn shutdown(&self, data_root: &Path) {
-        if let Ok(supervisor) = crate::platform::extension_host::HostBridgeSupervisor::open(
-            data_root,
-            crate::platform::extension_host::isolation::IsolationMode::Restricted,
-        ) {
-            supervisor.shutdown_resident_plugins();
+        let supervisor = self
+            .supervisors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(data_root);
+        if let Some(s) = supervisor {
+            s.shutdown_resident_plugins();
         }
     }
 }

@@ -26,7 +26,7 @@ const MAX_CLI_ARGUMENT_BYTES: usize = 2 * 1024 * 1024;
 // re-derived from `build_command_table` whenever a route lands. The
 // cross-device entry's five routes and the project family's routes are part of
 // the registry and were missing from this authority before them.
-const AUTHORITATIVE_ROUTE_COUNT: usize = 240;
+const AUTHORITATIVE_ROUTE_COUNT: usize = 241;
 /// The  catalog also carries the three process-mode lanes the binary
 /// serves before command admission (, ,
 /// ).
@@ -2172,6 +2172,15 @@ fn route_authorities() -> Vec<RouteAuthority> {
     });
     routes.push(RouteAuthority {
         module: "extension_host.rs",
+        handler: "handle_ui_notices",
+        path: "extension-host ui-notices",
+        required: &[("data-root", Text), ("package-id", Text)],
+        cardinality: Exact,
+        options: options_for_route("extension-host ui-notices"),
+        constraints: &[],
+    });
+    routes.push(RouteAuthority {
+        module: "extension_host.rs",
         handler: "handle_ui_catalog",
         path: "extension-host ui-catalog",
         required: &[("data-root", Text)],
@@ -3477,7 +3486,7 @@ fn options_for_route(path: &str) -> Vec<OptionAuthority> {
             value_option("mode", Text, false),
             value_option("request", Json, false),
         ],
-        "extension-host ui-catalog" => &[],
+        "extension-host ui-notices" | "extension-host ui-catalog" => &[],
         "extension-host ui-open" => &[
             value_option("version", Text, false),
             value_option("mode", Text, false),
@@ -3583,7 +3592,6 @@ fn options_for_route(path: &str) -> Vec<OptionAuthority> {
         ],
         "mcp http preview" | "mcp http execute" => &[value_option("stdin-json", Json, true)],
         "mcp remote register" => &[
-            value_option("preset", Text, false),
             value_option("server", Text, false),
             value_option("url", Text, false),
             value_option("origin", Text, false),
@@ -3595,25 +3603,18 @@ fn options_for_route(path: &str) -> Vec<OptionAuthority> {
         ],
         "mcp remote list" => &[boolean_option("json")],
         "mcp remote status" => &[
-            value_option("preset", Text, false),
             value_option("server", Text, false),
             value_option("origin", Text, false),
             boolean_option("json"),
         ],
-        "mcp remote remove" => &[
-            value_option("preset", Text, false),
-            value_option("server", Text, false),
-            boolean_option("json"),
-        ],
+        "mcp remote remove" => &[value_option("server", Text, false), boolean_option("json")],
         "mcp remote tools" => &[
-            value_option("preset", Text, false),
             value_option("server", Text, false),
             value_option("origin", Text, false),
             boolean_option("initialize"),
             boolean_option("json"),
         ],
         "mcp remote call" => &[
-            value_option("preset", Text, false),
             value_option("server", Text, false),
             value_option("origin", Text, false),
             value_option("tool", Text, false),
@@ -3624,22 +3625,18 @@ fn options_for_route(path: &str) -> Vec<OptionAuthority> {
                 value_kind: Text,
                 required: false,
             },
-            value_option("organization-id", Text, false),
-            value_option("plan-id", Text, false),
-            value_option("node-id", Text, false),
-            value_option("status", Text, false),
-            value_option("summary", Text, false),
-            value_option("title", Text, false),
-            value_option("commit-sha", Text, false),
-            value_option("candidate-ref", Text, false),
-            value_option("claim-token", Text, false),
-            value_option("local-plan-id", Text, false),
-            value_option("error-code", Text, false),
+            OptionAuthority {
+                name: "arg-string",
+                arity: OptionArity::Value,
+                repeatable: true,
+                value_kind: Text,
+                required: false,
+            },
+            value_option("args-json", Text, false),
             boolean_option("initialize"),
             boolean_option("json"),
         ],
         "mcp remote stdio" => &[
-            value_option("preset", Text, false),
             value_option("server", Text, false),
             value_option("origin", Text, false),
         ],
@@ -3696,6 +3693,7 @@ fn options_for_route(path: &str) -> Vec<OptionAuthority> {
         ],
         "project virtual-node list" => &[
             value_option("project-id", Text, false),
+            value_option("plugin-id", Text, false),
             boolean_option("json"),
         ],
         "project virtual-node decompose" => &[

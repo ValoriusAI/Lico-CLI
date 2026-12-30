@@ -147,62 +147,47 @@ pub(super) fn handle_project_dependency_blocked(command: AdmittedCommand) -> Res
 
 /// Flat CLI query listing organizational virtual-node and personal decomposition slices on a project.
 pub(super) fn handle_project_virtual_node_list(command: AdmittedCommand) -> Result<CliExecution> {
-    let raw_project = command
-        .option_text("project-id")
-        .ok_or_else(|| handler_error("cli_argument_invalid", "provide_project_id"))?;
     let root = portable_data_dir()?;
-    let store = match ProjectIdentityStore::open(&root) {
-        Ok(s) => s,
-        Err(err) => {
-            return Ok(CliExecution::Json(json!({
-                "schema": PROJECT_ENVELOPE_SCHEMA,
-                "family": "project",
-                "status": "failed",
-                "failure": { "code": err.code(), "stage": err.stage(), "retryable": true },
-            })));
+    let store = ProjectIdentityStore::open(&root)
+        .map_err(|_| handler_error("project_identity_store_unavailable", "retry"))?;
+    let load = |id: &ProjectId| -> Result<Value> {
+        let slices = store
+            .import_slices(id)
+            .map_err(|e| handler_error(e.code(), "retry"))?;
+        let mut detailed = Vec::with_capacity(slices.len());
+        for slice in slices {
+            let items = store
+                .import_work_items(id, &slice.source_id)
+                .map_err(|e| handler_error(e.code(), "retry"))?;
+            detailed.push(json!({"sourceId":slice.source_id.as_str(),"sourceKind":slice.source_kind.as_str(),"locator":slice.source_locator.as_str(),"revision":slice.revision,"digest":slice.digest,"workItems":items}));
         }
+        Ok(
+            json!({"schema":PROJECT_ENVELOPE_SCHEMA,"family":"project","status":"ok","projectId":id.as_str(),"slices":detailed}),
+        )
     };
-    let project_id = match ProjectId::declare(raw_project.to_owned()) {
-        Ok(id) => id,
-        Err(err) => {
-            return Ok(CliExecution::Json(json!({
-                "schema": PROJECT_ENVELOPE_SCHEMA,
-                "family": "project",
-                "status": "failed",
-                "failure": { "code": err.code(), "stage": err.stage(), "retryable": false },
-            })));
+    match (
+        command.option_text("project-id"),
+        command.option_text("plugin-id"),
+    ) {
+        (Some(id), None) => {
+            let id = ProjectId::declare(id.to_owned())
+                .map_err(|_| handler_error("cli_argument_invalid", "provide_project_id"))?;
+            Ok(CliExecution::Json(load(&id)?))
         }
-    };
-    match store.import_slices(&project_id) {
-        Ok(slices) => {
-            let mut detailed = Vec::with_capacity(slices.len());
-            for slice in slices {
-                let items = store
-                    .import_work_items(&project_id, &slice.source_id)
-                    .unwrap_or_default();
-                detailed.push(json!({
-                    "sourceId": slice.source_id.as_str(),
-                    "sourceKind": slice.source_kind.as_str(),
-                    "locator": slice.source_locator.as_str(),
-                    "revision": slice.revision,
-                    "digest": slice.digest,
-                    "workItems": items,
-                }));
-            }
-            Ok(CliExecution::Json(json!({
-                "schema": PROJECT_ENVELOPE_SCHEMA,
-                "family": "project",
-                "status": "ok",
-                "projectId": project_id.as_str(),
-                "slices": detailed,
-            })))
+        (None, Some(plugin)) if !plugin.is_empty() => {
+            let prefix = format!("extension:{plugin}:org:");
+            let projects = store
+                .list()
+                .map_err(|e| handler_error(e.code(), "retry"))?
+                .into_iter()
+                .filter(|p| p.authority.reference().starts_with(&prefix))
+                .map(|p| load(&p.project_id))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(CliExecution::Json(
+                json!({"schema":PROJECT_ENVELOPE_SCHEMA,"family":"project","status":"ok","projects":projects}),
+            ))
         }
-        Err(err) => Ok(CliExecution::Json(json!({
-            "schema": PROJECT_ENVELOPE_SCHEMA,
-            "family": "project",
-            "status": "failed",
-            "failure": { "code": err.code(), "stage": err.stage(), "retryable": false },
-        }))),
+        _ => Err(handler_error("cli_argument_invalid", "provide_project_id").into()),
     }
 }
 

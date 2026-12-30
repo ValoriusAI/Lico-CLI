@@ -126,6 +126,11 @@ impl SessionProtocol {
 
     pub fn handle_message(&mut self, message: Value) -> Vec<ProtocolEffect> {
         if let Some(mut request) = (self.parser.permission_request)(&message) {
+            if request.method == "session/request_permission"
+                && lico_agent_runtime::orditela::extension_defense::permission_blocked(&message)
+            {
+                return self.fail_closed_permission_denial(&request.id, &request.method);
+            }
             if let Some(run) = self.governed_run.as_deref()
                 && request.method == "session/request_permission"
             {
