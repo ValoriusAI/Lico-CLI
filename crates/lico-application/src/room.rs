@@ -142,10 +142,17 @@ pub const CAPABILITIES: &[RoomCapability] = &[
         action: "conversation.room.summon",
         name: "lico_prism_summon",
         effect: true,
-        description: "Ask a specialist for one turn. Choose backstage, workcard or speech, selected event IDs, native permission mode and an optional sandbox. Delegated callers default to mode='async' and readOnly=true and may not pass sourceEventIds, verifyProfile, permissionMode, workingDirectory, sandboxId or notifyAssistant.",
+        description: "Ask a specialist with agent and message. Room defaults to the current room. Optional scope claims paths and links a handoff. Choose backstage, workcard or speech, selected event IDs, native permission mode and an optional sandbox. Delegated callers default to mode='async' and readOnly=true and may not pass scope, sourceEventIds, verifyProfile, permissionMode, workingDirectory, sandboxId or notifyAssistant.",
         fields: &[
+            ("room", Text),
             ("conversationId", Text),
             ("agentId", Text),
+            ("agent", Text),
+            ("owner", Text),
+            ("task", Text),
+            ("message", Text),
+            ("cwd", Text),
+            ("scope", TextList),
             ("prompt", Text),
             ("model", Text),
             ("displayName", Text),
@@ -167,7 +174,7 @@ pub const CAPABILITIES: &[RoomCapability] = &[
             ("notifyAssistant", Flag),
             ("contextRefs", Refs),
         ],
-        required: &["conversationId", "agentId", "prompt"],
+        required: &["agentId", "prompt"],
     },
     RoomCapability {
         operation: RunStatus,
@@ -176,12 +183,13 @@ pub const CAPABILITIES: &[RoomCapability] = &[
         effect: false,
         description: "Read an admitted run by logical ID. Use includeTree for native activity coverage.",
         fields: &[
+            ("room", Text),
             ("conversationId", Text),
             ("runId", Text),
             ("includeTree", Flag),
             ("cursor", Text),
         ],
-        required: &["conversationId", "runId"],
+        required: &["runId"],
     },
     RoomCapability {
         operation: Prepare,
@@ -250,8 +258,8 @@ pub const CAPABILITIES: &[RoomCapability] = &[
         name: "lico_prism_blackboard_read",
         effect: false,
         description: "Read shared notes and their revision in the current conversation.",
-        fields: &[("conversationId", Text)],
-        required: &["conversationId"],
+        fields: &[("room", Text), ("conversationId", Text)],
+        required: &[],
     },
     RoomCapability {
         operation: BlackboardWrite,
@@ -260,6 +268,7 @@ pub const CAPABILITIES: &[RoomCapability] = &[
         effect: true,
         description: "Replace the current room's notes, or use clear:true to erase them. Pass expectedRevision to avoid conflicting writes.",
         fields: &[
+            ("room", Text),
             ("conversationId", Text),
             ("content", BoardText),
             ("clear", Flag),
@@ -269,7 +278,7 @@ pub const CAPABILITIES: &[RoomCapability] = &[
             ("callerSessionId", Text),
             ("callerConversationId", Text),
         ],
-        required: &["conversationId"],
+        required: &[],
     },
     RoomCapability {
         operation: BlackboardPatch,
@@ -278,6 +287,7 @@ pub const CAPABILITIES: &[RoomCapability] = &[
         effect: true,
         description: "Set one section or remove it with remove:true. Use expectedSectionRevision for independent edits.",
         fields: &[
+            ("room", Text),
             ("conversationId", Text),
             ("key", SectionKey),
             ("content", BoardText),
@@ -288,7 +298,7 @@ pub const CAPABILITIES: &[RoomCapability] = &[
             ("callerSessionId", Text),
             ("callerConversationId", Text),
         ],
-        required: &["conversationId", "key"],
+        required: &["key"],
     },
     RoomCapability {
         operation: ContextSearch,
@@ -333,11 +343,12 @@ pub const CAPABILITIES: &[RoomCapability] = &[
         effect: false,
         description: "List admitted room runs with live telemetry, idle durations, and stall detection.",
         fields: &[
+            ("room", Text),
             ("conversationId", Text),
             ("state", Text),
             ("stallThresholdMs", Timeout),
         ],
-        required: &["conversationId"],
+        required: &[],
     },
     RoomCapability {
         operation: Wait,
@@ -346,6 +357,7 @@ pub const CAPABILITIES: &[RoomCapability] = &[
         effect: false,
         description: "Wait reactively for room progress, settlement, pending approval, stall, or timeout.",
         fields: &[
+            ("room", Text),
             ("conversationId", Text),
             ("runIds", TextList),
             ("sinceEventSeq", Timeout),
@@ -354,7 +366,7 @@ pub const CAPABILITIES: &[RoomCapability] = &[
             ("stallTimeoutMs", Timeout),
             ("waitAllSettled", Flag),
         ],
-        required: &["conversationId"],
+        required: &[],
     },
     RoomCapability {
         operation: RunCancel,
@@ -430,57 +442,93 @@ impl RoomCapability {
         CAPABILITIES.iter().find(|op| op.name == name)
     }
 
-    pub fn accepts(&self, args: &Map<String, Value>, with_action: bool) -> bool {
-        self.required.iter().all(|key| args.contains_key(*key))
-            && args.iter().all(|(key, value)| {
-                if with_action && key == "action" {
-                    return value == self.action;
-                }
-                self.fields
-                    .iter()
-                    .chain(CALLER_FIELDS.iter())
-                    .any(|(field, kind)| key == field && kind.accepts(value))
-            })
-            && match self.operation {
-                Summon => !args.contains_key("allowBlocker") || args.contains_key("verifyProfile"),
-                RunStatus => {
-                    !args.contains_key("cursor")
-                        || args.get("includeTree") == Some(&Value::Bool(true))
-                }
-                RunApprove => {
-                    args.get("decision").and_then(Value::as_str) == Some("deny")
-                        || args.contains_key("feasibility")
-                }
-                BlackboardWrite | BlackboardPatch => {
-                    args.contains_key("content")
-                        ^ (args.get(if self.operation == BlackboardWrite {
-                            "clear"
-                        } else {
-                            "remove"
-                        }) == Some(&Value::Bool(true)))
-                }
-                Verify => match args.get("verifyCommand") {
-                    Some(Value::Array(argv)) => {
-                        !argv.is_empty() && !args.contains_key("verifyArgs")
-                    }
-                    Some(_) => true,
-                    None => args
-                        .get("verifyArgs")
-                        .and_then(Value::as_array)
-                        .is_some_and(|v| !v.is_empty()),
-                },
-                ContextSlice => {
-                    let start = args.get("startIndex").and_then(Value::as_u64).unwrap_or(0);
-                    let end = args
-                        .get("endIndex")
-                        .and_then(Value::as_u64)
-                        .or_else(|| start.checked_add(50));
-                    !(args.contains_key("cursor")
-                        && (args.contains_key("startIndex") || args.contains_key("endIndex")))
-                        && end.is_some_and(|end| end > start && end - start <= 200)
-                }
-                _ => true,
+    pub fn defaults_room(&self) -> bool {
+        self.fields.iter().any(|(name, _)| *name == "room")
+    }
+
+    fn aliases(&self) -> &'static [(&'static str, &'static [&'static str])] {
+        if self.operation == Summon {
+            &[
+                ("conversationId", &["room"]),
+                ("agentId", &["agent", "owner"]),
+                ("prompt", &["message", "task"]),
+                ("workingDirectory", &["cwd"]),
+            ]
+        } else if self.defaults_room() {
+            &[("conversationId", &["room"])]
+        } else {
+            &[]
+        }
+    }
+
+    /// Validate before moving any fields. Reject ambiguous requests so authorization
+    /// and execution can never select different rooms or specialists.
+    pub fn normalize(&self, args: &mut Map<String, Value>, with_action: bool) -> bool {
+        if !self.accepts(args, with_action) {
+            return false;
+        }
+        for &(key, aliases) in self.aliases() {
+            if let Some(value) = aliases.iter().find_map(|alias| args.remove(*alias)) {
+                args.insert(key.to_owned(), value);
             }
+        }
+        true
+    }
+
+    pub fn accepts(&self, args: &Map<String, Value>, with_action: bool) -> bool {
+        self.aliases().iter().all(|&(key, aliases)| {
+            let count = std::iter::once(key)
+                .chain(aliases.iter().copied())
+                .filter(|k| args.contains_key(*k))
+                .count();
+            count <= 1 && (count == 1 || !self.required.contains(&key))
+        }) && self.required.iter().all(|key| {
+            args.contains_key(*key) || self.aliases().iter().any(|(name, _)| name == key)
+        }) && args.iter().all(|(key, value)| {
+            if with_action && key == "action" {
+                return value == self.action;
+            }
+            self.fields
+                .iter()
+                .chain(CALLER_FIELDS.iter())
+                .any(|(field, kind)| key == field && kind.accepts(value))
+        }) && match self.operation {
+            Summon => !args.contains_key("allowBlocker") || args.contains_key("verifyProfile"),
+            RunStatus => {
+                !args.contains_key("cursor") || args.get("includeTree") == Some(&Value::Bool(true))
+            }
+            RunApprove => {
+                args.get("decision").and_then(Value::as_str) == Some("deny")
+                    || args.contains_key("feasibility")
+            }
+            BlackboardWrite | BlackboardPatch => {
+                args.contains_key("content")
+                    ^ (args.get(if self.operation == BlackboardWrite {
+                        "clear"
+                    } else {
+                        "remove"
+                    }) == Some(&Value::Bool(true)))
+            }
+            Verify => match args.get("verifyCommand") {
+                Some(Value::Array(argv)) => !argv.is_empty() && !args.contains_key("verifyArgs"),
+                Some(_) => true,
+                None => args
+                    .get("verifyArgs")
+                    .and_then(Value::as_array)
+                    .is_some_and(|v| !v.is_empty()),
+            },
+            ContextSlice => {
+                let start = args.get("startIndex").and_then(Value::as_u64).unwrap_or(0);
+                let end = args
+                    .get("endIndex")
+                    .and_then(Value::as_u64)
+                    .or_else(|| start.checked_add(50));
+                !(args.contains_key("cursor")
+                    && (args.contains_key("startIndex") || args.contains_key("endIndex")))
+                    && end.is_some_and(|end| end > start && end - start <= 200)
+            }
+            _ => true,
+        }
     }
 
     pub fn tool(&self) -> Value {
@@ -490,8 +538,25 @@ impl RoomCapability {
             .chain(CALLER_FIELDS.iter())
             .map(|(name, kind)| ((*name).to_owned(), kind.schema()))
             .collect();
-        json!({"name":self.name,"description":self.description,
-            "inputSchema":{"type":"object","additionalProperties":false,"properties":properties,"required":self.required}})
+        let mut schema = json!({"type":"object","additionalProperties":false,"properties":properties,"required":self.required});
+        if !self.aliases().is_empty() {
+            let mut required = self.required.to_vec();
+            let mut constraints = Vec::new();
+            for &(key, aliases) in self.aliases() {
+                let mut options: Vec<_> = std::iter::once(key)
+                    .chain(aliases.iter().copied())
+                    .map(|name| json!({"required":[name]}))
+                    .collect();
+                if !self.required.contains(&key) {
+                    options.push(json!({"not":{"anyOf":options}}));
+                }
+                constraints.push(json!({"oneOf":options}));
+                required.retain(|name| *name != key);
+            }
+            schema["required"] = json!(required);
+            schema["allOf"] = json!(constraints);
+        }
+        json!({"name": self.name, "description": self.description, "inputSchema": schema})
     }
 }
 
@@ -541,6 +606,8 @@ pub fn error_code(code: &str) -> Option<&'static str> {
         "sandbox_verification_failed",
         "sandbox_busy",
         "invalid_working_directory",
+        "write_scope_collision",
+        "message_or_handoff_required",
         "invalid_summon_posture",
         "invalid_allowed_paths",
         "invalid_sandbox_id",
@@ -622,6 +689,33 @@ mod tests {
             let mut invalid = args;
             invalid.insert("extra".to_owned(), json!(true));
             assert!(!capability.accepts(&invalid, false));
+        }
+    }
+
+    #[test]
+    fn summon_accepts_each_minimal_pair_and_rejects_ambiguous_inputs() {
+        let cap = Summon.capability();
+        for target in ["agentId", "agent", "owner"] {
+            for prompt in ["prompt", "message", "task"] {
+                let mut args = Map::from_iter([
+                    (target.into(), json!("pi")),
+                    (prompt.into(), json!("review")),
+                ]);
+                assert!(cap.normalize(&mut args, false));
+                assert_eq!(
+                    Value::Object(args),
+                    json!({"agentId":"pi","prompt":"review"})
+                );
+            }
+        }
+        for invalid in [
+            json!({"agent":"pi"}),
+            json!({"prompt":"review"}),
+            json!({"agent":"pi","message":"review","owner":"codex"}),
+            json!({"agent":"pi","message":"review","scope":[""]}),
+            json!({"agent":"pi","message":"review","room":"one","conversationId":"two"}),
+        ] {
+            assert!(!cap.accepts(invalid.as_object().unwrap(), false));
         }
     }
 

@@ -515,6 +515,7 @@ fn managed_connector_root_is_a_final_argument_bound_to_readiness_and_approval() 
     for kind in [
         ProviderConfigKind::Antigravity,
         ProviderConfigKind::ClaudeCode,
+        ProviderConfigKind::Factory,
         ProviderConfigKind::Codex,
     ] {
         let managed = connector_args(kind, &connector, Some(&home)).unwrap();
@@ -551,4 +552,33 @@ fn managed_connector_root_is_a_final_argument_bound_to_readiness_and_approval() 
         assert!(!config_entry_is_exact(&config, kind, &connector, &normal));
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn factory_uses_its_own_json_config_and_guide() {
+    let kind = ProviderConfigKind::Factory;
+    let home = paths::user_home_from_env().unwrap().join(".factory");
+    assert_eq!(kind.provider_id(), "factory");
+    assert_eq!(resolve_config_path(kind).unwrap(), home.join("mcp.json"));
+    assert_eq!(
+        resolve_skill_path(kind).unwrap(),
+        home.join("skills")
+            .join(lico_contracts::ports_runtime_mcp::LICO_GUIDE_SKILL_ID)
+            .join("SKILL.md")
+    );
+    let mut doc =
+        parse_config_for(kind, Some(br#"{"mcpServers":{"other":{"enabled":true}}}"#)).unwrap();
+    insert_owned_entry(
+        &mut doc,
+        kind,
+        Path::new("/test/lico"),
+        &["--caller".into(), "factory".into()],
+    )
+    .unwrap();
+    let ProviderConfig::Json(json) = doc else {
+        panic!("expected JSON")
+    };
+    assert_eq!(json["mcpServers"]["other"]["enabled"], true);
+    assert_eq!(json["mcpServers"][SERVER_ID]["provider"], "factory");
+    assert_eq!(json["mcpServers"][SERVER_ID]["env"], context_environment());
 }

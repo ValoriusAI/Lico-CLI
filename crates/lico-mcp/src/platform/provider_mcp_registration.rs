@@ -29,6 +29,7 @@ fn context_environment() -> Value {
 pub enum ProviderConfigKind {
     Antigravity,
     ClaudeCode,
+    Factory,
     Codex,
 }
 
@@ -36,6 +37,7 @@ impl ProviderConfigKind {
     pub const fn provider_id(self) -> &'static str {
         match self {
             Self::Antigravity => "antigravity",
+            Self::Factory => "factory",
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
         }
@@ -297,6 +299,7 @@ fn reviewed_config_candidates(kind: ProviderConfigKind) -> Result<Vec<PathBuf>, 
                 .join("antigravity")
                 .join("mcp_config.json"),
         ],
+        ProviderConfigKind::Factory => vec![home.join(".factory").join("mcp.json")],
         ProviderConfigKind::ClaudeCode => vec![home.join(".claude.json")],
         ProviderConfigKind::Codex => vec![home.join(".codex").join("config.toml")],
     })
@@ -341,6 +344,7 @@ fn resolve_skill_path(kind: ProviderConfigKind) -> Result<PathBuf, RegistrationE
     let home = paths::user_home_from_env().ok_or(RegistrationError::ConfigUnavailable)?;
     let root = match kind {
         ProviderConfigKind::Antigravity => home.join(".gemini").join("config").join("skills"),
+        ProviderConfigKind::Factory => home.join(".factory").join("skills"),
         ProviderConfigKind::ClaudeCode => home.join(".claude").join("skills"),
         ProviderConfigKind::Codex => home.join(".codex").join("skills"),
     };
@@ -367,7 +371,12 @@ fn shared_skill_path_in(home: &Path) -> PathBuf {
 fn resolve_config_path(kind: ProviderConfigKind) -> Result<PathBuf, RegistrationError> {
     let candidates = reviewed_config_candidates(kind)?;
     match kind {
-        ProviderConfigKind::ClaudeCode | ProviderConfigKind::Codex => Ok(candidates[0].clone()),
+        ProviderConfigKind::ClaudeCode
+        | ProviderConfigKind::Factory
+        | ProviderConfigKind::Codex => candidates
+            .into_iter()
+            .next()
+            .ok_or(RegistrationError::ConfigUnavailable),
         ProviderConfigKind::Antigravity => {
             let official = &candidates[0];
             let legacy = &candidates[1];
@@ -485,9 +494,9 @@ fn parse_config_for(
 ) -> Result<ProviderConfig, RegistrationError> {
     match kind {
         ProviderConfigKind::Codex => parse_codex_config(raw).map(ProviderConfig::Toml),
-        ProviderConfigKind::Antigravity | ProviderConfigKind::ClaudeCode => {
-            parse_config(raw).map(ProviderConfig::Json)
-        }
+        ProviderConfigKind::Antigravity
+        | ProviderConfigKind::ClaudeCode
+        | ProviderConfigKind::Factory => parse_config(raw).map(ProviderConfig::Json),
     }
 }
 

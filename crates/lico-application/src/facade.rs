@@ -41,10 +41,13 @@ impl ApplicationFacade {
         if let Some(conversation_id) = command.conversation_id()
             && !claim.admits_conversation(conversation_id)
         {
-            return Err(ApplicationFailure::permanent(
-                "actor_conversation_mismatch",
-                "actor/validate",
-            ));
+            let code = match command {
+                ApplicationCommand::Subagent(
+                    crate::SubagentCommand::Room { .. } | crate::SubagentCommand::RoomVerb { .. },
+                ) => "subagent_cross_conversation_rejected",
+                _ => "actor_conversation_mismatch",
+            };
+            return Err(ApplicationFailure::permanent(code, "actor/validate"));
         }
         self.ports.actors.verify(claim)?;
         match command {

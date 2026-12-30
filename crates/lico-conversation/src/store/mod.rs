@@ -702,6 +702,21 @@ impl ConversationStore {
         Ok(conversation)
     }
 
+    /// A room operation must never re-run startup consolidation. Another
+    /// active room can gain Prism events while the default group is empty.
+    pub(crate) fn ensure_default_room(&self) -> StoreResult<()> {
+        let exists: bool = self.with_connection(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM conversations WHERE id=?1 AND is_group=1 AND archived=0)",
+                [DEFAULT_LOCAL_AGENT_GROUP_ID], |row| row.get(0),
+            )?)
+        })?;
+        if !exists {
+            self.ensure_default_local_group()?;
+        }
+        Ok(())
+    }
+
     pub fn db_path(&self) -> &Path {
         &self.pool.db_path
     }

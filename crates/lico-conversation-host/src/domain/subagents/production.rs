@@ -94,6 +94,36 @@ impl NativeConversationHost {
     }
 }
 
+fn room_caller(caller: &CallerContext) -> std::borrow::Cow<'_, CallerContext> {
+    if caller
+        .conversation_id
+        .as_deref()
+        .is_none_or(|id| id.trim().is_empty())
+    {
+        let mut local = caller.clone();
+        local.conversation_id = Some(lico_conversation::DEFAULT_LOCAL_AGENT_GROUP_ID.into());
+        std::borrow::Cow::Owned(local)
+    } else {
+        std::borrow::Cow::Borrowed(caller)
+    }
+}
+
+fn reject_self_call(caller: &CallerContext, target: &str) -> Result<(), SubagentError> {
+    let target = target.trim().to_ascii_lowercase();
+    let canonical = crate::platform::runtime_adapters::adapter_for_agent_public(&target)
+        .map(|adapter| adapter.id())
+        .unwrap_or(&target);
+    if canonical == caller.provider_id.as_str() {
+        let code = if caller.prism_run_lineage.is_some() {
+            "prism_lineage_cycle"
+        } else {
+            "subagent_self_call_rejected"
+        };
+        return Err(permanent(code, "lineage/admit"));
+    }
+    Ok(())
+}
+
 fn scoped_room_request(
     caller: &CallerContext,
     id: &str,
@@ -153,17 +183,44 @@ impl ConversationHostPort for NativeConversationHost {
         arguments: &Map<String, Value>,
     ) -> Result<Value, SubagentError> {
         let mut payload = arguments.clone();
+        payload.remove("caller");
         payload.insert("action".to_owned(), json!(format!("room.{verb}")));
-        if !payload.contains_key("room")
-            && let Some(room_id) = caller.conversation_id.as_deref()
+        let room = arguments
+            .get("room")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .or(caller.conversation_id.as_deref())
+            .unwrap_or(lico_conversation::DEFAULT_LOCAL_AGENT_GROUP_ID);
+        if caller
+            .conversation_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty() && id != room)
         {
-            payload.insert("room".to_owned(), json!(room_id));
+            return Err(permanent(
+                "subagent_cross_conversation_rejected",
+                "conversation/authorize",
+            ));
         }
+        payload.insert("room".into(), json!(room));
         if matches!(verb, "say" | "board")
-            && !payload.contains_key("authorMembershipId")
             && let Some(member_id) = caller.membership_id.as_deref()
         {
             payload.insert("authorMembershipId".to_owned(), json!(member_id));
+        }
+        if verb == "say" {
+            let params = serde_json::from_value(Value::Object(payload.clone()))
+                .map_err(|_| permanent("invalid_request", "schema/validate"))?;
+            let caller = room_caller(caller);
+            let member = caller.effect_scope(room)?;
+            if let Some(target) = crate::domain::client_conversation::say_target(&params) {
+                reject_self_call(&caller, target)?;
+                self.verified_assistant(&caller, room, None)?;
+                payload.insert("caller".into(), json!({
+                    "providerId": caller.provider_id.as_str(), "membershipId":member, "conversationId":room
+                }));
+            } else {
+                self.verified_caller(&caller, room)?;
+            }
         }
         self.execute(Value::Object(payload))
     }
@@ -174,12 +231,28 @@ impl ConversationHostPort for NativeConversationHost {
         operation: RoomOperation,
         arguments: &Map<String, Value>,
     ) -> Result<Value, SubagentError> {
+        let mut normalized = arguments.clone();
+        if !operation.capability().normalize(&mut normalized, false) {
+            return Err(permanent("invalid_request", "schema/validate"));
+        }
+        let arguments = &normalized;
+        let context = if operation.capability().defaults_room() {
+            room_caller(caller)
+        } else {
+            std::borrow::Cow::Borrowed(caller)
+        };
+        let caller = context.as_ref();
         let scope = arguments
             .get("conversationId")
             .and_then(Value::as_str)
             .or(caller.conversation_id.as_deref());
         let request = if let Some(id) = scope {
             let request = scoped_room_request(caller, id, operation, arguments)?;
+            if operation == RoomOperation::Summon
+                && let Some(target) = arguments.get("agentId").and_then(Value::as_str)
+            {
+                reject_self_call(caller, target)?;
+            }
             if caller.prism_run_lineage.is_some() || operation == RoomOperation::BlackboardRead {
                 self.verified_caller(caller, id)?;
             } else {
@@ -196,14 +269,6 @@ impl ConversationHostPort for NativeConversationHost {
                 "conversation/authorize",
             ));
         };
-        if operation == RoomOperation::Summon
-            && arguments.get("agentId").and_then(Value::as_str) == Some(caller.provider_id.as_str())
-        {
-            if caller.prism_run_lineage.is_some() {
-                return Err(permanent("prism_lineage_cycle", "lineage/admit"));
-            }
-            return Err(permanent("subagent_self_call_rejected", "lineage/admit"));
-        }
         let mut result = self.execute(request)?;
         let keep_session = logical_session(operation, arguments, &result);
         if let Some(object) = result.as_object_mut() {

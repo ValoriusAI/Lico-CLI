@@ -3,7 +3,8 @@ use crate::domain::client_conversation::ConversationService;
 
 pub(super) fn requires_worker(params: &Value) -> bool {
     params["action"].as_str().is_some_and(|action| {
-        action == "conversation.dispatch.after-post"
+        action == "room.say"
+            || action == "conversation.dispatch.after-post"
             || action == "conversation.room.mcp"
             || action.starts_with("conversation.room.orditela.")
             || lico_application::room::RoomCapability::by_action(action).is_some()

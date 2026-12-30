@@ -15,7 +15,9 @@
 //! composition that joins them lives above both, exactly as [`crate::target_port`]
 //! does for the Agent inventory.
 
-use crate::domain::integration_state::IntegrationState;
+use crate::platform::provider_mcp_registration::{
+    self as registration, ProviderConfigKind, RegistrationPlan,
+};
 use lico_agent_drivers::runtime_adapters::port::{
     CallerConfigPort, CollaborationMcpPort, ConversationHostPort, GenericCliPort,
 };
@@ -80,97 +82,34 @@ fn resolve_generic_cli_executable(
 /// The user-configuration caller registrations this host manages, in the shape
 /// the Subagent mesh drives them through the port.
 pub(super) fn caller_config() -> CallerConfigPort {
+    fn provider(kind: CallerManagerKind) -> ProviderConfigKind {
+        match kind {
+            CallerManagerKind::CodexUserConfig => ProviderConfigKind::Codex,
+            CallerManagerKind::AntigravityUserConfig => ProviderConfigKind::Antigravity,
+            CallerManagerKind::ClaudeCodeUserConfig => ProviderConfigKind::ClaudeCode,
+            CallerManagerKind::FactoryUserConfig => ProviderConfigKind::Factory,
+        }
+    }
     CallerConfigPort {
         default_connector:
             crate::platform::antigravity_subagent_mcp_manager::default_mcp_binary_path,
-        ready: |kind, connector| match kind {
-            CallerManagerKind::CodexUserConfig => {
-                matches!(
-                    crate::platform::provider_mcp_registration::status(
-                        crate::platform::provider_mcp_registration::ProviderConfigKind::Codex,
-                        connector,
-                    ),
-                    Ok(true)
-                )
-            }
-            CallerManagerKind::AntigravityUserConfig => {
-                crate::platform::antigravity_subagent_mcp_manager::status(connector)
-                    == IntegrationState::Ready
-            }
-            CallerManagerKind::ClaudeCodeUserConfig => {
-                crate::platform::claude_code_subagent_mcp_manager::status(connector)
-                    == IntegrationState::Ready
-            }
+        ready: |kind, connector| {
+            matches!(registration::status(provider(kind), connector), Ok(true))
         },
         plan_digest: |kind, connector| {
-            match kind {
-            CallerManagerKind::CodexUserConfig => {
-                crate::platform::provider_mcp_registration::RegistrationPlan::prepare(
-                    crate::platform::provider_mcp_registration::ProviderConfigKind::Codex,
-                    connector,
-                )
+            RegistrationPlan::prepare(provider(kind), connector)
                 .map(|plan| plan.digest().to_owned())
                 .map_err(|_| ())
-            }
-            CallerManagerKind::AntigravityUserConfig => {
-                crate::platform::antigravity_subagent_mcp_manager::AntigravitySubagentMcpPlan::prepare(
-                    "antigravity",
-                    connector,
-                )
-                .map(|plan| plan.digest().to_owned())
-                .map_err(|_| ())
-            }
-            CallerManagerKind::ClaudeCodeUserConfig => {
-                crate::platform::claude_code_subagent_mcp_manager::plan(connector)
-                    .map(|plan| plan.digest().to_owned())
-                    .map_err(|_| ())
-            }
-        }
         },
-        apply: |kind, connector, digest, remove| match kind {
-            CallerManagerKind::CodexUserConfig => {
-                let plan = crate::platform::provider_mcp_registration::RegistrationPlan::prepare(
-                    crate::platform::provider_mcp_registration::ProviderConfigKind::Codex,
-                    connector,
-                )
-                .map_err(|_| ())?;
-                let mut permit = plan.approve(true, digest).map_err(|_| ())?;
-                if remove {
-                    crate::platform::provider_mcp_registration::remove(&plan, &mut permit)
-                } else {
-                    crate::platform::provider_mcp_registration::install(&plan, &mut permit)
-                }
-                .map_err(|_| ())
+        apply: |kind, connector, digest, remove| {
+            let plan = RegistrationPlan::prepare(provider(kind), connector).map_err(|_| ())?;
+            let mut permit = plan.approve(true, digest).map_err(|_| ())?;
+            if remove {
+                registration::remove(&plan, &mut permit)
+            } else {
+                registration::install(&plan, &mut permit)
             }
-            CallerManagerKind::AntigravityUserConfig => {
-                let plan =
-                    crate::platform::antigravity_subagent_mcp_manager::AntigravitySubagentMcpPlan::prepare(
-                        "antigravity",
-                        connector,
-                    )
-                    .map_err(|_| ())?;
-                let mut permit = plan.approve(true, digest).map_err(|_| ())?;
-                if remove {
-                    crate::platform::antigravity_subagent_mcp_manager::remove(&plan, &mut permit)
-                        .map_err(|_| ())
-                } else {
-                    crate::platform::antigravity_subagent_mcp_manager::install(&plan, &mut permit)
-                        .map(|_| ())
-                        .map_err(|_| ())
-                }
-            }
-            CallerManagerKind::ClaudeCodeUserConfig => {
-                let plan = crate::platform::claude_code_subagent_mcp_manager::plan(connector)
-                    .map_err(|_| ())?;
-                let mut permit = plan.approve(true, digest).map_err(|_| ())?;
-                if remove {
-                    crate::platform::claude_code_subagent_mcp_manager::remove(&plan, &mut permit)
-                } else {
-                    crate::platform::claude_code_subagent_mcp_manager::install(&plan, &mut permit)
-                }
-                .map(|_| ())
-                .map_err(|_| ())
-            }
+            .map_err(|_| ())
         },
     }
 }

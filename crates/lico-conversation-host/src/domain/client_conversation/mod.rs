@@ -29,7 +29,9 @@ pub use selection_policy::{
 };
 #[cfg(test)]
 pub(crate) use service::route_receipt_under;
-pub use service::{ConversationService, PersistentRuntimePorts, dispatch_attachments_param};
+pub use service::{
+    ConversationService, PersistentRuntimePorts, dispatch_attachments_param, say_target,
+};
 
 /// Product-owned private dispatch guidance remains composed by the native host
 /// and is never written into Conversation Event text.

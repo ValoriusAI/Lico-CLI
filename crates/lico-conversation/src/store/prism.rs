@@ -307,6 +307,15 @@ pub(super) fn refuse_active(db: &impl CountedSqlite, room: &str) -> StoreResult<
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct PrismHandoff {
+    pub event_id: String,
+    pub task_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collisions: Vec<ScopeCollision>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct PrismReceipt {
     pub run_id: String,
     pub seat_id: String,
@@ -330,6 +339,14 @@ pub enum PrismActor {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrismSessionPolicy<'a> {
+    Isolated,
+    Fresh,
+    Automatic { cwd: Option<&'a str> },
+    RequireBinding,
+}
+
 pub struct PrismAdmission<'a> {
     pub room: &'a str,
     pub actor: &'a PrismActor,
@@ -341,8 +358,9 @@ pub struct PrismAdmission<'a> {
     pub posture: &'a str,
     pub sandbox: Option<&'a str>,
     pub source_ids: &'a [String],
+    pub handoff: Option<&'a PrismHandoff>,
     pub budget: u32,
-    pub reserve_binding: bool,
+    pub session_policy: PrismSessionPolicy<'a>,
     pub lineage_digest: &'a str,
     pub notice: Value,
     pub invitation: Option<String>,
@@ -353,7 +371,8 @@ pub struct PrismAdmission<'a> {
 #[derive(Clone)]
 pub struct PrismStart {
     pub receipt: PrismReceipt,
-    pub prior: PrismBinding,
+    pub prior: Option<PrismBinding>,
+    pub handoff: Option<PrismHandoff>,
     pub reused: bool,
     pub assistant_id: String,
     pub designation_epoch: i64,
@@ -410,6 +429,37 @@ fn binding(tx: &Connection, room: &str, seat: &str) -> StoreResult<PrismBinding>
         b.cwd = Some(resolved.to_string_lossy().into_owned());
     }
     Ok(b)
+}
+
+// Called under the admission write transaction, before the unique resume key
+// is inserted. Automatic isolation returns no binding to resume or rotate.
+// Explicit fresh sessions may replace an unchanged idle binding on success.
+fn reserve_session(
+    tx: &Connection,
+    room: &str,
+    seat: &str,
+    policy: PrismSessionPolicy<'_>,
+) -> StoreResult<Option<PrismBinding>> {
+    if policy == PrismSessionPolicy::Isolated {
+        return Ok(None);
+    }
+    let busy: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM prism_runs WHERE conversation_id=?1 AND seat_id=?2 AND resume_key='binding' AND settled_at IS NULL)",
+        params![room,seat], |row| row.get(0))?;
+    if busy {
+        ensure!(
+            policy != PrismSessionPolicy::RequireBinding,
+            "prism_session_busy"
+        );
+        return Ok(None);
+    }
+    let prior = binding(tx, room, seat)?;
+    if let PrismSessionPolicy::Automatic { cwd: Some(cwd) } = policy
+        && prior.cwd.as_deref().is_some_and(|previous| previous != cwd)
+    {
+        return Ok(None);
+    }
+    Ok(Some(prior))
 }
 
 fn authority(tx: &Connection, room: &str, actor: &PrismActor) -> StoreResult<Authority> {
@@ -483,8 +533,27 @@ fn existing(
     key: &str,
     hash: &str,
 ) -> StoreResult<Option<PrismStart>> {
-    let found=tx.query_row("SELECT id,seat_id,session_handle,request_hash,parent_id FROM prism_runs WHERE conversation_id=?1 AND actor_id=?2 AND request_id=?3",params![room,auth.id,key],|r|Ok((PrismReceipt{run_id:r.get(0)?,seat_id:r.get(1)?,session_id:r.get(2)?},r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?))).optional()?;
-    let Some((receipt, stored, parent)) = found else {
+    let found = tx
+        .query_row(
+            "SELECT id,seat_id,session_handle,request_hash,parent_id,
+        CASE WHEN json_valid(contract_json) THEN json_extract(contract_json,'$.handoff') END
+        FROM prism_runs WHERE conversation_id=?1 AND actor_id=?2 AND request_id=?3",
+            params![room, auth.id, key],
+            |r| {
+                Ok((
+                    PrismReceipt {
+                        run_id: r.get(0)?,
+                        seat_id: r.get(1)?,
+                        session_id: r.get(2)?,
+                    },
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((receipt, stored, parent, handoff)) = found else {
         return Ok(None);
     };
     ensure!(
@@ -493,7 +562,8 @@ fn existing(
     );
     Ok(Some(PrismStart {
         receipt,
-        prior: PrismBinding::default(),
+        prior: None,
+        handoff: handoff.as_deref().map(serde_json::from_str).transpose()?,
         reused: true,
         assistant_id: auth.assistant.clone(),
         designation_epoch: auth.epoch,
@@ -820,7 +890,8 @@ impl ConversationStore {
             let room=input.room;
             let auth=authority(&tx,room,input.actor)?;
             if let Some(key)=input.request_id && let Some(start)=existing(&tx,room,&auth,key,input.request_hash)? {return Ok(start)}
-            ensure!(input.mode=="await"||!auth.assistant.is_empty(),"prism_scope_denied");
+            ensure!(input.mode=="await" || !auth.assistant.is_empty() ||
+                (room == DEFAULT_LOCAL_AGENT_GROUP_ID && matches!(input.actor, PrismActor::Owner)), "prism_scope_denied");
             let agent=input.principal.agent_id.as_deref().ok_or_else(||anyhow!("subagent_target_invalid"))?;
             for id in input.source_ids {
                 let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE conversation_id=?1 AND id=?2 AND finalized=1)",params![room,id],|r|r.get(0))?;
@@ -834,15 +905,16 @@ impl ConversationStore {
             let run_id=format!("summon:{}",Uuid::new_v4().simple());
             let session_id=format!("prism:{}",Uuid::new_v4().simple());
             let (root,budget)=if let Some(parent)=auth.parent.as_deref(){
-                ensure!(input.mode=="async"&&!input.reserve_binding&&input.sandbox.is_none()&&input.source_ids.is_empty(),"prism_scope_denied");
+                ensure!(input.mode=="async"&&input.session_policy == PrismSessionPolicy::Isolated&&input.sandbox.is_none()&&input.source_ids.is_empty(),"prism_scope_denied");
                 (charge_root(&tx,room,parent,agent,&seat)?,None)
             }else{
                 (run_id.clone(),Some(input.budget.checked_sub(1).ok_or_else(||anyhow!("prism_budget_exhausted"))?))
             };
-            let prior=binding(&tx,room,&seat)?;
-            if input.reserve_binding {
-                let busy:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM prism_runs WHERE conversation_id=?1 AND seat_id=?2 AND resume_key='binding' AND settled_at IS NULL)",params![room,seat],|r|r.get(0))?;
-                ensure!(!busy,"prism_session_busy");
+            let prior = reserve_session(&tx, room, &seat, input.session_policy)?;
+            let reserve_binding = prior.is_some() && input.session_policy != PrismSessionPolicy::Fresh;
+            let mut contract = input.contract.clone();
+            if let Some(handoff) = input.handoff {
+                contract["handoff"] = serde_json::to_value(handoff)?;
             }
             let now=now_ms();
             let notice_id=new_id("event");
@@ -855,9 +927,9 @@ impl ConversationStore {
             insert_event(&tx,&notice_id,room,None,EventKind::Availability,&parts,Some("dynamic-room.summon"),Some(&run_id),true,true,now)?;
             tx.execute("INSERT INTO prism_runs(id,conversation_id,root_id,parent_id,actor_id,assistant_id,designation_epoch,seat_id,agent_id,session_handle,request_id,request_hash,posture,mode,state,remaining_calls,resume_key,sandbox_id,notice_event_id,created_at,updated_at,lineage_digest,dry_run,contract_json,capability_json)
                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,'queued',?15,?16,?17,?18,?19,?19,?20,?21,?22,?23)",
-                params![run_id,room,root,auth.parent,auth.id,auth.assistant,auth.epoch,seat,agent,session_id,input.request_id,input.request_hash,input.posture,input.mode,budget,input.reserve_binding.then_some("binding"),input.sandbox,notice_id,now,input.lineage_digest,input.dry_run,input.contract.to_string(),input.capabilities.to_string()])?;
+                params![run_id,room,root,auth.parent,auth.id,auth.assistant,auth.epoch,seat,agent,session_id,input.request_id,input.request_hash,input.posture,input.mode,budget,reserve_binding.then_some("binding"),input.sandbox,notice_id,now,input.lineage_digest,input.dry_run,contract.to_string(),input.capabilities.to_string()])?;
             tx.commit()?;
-            Ok(PrismStart{receipt:PrismReceipt{run_id,seat_id:seat,session_id},prior,reused:false,assistant_id:auth.assistant,designation_epoch:auth.epoch})
+            Ok(PrismStart{receipt:PrismReceipt{run_id,seat_id:seat,session_id},prior,handoff:input.handoff.cloned(),reused:false,assistant_id:auth.assistant,designation_epoch:auth.epoch})
         })
     }
 
@@ -1214,7 +1286,7 @@ fn settle(tx: &Connection, end: &PrismTerminal<'_>) -> StoreResult<Option<String
         false,
         now,
     )?;
-    tx.execute("INSERT INTO prism_wakes(run_id,conversation_id,assistant_id,designation_epoch,source_event_id,status,created_at) SELECT id,conversation_id,assistant_id,designation_epoch,result_event_id,'pending',?2 FROM prism_runs WHERE id=?1 AND mode='async' AND dry_run=0 AND COALESCE(CASE WHEN json_valid(contract_json) THEN json_extract(contract_json,'$.notifyAssistant') END, 1) != 0",params![id,now])?;
+    tx.execute("INSERT INTO prism_wakes(run_id,conversation_id,assistant_id,designation_epoch,source_event_id,status,created_at) SELECT id,conversation_id,assistant_id,designation_epoch,result_event_id,'pending',?2 FROM prism_runs WHERE id=?1 AND mode='async' AND assistant_id<>'' AND dry_run=0 AND COALESCE(CASE WHEN json_valid(contract_json) THEN json_extract(contract_json,'$.notifyAssistant') END, 1) != 0",params![id,now])?;
     Ok(Some(event))
 }
 #[cfg(test)]
@@ -1277,8 +1349,9 @@ mod tests {
             posture: "speech",
             sandbox: None,
             source_ids: &[],
+            handoff: None,
             budget,
-            reserve_binding: false,
+            session_policy: PrismSessionPolicy::Isolated,
             lineage_digest: agent,
             notice: json!({"kind":"dynamic-room.summon"}),
             invitation: None,

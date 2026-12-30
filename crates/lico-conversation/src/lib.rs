@@ -24,6 +24,6 @@ pub use store::{
     DEFAULT_EVENT_PAGE_SIZE, DirectTurnExecutionContext, DispatchRepository, EventAppendOutcome,
     EventPagePosition, EventRepository, ImageAttachmentReference, MAX_EVENT_PAGE_SIZE,
     MAX_SUBAGENT_INVOCATION_DEPTH, NewEventPart, PrismActor, PrismAdmission, PrismBinding,
-    PrismReceipt, PrismRun, PrismStart, PrismTerminal, RoomBlackboard, RoomSection, SectionPatch,
-    StoreError, StoreResult, resolve_portable_root_from_db_path,
+    PrismReceipt, PrismRun, PrismSessionPolicy, PrismStart, PrismTerminal, RoomBlackboard,
+    RoomSection, SectionPatch, StoreError, StoreResult, resolve_portable_root_from_db_path,
 };

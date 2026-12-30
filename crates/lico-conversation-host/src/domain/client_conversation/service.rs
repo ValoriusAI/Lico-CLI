@@ -151,6 +151,36 @@ fn drain_json(drain: &crate::domain::assistant_continuity::host::WakeDrain) -> V
     })
 }
 
+/// Use the same adapter inventory for CLI host startup and native admission.
+pub fn say_target(params: &lico_conversation::room_verbs::SayParams) -> Option<&'static str> {
+    if params.summon == Some(false)
+        || params.decision_request.is_some()
+        || params.resolve_task_id.is_some()
+    {
+        return None;
+    }
+    let supported = |raw: &str| {
+        crate::platform::runtime_adapters::adapter_for_agent_public(
+            &raw.trim().to_ascii_lowercase(),
+        )
+        .map(|adapter| adapter.id())
+    };
+    if let Some(agent) = params.agent.as_deref() {
+        return supported(agent);
+    }
+    params
+        .handoff
+        .as_ref()
+        .and_then(|card| supported(&card.owner))
+        .or_else(|| {
+            let message = params.message.as_deref()?.trim_start().strip_prefix('@')?;
+            let token = message
+                .split(|c: char| c.is_whitespace() || matches!(c, ':' | '：' | ',' | '，'))
+                .next()?;
+            supported(token)
+        })
+}
+
 impl ConversationService {
     pub fn open(portable_root: &Path) -> Result<Self> {
         let store = ConversationStore::open(portable_root)?;
@@ -339,6 +369,80 @@ impl ConversationService {
         let result = self.execute_inner(request);
         self.notify_attendance();
         result
+    }
+
+    fn execute_say(&self, object: &serde_json::Map<String, Value>) -> Result<Value> {
+        use lico_conversation::room_verbs::{SayParams, room_say};
+        let mut params: SayParams = serde_json::from_value(Value::Object(object.clone()))
+            .map_err(|_| anyhow!("invalid_request"))?;
+        let runtime = self.host.prism.as_ref();
+        let target = say_target(&params);
+        let mut summon = None;
+        if let Some(agent) = target {
+            params.agent = Some(agent.into());
+            let prompt = params
+                .message
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+                .or_else(|| {
+                    params
+                        .handoff
+                        .as_ref()
+                        .map(|card| card.deliverable.as_str())
+                })
+                .ok_or_else(|| anyhow!("message_or_handoff_required"))?;
+            let mut request = json!({
+                "action":"conversation.room.summon", "agentId": agent, "prompt":prompt,
+                "posture":params.posture.as_deref().unwrap_or("workcard"),
+                "mode":params.mode.as_deref().unwrap_or("async"),
+            });
+            for (name, value) in [
+                ("workingDirectory", &params.cwd),
+                ("model", &params.model),
+                ("reasoningEffort", &params.reasoning_effort),
+            ] {
+                if let Some(value) = value {
+                    request[name] = json!(value);
+                }
+            }
+            anyhow::ensure!(
+                request.as_object().is_some_and(|args| {
+                    lico_application::room::RoomOperation::Summon
+                        .capability()
+                        .accepts(args, true)
+                }),
+                "invalid_request"
+            );
+            anyhow::ensure!(
+                params
+                    .cwd
+                    .as_deref()
+                    .is_none_or(|cwd| Path::new(cwd).is_absolute()),
+                "invalid_working_directory"
+            );
+            summon = Some(request);
+        }
+        let mut result = room_say(&self.store, &params)?;
+        if let Some(hub) = runtime.and_then(|rt| rt.event_hub()) {
+            hub.notify_durable_event(&result.room_id);
+        }
+        if let (Some(rt), Some(mut request)) = (runtime, summon) {
+            request["conversationId"] = json!(result.room_id);
+            request["sourceEventIds"] = json!([result.event_id]);
+            if let Some(caller) = object.get("caller") {
+                request =
+                    json!({"action":"conversation.room.mcp","caller":caller,"request":request});
+            }
+            let response = super::dynamic_room::execute(&self.store, request, Some(rt))?;
+            result.run_id = response["runId"].as_str().map(str::to_owned);
+            result.seat_id = response["seatId"].as_str().map(str::to_owned);
+            result.session_id = response
+                .get("sessionHandle")
+                .or_else(|| response.get("sessionId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+        Ok(serde_json::to_value(result)?)
     }
 
     fn execute_inner(&self, mut request: Value) -> Result<Value> {
@@ -688,16 +792,7 @@ impl ConversationService {
                     lico_conversation::room_verbs::room_tail(&self.store, &params)?,
                 )?)
             }
-            "room.say" => {
-                let params: lico_conversation::room_verbs::SayParams =
-                    serde_json::from_value(Value::Object(object.clone()))
-                        .map_err(|_| anyhow!("invalid_request"))?;
-                let result = lico_conversation::room_verbs::room_say(&self.store, &params)?;
-                if let Some(hub) = self.host.prism.as_ref().and_then(|rt| rt.event_hub()) {
-                    hub.notify_durable_event(&result.room_id);
-                }
-                Ok(serde_json::to_value(result)?)
-            }
+            "room.say" => self.execute_say(object),
             "room.board" => {
                 let params: lico_conversation::room_verbs::BoardParams =
                     serde_json::from_value(Value::Object(object.clone()))
@@ -2467,6 +2562,15 @@ fn ensure_allowed_fields(action: &str, object: &serde_json::Map<String, Value>) 
         "room.tail" => &["action", "room", "after", "limit", "blob"],
         "room.say" => &[
             "action",
+            "caller",
+            "agent",
+            "cwd",
+            "model",
+            "reasoningEffort",
+            "posture",
+            "mode",
+            "scope",
+            "summon",
             "room",
             "message",
             "authorMembershipId",

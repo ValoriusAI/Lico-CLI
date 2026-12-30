@@ -1078,6 +1078,20 @@ pub fn tool_catalog() -> Vec<Value> {
                 ("room", bounded_string(MAX_ID_BYTES)),
                 ("message", bounded_string(MAX_PROMPT_BYTES)),
                 ("authorMembershipId", bounded_string(MAX_ID_BYTES)),
+                ("agent", bounded_string(MAX_ID_BYTES)),
+                ("cwd", bounded_string(MAX_WORKING_DIRECTORY_BYTES)),
+                ("model", bounded_string(MAX_ID_BYTES)),
+                ("reasoningEffort", bounded_string(MAX_ID_BYTES)),
+                (
+                    "posture",
+                    json!({"type":"string", "enum":["workcard","speech","backstage"]}),
+                ),
+                ("mode", json!({"type":"string", "enum":["async","await"]})),
+                (
+                    "scope",
+                    json!({"type":"array","items":{"type":"string","minLength":1}}),
+                ),
+                ("summon", json!({"type":"boolean"})),
                 ("handoff", json!({"type": "object"})),
                 ("blockOnCollision", json!({"type": "boolean"})),
                 ("artifactText", json!({"type": "string", "minLength": 1})),
@@ -1166,7 +1180,9 @@ fn tool(name: &'static str, properties: &[(&str, Value)], required: &[&str]) -> 
         .collect::<Map<_, _>>();
     json!({
         "name": name,
-        "description": name,
+        "description": if name == "lico_say" {
+            "Post a message in the current room. An agent, supported handoff owner or leading @mention starts an async workcard. Set summon=false to post only, or add scope to claim paths."
+        } else { name },
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,

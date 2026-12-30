@@ -980,9 +980,10 @@ impl ApplicationCommand {
                 SubagentCommand::RoomVerb { arguments, .. } => {
                     arguments.get("room").and_then(Value::as_str)
                 }
-                SubagentCommand::Room { arguments, .. } => {
-                    arguments.get("conversationId").and_then(Value::as_str)
-                }
+                SubagentCommand::Room { arguments, .. } => arguments
+                    .get("conversationId")
+                    .or_else(|| arguments.get("room"))
+                    .and_then(Value::as_str),
                 SubagentCommand::Delegate(request) | SubagentCommand::Continue(request) => {
                     request.conversation_id.as_deref()
                 }

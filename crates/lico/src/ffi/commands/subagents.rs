@@ -130,9 +130,18 @@ struct LocalMcpApplication {
 
 impl LocalMcpApplication {
     fn from_catalog_value(catalog: &Value) -> Result<Self> {
-        Ok(Self {
-            catalog: tool_catalog::admitted_catalog(catalog)?,
-        })
+        // Local room posts must not expand the public gateway's tool surface.
+        let mut tools = tool_catalog::admitted_catalog(catalog)?;
+        let say = catalog["tools"]
+            .as_array()
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|entry| entry["name"] == RoomVerbKind::Say.tool_name())
+            })
+            .ok_or_else(|| anyhow!("mcp_cli_catalog_invalid"))?;
+        tools.push(say.clone());
+        Ok(Self { catalog: tools })
     }
 }
 
@@ -884,6 +893,7 @@ mod tests {
     /// them.
     fn arguments_for(name: &str) -> Value {
         match name {
+            "lico_prism_summon" => return json!({"agent":"codex", "message":"review"}),
             "lico_prism_run_approve" => {
                 return json!({"conversationId":"fixture","runId":"fixture","approvalId":"fixture","decision":"deny","reason":"fixture"});
             }
@@ -972,7 +982,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_stdio_serves_initialize_tools_list_and_scoped_tool_call() {
+    fn factory_stdio_serves_initialize_tools_list_and_scoped_tool_call() {
         let requests = [
             json!({
                 "jsonrpc": "2.0",
@@ -1010,7 +1020,7 @@ mod tests {
             + "\n";
 
         let output = serve_mcp_stdio(
-            Some("codex"),
+            Some("factory"),
             None,
             CallerScopeEnv::default(),
             std::io::Cursor::new(requests.into_bytes()),
@@ -1033,7 +1043,10 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().expect("tool name"))
             .collect::<Vec<_>>();
-        assert_eq!(names, tool_catalog::REMOTE_TOOL_NAMES);
+        assert_eq!(
+            names.strip_suffix(&["lico_say"]),
+            Some(tool_catalog::REMOTE_TOOL_NAMES)
+        );
 
         // Caller lacks a bound conversation, so the domain facade refuses
         // cleanly inside the MCP result envelope without spawning anything.

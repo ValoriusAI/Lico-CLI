@@ -879,8 +879,18 @@ impl ConversationStore {
                 Err(telostate::TelostateError::NotFound(_)) => return Ok(Vec::new()),
                 Err(e) => return Err(anyhow!("telostate_get_write_scopes_failed: {e}")),
             };
-            Ok(serde_json::from_value(doc.snapshot).unwrap_or_default())
+            Ok(serde_json::from_value(doc.snapshot)?)
         })
+    }
+
+    // Claims and releases both replace the scope document. Serialize the whole
+    // read/modify/write across resident and one-shot callers to avoid lost paths.
+    fn lock_write_scopes(&self) -> StoreResult<std::fs::File> {
+        let lock = lico_foundation::platform::file_security::open_private_lock_file(
+            &self.db_path().with_extension("scopes.lock"),
+        )?;
+        lock.lock()?;
+        Ok(lock)
     }
 
     /// Law 3: Detect path overlaps against active write-scope claims in the same room.
@@ -928,6 +938,7 @@ impl ConversationStore {
             .iter()
             .map(|s| normalize_scope_for_workspace(s, room_cwd.as_deref()))
             .collect();
+        let _lock = self.lock_write_scopes()?;
         let collisions =
             self.check_write_scope_collisions(conversation_id, &claim.task_id, &claim.scope)?;
         if block_on_collision && !collisions.is_empty() {
@@ -960,6 +971,7 @@ impl ConversationStore {
 
     /// Law 3: Release a completed or cancelled task's write-scope claim.
     pub fn release_write_scope(&self, conversation_id: &str, task_id: &str) -> StoreResult<bool> {
+        let _lock = self.lock_write_scopes()?;
         let mut claims = self.list_write_scopes(conversation_id)?;
         let before = claims.len();
         claims.retain(|existing| existing.task_id != task_id);

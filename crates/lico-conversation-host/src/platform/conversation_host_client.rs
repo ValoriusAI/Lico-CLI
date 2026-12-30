@@ -18,6 +18,18 @@ use std::{
     time::Duration,
 };
 
+/// Failure before any bytes were sent. Only this stage permits local fallback.
+#[derive(Debug)]
+pub struct HostConnectFailed;
+
+impl std::fmt::Display for HostConnectFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("persistent_conversation_transport_required")
+    }
+}
+
+impl std::error::Error for HostConnectFailed {}
+
 const FRAME_LIMIT: usize = 64 * 1024;
 
 pub fn execute(method: &str, params: &Value) -> Result<Value> {
@@ -95,8 +107,7 @@ fn execute_with_closure(
     params: &Value,
     connect: impl FnOnce() -> io::Result<Stream>,
 ) -> Result<Value> {
-    let mut stream =
-        connect().map_err(|_| anyhow!("persistent_conversation_transport_required"))?;
+    let mut stream = connect().map_err(|_| HostConnectFailed)?;
     stream
         .set_nonblocking(false)
         .map_err(|_| anyhow!("subagent_transport_failed"))?;
@@ -139,8 +150,9 @@ fn execute_with_closure(
     if let Some(error) = frame.get("error") {
         return Err(anyhow!(stable_error_code(
             error
-                .pointer("/data/code")
+                .pointer("/data/reason")
                 .and_then(Value::as_str)
+                .or_else(|| error.pointer("/data/code").and_then(Value::as_str))
                 .or_else(|| error.pointer("/code").and_then(Value::as_str))
         )));
     }

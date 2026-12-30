@@ -59,6 +59,10 @@ impl Home {
             .env("LICOUP_HOME", self.0.join("unused-env"))
             .env("LICOUP_PORTABLE_DIR", self.0.join("unused"))
             .env_remove("LICOUP_CLIENT_PID")
+            .env_remove("LICO_MCP_CALLER_PROVIDER")
+            .env_remove("LICO_MCP_CONVERSATION_ID")
+            .env_remove("LICO_MCP_MEMBERSHIP_ID")
+            .env_remove("LICO_MCP_PARENT_DISPATCH_ID")
             .env_remove("PRISM_RUN_LINEAGE")
             .env("LICOUP_PRISM_CALL_BUDGET", "invalid")
             .stdin(Stdio::piped())
@@ -789,6 +793,14 @@ mod dynamic_room {
             )["revision"],
             0
         );
+        assert_eq!(
+            execute(
+                &mut session,
+                json!({"action":"conversation.room.blackboard.read"})
+            )["revision"],
+            0
+        );
+        assert_eq!(execute(&mut session, read)["revision"], 4);
     }
 
     #[test]
@@ -930,6 +942,105 @@ mod dynamic_room {
             assert!(start.elapsed() < Duration::from_secs(15), "{status}");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn say_starts_the_host_for_a_specialist_and_keeps_plain_posts_on_it() {
+        let home = Home::new();
+        let rejected = home
+            .command()
+            .args(["say", "@Codex: review", "--cwd", "relative", "--await"])
+            .output()
+            .unwrap();
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("invalid_working_directory"));
+        let message = home.cli(
+            &[
+                "say",
+                "@Codex: note",
+                "--no-summon",
+                "--scope",
+                "lib",
+                "--json",
+            ],
+            None,
+        );
+        assert_eq!(message["sequence"], 1);
+        assert!(message.get("runId").is_none());
+        let board = home.cli(&["board", "--json"], None);
+        assert_eq!(board["activeWriteScopes"][0]["taskId"], message["taskId"]);
+        let tail = home.cli(&["tail", "--json"], None);
+        assert_eq!(tail["entries"][0]["entryId"], message["eventId"]);
+        let stored = home.cli(
+            &[
+                "conversation",
+                "execute",
+                "--require-running-host",
+                "--stdin-json",
+                "true",
+                "--json",
+            ],
+            Some(&json!({"action":"conversation.room.blackboard.read"})),
+        );
+        assert_eq!(stored["ok"], true);
+        let invalid = home.cli(
+            &["conversation","execute","--require-running-host","--stdin-json","true","--json"],
+            Some(&json!({"action":"conversation.room.summon","agent":"pi","message":"validate","cwd":"relative","dryRun":true})),
+        );
+        assert_eq!(invalid["error"]["code"], "invalid_working_directory");
+    }
+
+    #[test]
+    fn minimal_mcp_room_calls_preserve_membership_and_reject_self_calls() {
+        let home = Home::new();
+        let mut session = Session::new(&home);
+        let created = room_for_cli_reopen(&mut session);
+        designate(&mut session, &created);
+        let mut client = mcp(&home, &created);
+        for (name, args, reason) in [
+            (
+                "lico_prism_summon",
+                json!({"agent":"Codex","message":"self"}),
+                "subagent_self_call_rejected",
+            ),
+            (
+                "lico_say",
+                json!({"message":"@Codex: self"}),
+                "subagent_self_call_rejected",
+            ),
+            (
+                "lico_prism_summon",
+                json!({"room":"other","owner":"pi","task":"review"}),
+                "subagent_cross_conversation_rejected",
+            ),
+            (
+                "lico_say",
+                json!({"room":"other","agent":"pi","message":"review"}),
+                "subagent_cross_conversation_rejected",
+            ),
+        ] {
+            assert_eq!(mcp_call(&mut client, name, args)["reasonCode"], reason);
+        }
+        let message = mcp_call(
+            &mut client,
+            "lico_say",
+            json!({"message":"@Codex: note", "summon":false, "scope":["src"]}),
+        );
+        assert_eq!(message["roomId"], created["id"], "{message}");
+        assert!(message["taskId"].is_string() && message.get("runId").is_none());
+        let run = mcp_call(
+            &mut client,
+            "lico_prism_summon",
+            json!({"owner":"pi","task":"review","dryRun":true}),
+        );
+        assert_eq!(run["conversationId"], created["id"], "{run}");
+        assert_eq!(run["posture"], "workcard");
+        let status = mcp_call(
+            &mut client,
+            "lico_prism_run_status",
+            json!({"runId":run["runId"]}),
+        );
+        assert_eq!(status["state"], "completed");
     }
 
     #[test]
@@ -1205,7 +1316,8 @@ mod dynamic_room {
             tools[1]["inputSchema"]["properties"]["freshSession"]["type"],
             "boolean"
         );
-        assert_eq!(entries.len(), 22);
+        assert_eq!(entries.len(), 23);
+        assert_eq!(entries.last().unwrap()["name"], "lico_say");
         let inspect_fields = &tools[4]["inputSchema"]["properties"];
         for key in ["verifyCommand", "verifyArgs"] {
             assert!(inspect_fields.get(key).is_none());

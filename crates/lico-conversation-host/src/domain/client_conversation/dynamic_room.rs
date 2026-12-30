@@ -24,12 +24,6 @@ pub(super) fn execute(
     runtime: Option<&Arc<dyn runs::PrismRuntime>>,
 ) -> Result<Value> {
     use RoomOperation::*;
-    if let Some(raw_room) = request.get("conversationId").and_then(Value::as_str)
-        && raw_room.starts_with("prism-")
-        && let Ok(resolved) = store.resolve_conversation_id(raw_room)
-    {
-        request["conversationId"] = Value::String(resolved);
-    }
     let actor = if request["action"] == "conversation.room.mcp" {
         ensure!(
             runtime.is_some(),
@@ -49,11 +43,7 @@ pub(super) fn execute(
             )),
             "prism_scope_denied"
         );
-        let room = required_str(scope, "conversationId")?;
-        ensure!(
-            request["request"]["conversationId"] == room,
-            "prism_scope_denied"
-        );
+        let room = required_str(scope, "conversationId")?.to_owned();
         let actor = PrismActor::Member {
             membership: required_str(scope, "membershipId")?.to_owned(),
             provider: required_str(scope, "providerId")?.to_owned(),
@@ -63,6 +53,20 @@ pub(super) fn execute(
                 .transpose()?,
         };
         request = request["request"].take();
+        let nested = request
+            .as_object_mut()
+            .ok_or_else(|| anyhow!("invalid_request"))?;
+        if !nested.contains_key("conversationId") && !nested.contains_key("room") {
+            nested.insert("conversationId".into(), json!(room));
+        }
+        ensure!(
+            nested
+                .get("conversationId")
+                .or_else(|| nested.get("room"))
+                .and_then(Value::as_str)
+                == Some(&room),
+            "prism_scope_denied"
+        );
         actor
     } else {
         if request["action"] == Inspect.capability().action
@@ -73,11 +77,26 @@ pub(super) fn execute(
         PrismActor::Owner
     };
     let object = request
-        .as_object()
+        .as_object_mut()
         .ok_or_else(|| anyhow!("invalid_request"))?;
     let capability = RoomCapability::by_action(required_str(object, "action")?)
         .ok_or_else(|| anyhow!("invalid_request"))?;
-    ensure!(capability.accepts(object, true), "invalid_request");
+    ensure!(capability.normalize(object, true), "invalid_request");
+    if capability.defaults_room() {
+        let room = lico_conversation::room_verbs::resolve_room_id(
+            store,
+            optional_str(object, "conversationId"),
+        )?;
+        object.insert("conversationId".into(), json!(room));
+    }
+    if matches!(actor, PrismActor::Owner)
+        && let Some(raw_room) = optional_str(object, "conversationId")
+        && raw_room.starts_with("prism-")
+        && let Ok(resolved) = store.resolve_conversation_id(raw_room)
+    {
+        object.insert("conversationId".into(), json!(resolved));
+    }
+    let object = &*object;
     let operation = capability.operation;
     if matches!(actor, PrismActor::Owner)
         && (matches!(

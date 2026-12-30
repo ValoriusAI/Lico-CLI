@@ -45,47 +45,34 @@ fn caller_config() -> Result<super::port::CallerConfigPort, AdapterFailure> {
 pub fn production_subagent_runtimes(
     port: lico_agent_targets::port::AgentTargetPort,
 ) -> Vec<Arc<dyn SubagentRuntimeAdapter>> {
-    vec![
-        Arc::new(HostSubagentRuntime::new(
-            "codex",
-            SubagentCapabilities {
-                create: true,
-                exact_resume: true,
-                observe: true,
-                continue_turn: true,
-                active_cancel: true,
-                native_steer: true,
-                instruction_policy: InstructionPolicy::NativeDeveloperInstructions,
+    ["codex", "antigravity", "claude-code", "factory"]
+        .into_iter()
+        .map(|id| production_runtime(id, port.clone()))
+        .collect()
+}
+
+fn production_runtime(
+    id: &'static str,
+    port: lico_agent_targets::port::AgentTargetPort,
+) -> Arc<dyn SubagentRuntimeAdapter> {
+    let codex = id == "codex";
+    Arc::new(HostSubagentRuntime::new(
+        id,
+        SubagentCapabilities {
+            create: true,
+            exact_resume: true,
+            observe: true,
+            continue_turn: true,
+            active_cancel: true,
+            native_steer: codex,
+            instruction_policy: if codex {
+                InstructionPolicy::NativeDeveloperInstructions
+            } else {
+                InstructionPolicy::OrdinaryWirePrefix
             },
-            port.clone(),
-        )),
-        Arc::new(HostSubagentRuntime::new(
-            "antigravity",
-            SubagentCapabilities {
-                create: true,
-                exact_resume: true,
-                observe: true,
-                continue_turn: true,
-                active_cancel: true,
-                native_steer: false,
-                instruction_policy: InstructionPolicy::OrdinaryWirePrefix,
-            },
-            port.clone(),
-        )),
-        Arc::new(HostSubagentRuntime::new(
-            "claude-code",
-            SubagentCapabilities {
-                create: true,
-                exact_resume: true,
-                observe: true,
-                continue_turn: true,
-                active_cancel: true,
-                native_steer: false,
-                instruction_policy: InstructionPolicy::OrdinaryWirePrefix,
-            },
-            port.clone(),
-        )),
-    ]
+        },
+        port,
+    ))
 }
 
 fn production_specialist_runtimes(
@@ -93,21 +80,7 @@ fn production_specialist_runtimes(
 ) -> Vec<Arc<dyn SubagentRuntimeAdapter>> {
     ["opencode", "pi", "kimi-code", "kilo-code"]
         .into_iter()
-        .map(|id| {
-            Arc::new(HostSubagentRuntime::new(
-                id,
-                SubagentCapabilities {
-                    create: true,
-                    exact_resume: true,
-                    observe: true,
-                    continue_turn: true,
-                    active_cancel: true,
-                    native_steer: false,
-                    instruction_policy: InstructionPolicy::OrdinaryWirePrefix,
-                },
-                port.clone(),
-            )) as Arc<dyn SubagentRuntimeAdapter>
-        })
+        .map(|id| production_runtime(id, port.clone()))
         .collect()
 }
 
@@ -149,6 +122,10 @@ fn production_caller_integrations() -> Vec<Arc<dyn McpCallerIntegration>> {
             "claude-code",
             CallerManagerKind::ClaudeCodeUserConfig,
         )),
+        Arc::new(ManagedCallerIntegration::new(
+            "factory",
+            CallerManagerKind::FactoryUserConfig,
+        )),
     ]
 }
 
@@ -162,6 +139,7 @@ pub enum CallerManagerKind {
     CodexUserConfig,
     AntigravityUserConfig,
     ClaudeCodeUserConfig,
+    FactoryUserConfig,
 }
 
 struct ManagedCallerIntegration {
@@ -844,7 +822,7 @@ mod tests {
                 .iter()
                 .map(|runtime| runtime.provider_id().as_str())
                 .collect::<Vec<_>>(),
-            ["codex", "antigravity", "claude-code"]
+            ["codex", "antigravity", "claude-code", "factory"]
         );
         for runtime in runtimes {
             let caps = runtime.capabilities();
@@ -863,7 +841,7 @@ mod tests {
             .caller_providers()
             .map(ProviderId::as_str)
             .collect::<Vec<_>>();
-        assert_eq!(callers, ["antigravity", "claude-code", "codex"]);
+        assert_eq!(callers, ["antigravity", "claude-code", "codex", "factory"]);
         for id in ["opencode", "pi", "kimi-code", "kilo-code"] {
             let provider = ProviderId::parse(id).unwrap();
             assert!(registry.runtime(&provider).is_some());

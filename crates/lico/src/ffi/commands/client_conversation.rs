@@ -28,10 +28,18 @@ pub(super) fn handle_conversation_execute(mut command: AdmittedCommand) -> Resul
             "client.conversation.execute",
             &input,
         );
-        if room && !require_running_host {
-            return Ok(CliExecution::Json(result.unwrap_or_else(room_error)));
-        }
-        return Ok(CliExecution::Json(result?));
+        return match result {
+            // Requiring a host changes connection admission, not the room verdict.
+            Err(error)
+                if require_running_host
+                    && error
+                        .is::<crate::platform::conversation_host_client::HostConnectFailed>() =>
+            {
+                Err(error)
+            }
+            Err(error) if room => Ok(CliExecution::Json(room_error(error))),
+            other => other.map(CliExecution::Json),
+        };
     }
     // Dispatch-type work needs the persistent host runtime. A one-shot
     // process would open a turn no observer can attach, so it fails closed

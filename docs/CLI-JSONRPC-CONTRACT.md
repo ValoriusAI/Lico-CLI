@@ -134,7 +134,24 @@ object on stdin to `lico conversation execute --stdin-json true --json`.
   `blackboard_patch`) marked `effect: true`. The catalog tags every entry with
   `control: false`. Room effects require the active Assistant's conversation
   and membership scope. Only observers are replayable.
-- `conversation.room.blackboard.read` takes `conversationId` and returns
+- For `summon`, `runs.list`, `run.status`, `wait` and all three blackboard
+  actions, omit `conversationId` to use the caller's bound room or the local
+  default group. `room` is an alias. A bound MCP caller cannot switch rooms.
+  Only use one spelling of a field per request.
+- `lico say '@codex Review the change' --scope src --json` posts a message,
+  claims the path and starts an asynchronous workcard in one call. The local
+  MCP equivalent is `lico_say` with
+  `{"message":"@codex Review the change","scope":["src"]}`.
+  The host selects the explicit `agent`, a recognized handoff owner, or a
+  leading mention, in that order. Use `--no-summon` (`summon: false`) to
+  post only. Decision requests and resolutions never launch specialists.
+  `--await` selects `mode: "await"`. Options `--cwd`, `--model`, `--effort`
+  and `--posture` map to `cwd`, `model`, `reasoningEffort` and `posture`.
+  A dispatched post includes `eventId`, `runId`, `seatId` and a logical
+  `sessionId`. Local MCP callers include Factory (`--caller factory`).
+  The CLI starts the host for dispatch. Ordinary `say`, `tail` and `board`
+  operations use the running host when available.
+- `conversation.room.blackboard.read` returns
   `conversationId`, `content`, `revision`, `updatedByMembershipId`,
   `updatedAtUnixMs` and `sections`. An unwritten board has empty text,
   revision zero, null author and timestamp, and no sections. `sections` is
@@ -143,7 +160,7 @@ object on stdin to `lico conversation execute --stdin-json true --json`.
   accepts `content` (up to 32,768 UTF-8 bytes, no NUL) or `clear:true`, plus
   optional `authorMembershipId` and `expectedRevision`; a whole-board write
   replaces base text and tombstones the live sections.
-  `conversation.room.blackboard.patch` takes `conversationId`, `key` and
+  `conversation.room.blackboard.patch` takes `key` and
   either `content` or `remove:true` (not both), plus optional
   `expectedSectionRevision` and `expectedRevision` for independent section and
   global compare-and-swap. Success returns the updated board and `ok:true`.
@@ -170,7 +187,14 @@ object on stdin to `lico conversation execute --stdin-json true --json`.
   existing or new `membershipId`. `conversation.subagent.binding.set` takes
   the conversation and membership IDs plus `runtimeSessionId` or `workingDirectory`.
   Changing directory invalidates the old native session.
-- `conversation.room.summon` takes `conversationId`, `agentId` and `prompt`.
+- `conversation.room.summon` takes `agentId` (`agent` or `owner`) and `prompt`
+  (`message` or `task`). A minimal `lico_prism_summon` call is
+  `{"agent":"codex","message":"Review the change"}`.
+  `cwd` is an alias for `workingDirectory`. A nonempty `scope` path array
+  without `sourceEventIds` creates a handoff and uses its event as context.
+  Its receipt includes the handoff's `eventId`, `taskId` and any `collisions`.
+  An awaited scoped turn also reports its terminal event as `resultEventId`.
+  Delegated read-only callers cannot claim paths.
   Optional inputs are `displayName`, `model`, `reasoningEffort`, `timeoutMs`,
   `permissionMode`, `workingDirectory`, `sandboxId`, `readOnly`, `freshSession`,
   `dryRun`, `sourceEventIds`, `posture` (`workcard` by default, `speech`, or
@@ -179,9 +203,12 @@ object on stdin to `lico conversation execute --stdin-json true --json`.
   profile ID), `allowBlocker` (only with `verifyProfile`) and `contextRefs`
   (up to 16 server-issued context references). Only text from referenced
   events in the same conversation is included, in request order. Worktrees
-  are optional for every model. The default turn deadline is 600,000 ms;
-  `timeoutMs: 0` explicitly disables it. `freshSession` skips resume and a
-  successful writable direct turn replaces the prior binding. `readOnly`
+  are optional for every model. The default `timeoutMs: 0` has no deadline.
+  When `freshSession` is omitted, a busy seat or a change between two
+  specified working directories starts an isolated session and preserves
+  the original binding. Explicit `false` returns `prism_session_busy` on
+  contention. Explicit `true` skips resume and lets a successful writable
+  direct turn replace an unchanged idle binding. `readOnly`
   skips writable session reuse. Dry runs exercise admission and record events
   without starting an Agent. `dynamic-room.summon` and
   `dynamic-room.specialist-turn` metadata share a `summonId` and event
@@ -191,8 +218,9 @@ object on stdin to `lico conversation execute --stdin-json true --json`.
   and specialist-turn metadata. Only explicitly addressed members and the
   designated Assistant can receive subsequent messages. `mode: "async"`
   returns `{runId, seatId, sessionId}` and records the run durably in
-  `prism_runs`; it requires a running persistent conversation host and an
-  active designated Assistant. Repeating an identical `requestId` returns the
+  `prism_runs`. It requires a running persistent host and an active designated
+  Assistant, except that the local owner can start work in the default group
+  before designating an Assistant. Repeating an identical `requestId` returns the
   stored receipt; a different request with the same `requestId` fails with
   `prism_request_conflict`. Delegated runs propagate `PRISM_RUN_LINEAGE`,
   reject cycles (`prism_lineage_cycle`) and share the root run's remaining
@@ -210,7 +238,7 @@ object on stdin to `lico conversation execute --stdin-json true --json`.
   only `prism-hook.token` and `prism-hook.sock` in the selected data home's
   private `client-state/conversation-runtime` directory. Pass the same
   `--data-home` to the host and shim when overriding the default.
-- `conversation.room.run.status` takes `conversationId` and `runId`, plus
+- `conversation.room.run.status` takes `runId`, plus
   optional `includeTree` and `cursor` (only with `includeTree: true`). It is
   read-only and returns the run identity, state,
   posture, timestamps, optional `eventId`, `failureCode`, `escalation` and
