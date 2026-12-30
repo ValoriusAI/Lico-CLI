@@ -1,16 +1,16 @@
 # Lico CLI
 
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue?style=flat-square)](LICENSE)
-[![Version: 0.6.1](https://img.shields.io/badge/version-0.6.1-e9bc4c?style=flat-square)](https://github.com/LicoLand/Lico-CLI/releases/latest)
+[![Version: 0.6.1](https://img.shields.io/badge/version-0.6.1-e9bc4c?style=flat-square)](https://github.com/ValoriusAI/Lico-CLI/releases/latest)
 [![Rust: 1.95.0](https://img.shields.io/badge/rust-1.95.0-3a2d84?style=flat-square)](rust-toolchain.toml)
 
 Lico CLI is the standalone command-line client and native Rust engine behind the `lico` program and its process entry points. It owns the Rust workspace for [Lico](https://lico.chat/): the client kernel, local state and conversation stores, agent adapters, model catalog and quota inspection, gateways, workflow and collaboration runtimes, and publishable crates.
 
-The Flutter desktop client lives in [Lico](https://github.com/LicoLand/Lico) ("Lico Desktop"), which runs the `lico` binary out of process over standard JSON-RPC 2.0 NDJSON (`lico serve --stdio`) and symmetric JSON subcommands (`lico <subcommand> --json`). See [the Desktop process contract](docs/CLI-JSONRPC-CONTRACT.md) for framing, methods, streaming notifications, cancellation, and `--exclusive-data-home` operations.
+The Flutter desktop client lives in [Lico](https://github.com/ValoriusAI/Lico) ("Lico Desktop"), which runs the `lico` binary out of process over standard JSON-RPC 2.0 NDJSON (`lico serve --stdio`) and symmetric JSON subcommands (`lico <subcommand> --json`). See [the Desktop process contract](docs/CLI-JSONRPC-CONTRACT.md) for framing, methods, streaming notifications, cancellation, and `--exclusive-data-home` operations.
 
 ## Installation
 
-Download the latest release archive and its `.sha256` digest from [GitHub Releases](https://github.com/LicoLand/Lico-CLI/releases/latest), verify the checksum, and place `lico` on your `PATH`:
+Download the latest release archive and its `.sha256` digest from [GitHub Releases](https://github.com/ValoriusAI/Lico-CLI/releases/latest), verify the checksum, and place `lico` on your `PATH`:
 
 ```sh
 shasum -a 256 -c licoup-0.6.1-aarch64-apple-darwin.tar.gz.sha256
@@ -47,7 +47,7 @@ Local and installed runs use the saved location or `~/.lico-up` by default. Use 
 
 | Binary | Declared by | Role |
 | --- | --- | --- |
-| `lico` | `crates/licoup` | Complete native client program: CLI commands (`lico <subcommand> --json`), JSON-RPC 2.0 stdio host (`lico serve --stdio`), Lico Agent runtime (`lico agent run`), Private Gateway service (`lico gateway run`), Subagent MCP stdio server (`lico mcp stdio`), resource and usage scanners (`lico resource scan`), Cross-device [Cordinary](https://cordinary.org/) pairing (`lico devices …`), and client update runner (`lico update …`). |
+| `lico` | `crates/lico` | Complete native client program: CLI commands (`lico <subcommand> --json`), JSON-RPC 2.0 stdio host (`lico serve --stdio`), Lico Agent runtime (`lico agent run`), Private Gateway service (`lico gateway run`), local Subagent MCP stdio server (`lico mcp stdio`) and authenticated remote Streamable HTTP MCP client (`lico mcp remote …` with `Bearer` / OAuth via shared `host.custody` and flat presets), local virtual-node plan decomposition (`lico project virtual-node …`), declarative `.licopkg` (`C13`/`C14`) extension host, resource and usage scanners (`lico resource scan`), cross-device [Cordinary](https://cordinary.org/) pairing (`lico devices …`), and client update runner (`lico update …`). |
 | `lico-subagent-mcp` | `crates/licoup-public-gateway` | Standalone Subagent MCP service program. |
 | `lico-telegram-channel` | `crates/licoup-public-gateway/entry` | Telegram communication channel entry point. |
 | `lico-agent-lico-agent` | `crates/licoup-agent-lico-agent` | First-party Lico Agent extension-package helper binary (`org.licoland.adapter.lico-agent`). |
@@ -80,7 +80,7 @@ Windows standalone `self-update --check` is supported; **live install is not
 supported on Windows yet**. Install the Windows release manually. Stable
 standalone installs never select a prerelease, including from a local manifest.
 
-Published macOS releases target `aarch64-apple-darwin` and are pinned by version and SHA-256 digest in [Lico Desktop](https://github.com/LicoLand/Lico).
+Published macOS releases target `aarch64-apple-darwin` and are pinned by version and SHA-256 digest in [Lico Desktop](https://github.com/ValoriusAI/Lico).
 
 ### Desktop release interop tests (never ship)
 

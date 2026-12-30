@@ -951,6 +951,184 @@ pub struct HostCollaborationUpsertRequest {
     pub snapshot: Value,
 }
 
+/// User-configurable wakeup policy for `host.project.upsertVirtualNode`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostWakeupPolicy {
+    #[serde(alias = "notify-only")]
+    NotifyOnly,
+    #[default]
+    #[serde(alias = "project-and-confirm")]
+    ProjectAndConfirm,
+    #[serde(alias = "auto-dispatch")]
+    AutoDispatch,
+}
+
+impl HostWakeupPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotifyOnly => "notify_only",
+            Self::ProjectAndConfirm => "project_and_confirm",
+            Self::AutoDispatch => "auto_dispatch",
+        }
+    }
+}
+
+fn default_virtual_node_source_kind() -> String {
+    "organizational-virtual-node".to_owned()
+}
+
+/// Upstream source attribution on `host.project.upsertVirtualNode`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostVirtualNodeSource {
+    pub source_id: String,
+    #[serde(default = "default_virtual_node_source_kind")]
+    pub source_kind: String,
+    pub locator: String,
+}
+
+/// Role reference declared on an organizational virtual node.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostVirtualNodeRole {
+    pub role_id: String,
+    #[serde(default = "default_virtual_node_role_scope")]
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability: Option<String>,
+}
+
+fn default_virtual_node_role_scope() -> String {
+    "work-item".to_owned()
+}
+
+/// Declared organizational virtual-node work item on `host.project.upsertVirtualNode`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostVirtualNodeDeclaration {
+    #[serde(alias = "nodeId")]
+    pub work_item_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, alias = "acceptanceCriteria")]
+    pub acceptance: Vec<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub roles: Vec<HostVirtualNodeRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_anchor: Option<String>,
+}
+
+/// Parameters for `host.project.upsertVirtualNode` (Extension -> Host).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostProjectUpsertVirtualNodeRequest {
+    pub project_id: String,
+    pub plan_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(
+        default,
+        alias = "authorizedRoot",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workspace_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+    pub source: HostVirtualNodeSource,
+    pub virtual_node: HostVirtualNodeDeclaration,
+    #[serde(default)]
+    pub wakeup_policy: HostWakeupPolicy,
+}
+
+impl HostProjectUpsertVirtualNodeRequest {
+    pub fn validate(&self) -> Result<(), ApplicationFailure> {
+        if !is_bounded_token(&self.project_id, 128) {
+            return Err(
+                refusal::new("host_project_virtual_node_invalid", STAGE).with_field("projectId")
+            );
+        }
+        if !is_bounded_token(&self.plan_id, 128) {
+            return Err(
+                refusal::new("host_project_virtual_node_invalid", STAGE).with_field("planId")
+            );
+        }
+        if self
+            .display_name
+            .as_deref()
+            .is_some_and(|name| name.trim().is_empty() || name.len() > 256 || name.contains('\0'))
+        {
+            return Err(
+                refusal::new("host_project_virtual_node_invalid", STAGE).with_field("displayName")
+            );
+        }
+        if let Some(ref wp) = self.workspace_path
+            && (wp.trim().is_empty() || wp.len() > 4096 || wp.contains('\0'))
+        {
+            return Err(refusal::new("host_project_virtual_node_invalid", STAGE)
+                .with_field("workspacePath"));
+        }
+        if self
+            .organization_id
+            .as_deref()
+            .is_some_and(|org| !is_bounded_token(org, 128))
+        {
+            return Err(refusal::new("host_project_virtual_node_invalid", STAGE)
+                .with_field("organizationId"));
+        }
+        if self
+            .authority_ref
+            .as_deref()
+            .is_some_and(|auth| auth.trim().is_empty() || auth.len() > 256 || auth.contains('\0'))
+        {
+            return Err(
+                refusal::new("host_project_virtual_node_invalid", STAGE).with_field("authorityRef")
+            );
+        }
+        if !is_bounded_token(&self.source.source_id, 128)
+            || !is_bounded_token(&self.source.source_kind, 64)
+            || self.source.locator.trim().is_empty()
+            || self.source.locator.len() > 4096
+            || self.source.locator.contains('\0')
+        {
+            return Err(
+                refusal::new("host_project_virtual_node_invalid", STAGE).with_field("source")
+            );
+        }
+        if !is_bounded_token(&self.virtual_node.work_item_id, 128) {
+            return Err(refusal::new("host_project_virtual_node_invalid", STAGE)
+                .with_field("virtualNode.workItemId"));
+        }
+        if self.virtual_node.acceptance.len() > 32
+            || self
+                .virtual_node
+                .acceptance
+                .iter()
+                .any(|c| c.trim().is_empty() || c.len() > 4096 || c.contains('\0'))
+        {
+            return Err(refusal::new("host_project_virtual_node_invalid", STAGE)
+                .with_field("virtualNode.acceptance"));
+        }
+        if self.virtual_node.roles.len() > 16 {
+            return Err(refusal::new("host_project_virtual_node_invalid", STAGE)
+                .with_field("virtualNode.roles"));
+        }
+        Ok(())
+    }
+}
+
 impl HostCollaborationUpsertRequest {
     /// Accept either `{ "snapshot": { ... } }` or a direct `CollaborationRunSnapshot` object.
     pub fn from_params(value: Value) -> Result<Self, ApplicationFailure> {

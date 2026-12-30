@@ -99,18 +99,19 @@ a4aa-opencode = "=0.6.0"
 a4aa-pi = "=0.6.0"
 agents-with-profiles = { version = "=0.3.0", default-features = false, features = ["dialects", "presets"] }
 virtual-agent = "=0.2.0"
-telostate = { git = "https://github.com/Unka-Malloc/Telostate.git", rev = "95e9b1b795c8731bd38f848bbb1478c08d5e4f5c" }
-aor = "=0.3.0"
-aor-close = "=0.3.0"
-aor-decision = "=0.3.0"
-aor-dispatch = "=0.3.0"
-aor-handoff = "=0.3.0"
-aor-payload = "=0.3.0"
-aor-resource = "=0.3.0"
-aor-verify = "=0.3.0"
-aor-wait = "=0.3.0"
+telostate = "0.2.0"
+aor = "0.4.0"
+aor-close = "0.4.0"
+aor-decision = "0.4.0"
+aor-defense = "0.4.0"
+aor-dispatch = "0.4.0"
+aor-handoff = "0.4.0"
+aor-payload = "0.4.0"
+aor-resource = "0.4.0"
+aor-verify = "0.4.0"
+aor-wait = "0.4.0"
 # The hook domain engine consumes the A4AA hook operators.
-ahe = "=0.2.0"
+ahe = "0.3.0"
 # Pin a4mp to the exact release fairliny-gateway binds so adapter, wire, and
 # canonical types resolve to one crate version across the workspace.
 a4mp = { version = "=0.4.0", default-features = false }
@@ -159,8 +160,8 @@ libc = "0.2"
 cordinary = { git = "https://github.com/Sublica/Cordinary.git", rev = "83c2a66d711059dc5d2236e6e317963d850b3e9f" }
 # Layer 2: Async Cordinary endpoint client & BadTower.js mailbox/blind-room carrier.
 cordinary-client = { git = "https://github.com/Sublica/Cordinary.git", rev = "83c2a66d711059dc5d2236e6e317963d850b3e9f" }
-# Host-neutral local Orditela execution SDK (in-process kernel + persistent orditela-shim IPC).
-orditela-sdk = { git = "https://github.com/Sublica/Orditela.git", rev = "a74f2ec6c6e869144a93e6a019b516e02296f832" }
+# Host-neutral local Orditela execution SDK (terminal-full profile: core-runner + agentops + terminal-ipc + immutable defense).
+orditela-sdk = { version = "0.1.0", features = ["terminal-full"] }
 log = "0.4"
 mime_guess = "2.0"
 ml-dsa = { version = "=0.1.1", default-features = false, features = ["alloc", "zeroize"] }
@@ -196,3 +197,4 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+

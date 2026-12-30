@@ -6,7 +6,7 @@
 //! discovered, confined, and supervised uniformly through one generic contract.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
@@ -15,14 +15,18 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use fs2::FileExt;
+use sha2::{Digest, Sha256};
+
 use lico_application::{ActivationMode, ApplicationFailure, CapabilityRiskTier};
 use lico_extension_contracts::deployment::{PackageLifecycle, PackageSource};
 use lico_extension_contracts::host_bridge::{
     HostAgentCancelRequest, HostAgentExecuteRequest, HostAgentExecuteResult,
     HostCollaborationUpsertRequest, HostCustodyDeleteIfMatchesRequest, HostCustodyRefRequest,
     HostCustodySetRequest, HostNotifyPostRequest, HostPeerHandoffRequest,
-    HostPeerSyncCoordinationRequest, MAX_PAGE_RESOURCE_BYTES, PageResourceDocument,
-    UiActionRequest, is_safe_storage_id, validate_collaboration_snapshot,
+    HostPeerSyncCoordinationRequest, HostProjectUpsertVirtualNodeRequest, HostWakeupPolicy,
+    MAX_PAGE_RESOURCE_BYTES, PageResourceDocument, UiActionRequest, is_safe_storage_id,
+    validate_collaboration_snapshot,
 };
 use lico_extension_contracts::manifest::{PackageManifest, Runtime};
 use lico_extension_contracts::profile::{self, DeclaredMethods, ExtensionProfile};
@@ -870,18 +874,20 @@ impl HostBridgeSupervisor {
         capability: &str,
         decision: PermissionDecisionKind,
     ) -> Result<PermissionDecisionRecord, ApplicationFailure> {
-        let mut ledger = self.load_permission_ledger(package_id)?;
         let now = now_unix_ms();
-        ledger.decisions.insert(
-            capability.to_owned(),
-            CapabilityDecisionEntry {
-                decision,
-                package_version: version.to_owned(),
-                package_digest: digest.to_owned(),
-                updated_at_unix_ms: now,
-            },
-        );
-        self.save_permission_ledger(&ledger)?;
+        self.with_permission_lock(package_id, || {
+            let mut ledger = self.load_permission_ledger(package_id)?;
+            ledger.decisions.insert(
+                capability.to_owned(),
+                CapabilityDecisionEntry {
+                    decision,
+                    package_version: version.to_owned(),
+                    package_digest: digest.to_owned(),
+                    updated_at_unix_ms: now,
+                },
+            );
+            self.save_permission_ledger(&ledger)
+        })?;
         Ok(PermissionDecisionRecord {
             plugin_id: package_id.to_owned(),
             package_version: version.to_owned(),
@@ -915,18 +921,20 @@ impl HostBridgeSupervisor {
                 .with_presentation_arg("capability", capability));
         }
 
-        let mut ledger = self.load_permission_ledger(package_id)?;
         let now = now_unix_ms();
-        ledger.decisions.insert(
-            capability.to_owned(),
-            CapabilityDecisionEntry {
-                decision,
-                package_version: installed.version.clone(),
-                package_digest: installed.digest.clone(),
-                updated_at_unix_ms: now,
-            },
-        );
-        self.save_permission_ledger(&ledger)?;
+        self.with_permission_lock(package_id, || {
+            let mut ledger = self.load_permission_ledger(package_id)?;
+            ledger.decisions.insert(
+                capability.to_owned(),
+                CapabilityDecisionEntry {
+                    decision,
+                    package_version: installed.version.clone(),
+                    package_digest: installed.digest.clone(),
+                    updated_at_unix_ms: now,
+                },
+            );
+            self.save_permission_ledger(&ledger)
+        })?;
         if decision != PermissionDecisionKind::AllowAlways
             && profile::capability_risk_tier(capability) == CapabilityRiskTier::High
         {
@@ -1355,6 +1363,7 @@ impl HostBridgeSupervisor {
                 "profiles": profiles,
                 "pluginId": manifest.id,
                 "pluginVersion": manifest.version,
+                "writeRoot": session.write_root.to_string_lossy(),
             }),
             installed,
             manifest,
@@ -1550,6 +1559,13 @@ impl HostBridgeSupervisor {
                 let request = HostCollaborationUpsertRequest::from_params(params)?;
                 self.persist_collaboration_snapshot(&request.snapshot)
             }
+            profile::METHOD_HOST_PROJECT_UPSERT_VIRTUAL_NODE
+            | profile::METHOD_HOST_PROJECT_UPSERT_VIRTUAL_NODE_SNAKE => {
+                let request: HostProjectUpsertVirtualNodeRequest =
+                    serde_json::from_value(params)
+                        .map_err(|_| refusal("host_project_virtual_node_invalid", STAGE))?;
+                self.upsert_project_virtual_node(installed, manifest, &request, tracker)
+            }
             profile::METHOD_HOST_NOTIFY_POST => {
                 let request: HostNotifyPostRequest = serde_json::from_value(params)
                     .map_err(|_| refusal("host_notify_invalid", STAGE))?;
@@ -1660,14 +1676,13 @@ impl HostBridgeSupervisor {
             store.root()
         };
         let validated = confinement::validate_program(mode, confinement_root, &resolved)?;
+        let write_root = validated.write_root.clone();
+        let network_grant = self.resolve_network_grant(installed, manifest)?;
         let platform_confinement = PlatformConfinement::detect();
-        let (mut command, _support) = confinement::build_command(
-            mode,
-            NetworkGrant::Denied,
-            &validated,
-            &platform_confinement,
-        )?;
+        let (mut command, _support) =
+            confinement::build_command(mode, network_grant, &validated, &platform_confinement)?;
         command
+            .env("LICOUP_EXTENSION_WRITE_ROOT", &write_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1752,7 +1767,36 @@ impl HostBridgeSupervisor {
             stdout_thread: Some(stdout_thread),
             stderr_thread: Some(stderr_thread),
             next_id: 1,
+            write_root,
         })
+    }
+
+    fn resolve_network_grant(
+        &self,
+        installed: &InstalledPackage,
+        manifest: &PackageManifest,
+    ) -> Result<NetworkGrant, ApplicationFailure> {
+        match self.check_capability(
+            installed,
+            manifest,
+            profile::CAPABILITY_HOST_NETWORK_OUTBOUND,
+        )? {
+            CapabilityGate::Allowed {
+                consume_once: false,
+            } => Ok(NetworkGrant::Outbound),
+            CapabilityGate::Allowed { consume_once: true } => {
+                if self
+                    .try_consume_once_grant(installed, profile::CAPABILITY_HOST_NETWORK_OUTBOUND)?
+                {
+                    Ok(NetworkGrant::Outbound)
+                } else {
+                    Ok(NetworkGrant::Denied)
+                }
+            }
+            CapabilityGate::Undeclared | CapabilityGate::Denied | CapabilityGate::NeedsApproval => {
+                Ok(NetworkGrant::Denied)
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1833,6 +1877,61 @@ impl HostBridgeSupervisor {
         }
     }
 
+    fn permission_lock_path(&self, package_id: &str) -> PathBuf {
+        self.data_home
+            .join(PERMISSIONS_DIR)
+            .join(format!(".{package_id}.lock"))
+    }
+
+    fn with_permission_lock<T>(
+        &self,
+        package_id: &str,
+        action: impl FnOnce() -> Result<T, ApplicationFailure>,
+    ) -> Result<T, ApplicationFailure> {
+        static IN_PROCESS_LOCK: Mutex<()> = Mutex::new(());
+        let _mem_guard = IN_PROCESS_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let lock_path = self.permission_lock_path(package_id);
+        if let Some(parent) = lock_path.parent() {
+            ensure_private_directory(parent)?;
+        }
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|_| refusal("extension_permission_record_invalid", STAGE))?;
+        lock_file
+            .lock_exclusive()
+            .map_err(|_| refusal("extension_permission_record_invalid", STAGE))?;
+        let outcome = action();
+        let _ = lock_file.unlock();
+        outcome
+    }
+
+    fn try_consume_once_grant(
+        &self,
+        installed: &InstalledPackage,
+        capability: &str,
+    ) -> Result<bool, ApplicationFailure> {
+        self.with_permission_lock(&installed.package_id, || {
+            let mut ledger = self.load_permission_ledger(&installed.package_id)?;
+            let matches = ledger.decisions.get(capability).is_some_and(|entry| {
+                entry.package_version == installed.version
+                    && entry.package_digest == installed.digest
+                    && entry.decision == PermissionDecisionKind::AllowOnce
+            });
+            if !matches {
+                return Ok(false);
+            }
+            ledger.decisions.remove(capability);
+            self.save_permission_ledger(&ledger)?;
+            Ok(true)
+        })
+    }
+
     fn consume_once_grants(
         &self,
         package_id: &str,
@@ -1841,22 +1940,24 @@ impl HostBridgeSupervisor {
         if used_capabilities.is_empty() {
             return Ok(());
         }
-        let mut ledger = self.load_permission_ledger(package_id)?;
-        let mut changed = false;
-        for cap in used_capabilities {
-            if ledger
-                .decisions
-                .get(cap)
-                .is_some_and(|entry| entry.decision == PermissionDecisionKind::AllowOnce)
-            {
-                ledger.decisions.remove(cap);
-                changed = true;
+        self.with_permission_lock(package_id, || {
+            let mut ledger = self.load_permission_ledger(package_id)?;
+            let mut changed = false;
+            for cap in used_capabilities {
+                if ledger
+                    .decisions
+                    .get(cap)
+                    .is_some_and(|entry| entry.decision == PermissionDecisionKind::AllowOnce)
+                {
+                    ledger.decisions.remove(cap);
+                    changed = true;
+                }
             }
-        }
-        if changed {
-            self.save_permission_ledger(&ledger)?;
-        }
-        Ok(())
+            if changed {
+                self.save_permission_ledger(&ledger)?;
+            }
+            Ok(())
+        })
     }
 
     fn page_path(&self, package_id: &str) -> PathBuf {
@@ -1887,6 +1988,281 @@ impl HostBridgeSupervisor {
         let text = serde_json::to_string_pretty(page)
             .map_err(|_| refusal("plugin_page_payload_invalid", STAGE))?;
         replace_file_atomically(&self.page_path(package_id), &text)
+    }
+
+    fn upsert_project_virtual_node(
+        &self,
+        installed: &InstalledPackage,
+        manifest: &PackageManifest,
+        request: &HostProjectUpsertVirtualNodeRequest,
+        tracker: &mut CallbackTracker,
+    ) -> Result<Value, ApplicationFailure> {
+        request.validate()?;
+
+        if request.wakeup_policy == HostWakeupPolicy::AutoDispatch {
+            match self.check_capability(
+                installed,
+                manifest,
+                profile::CAPABILITY_HOST_AGENT_EXECUTE,
+            )? {
+                CapabilityGate::Undeclared => {
+                    return Err(refusal("plugin_capability_undeclared", STAGE)
+                        .with_field("capability")
+                        .with_presentation_arg(
+                            "capability",
+                            profile::CAPABILITY_HOST_AGENT_EXECUTE,
+                        ));
+                }
+                CapabilityGate::Denied => {
+                    return Err(refusal("plugin_capability_denied", STAGE)
+                        .with_field("capability")
+                        .with_presentation_arg(
+                            "capability",
+                            profile::CAPABILITY_HOST_AGENT_EXECUTE,
+                        ));
+                }
+                CapabilityGate::NeedsApproval => {
+                    if tracker.pending_approval.is_none() {
+                        tracker.pending_approval = Some((
+                            profile::CAPABILITY_HOST_AGENT_EXECUTE.to_owned(),
+                            format!(
+                                "Plugin {} requested high capability {} for auto_dispatch wakeup.",
+                                manifest.id,
+                                profile::CAPABILITY_HOST_AGENT_EXECUTE
+                            ),
+                        ));
+                    }
+                    return Err(refusal("plugin_permission_required", STAGE)
+                        .with_field("capability")
+                        .with_presentation_arg(
+                            "capability",
+                            profile::CAPABILITY_HOST_AGENT_EXECUTE,
+                        ));
+                }
+                CapabilityGate::Allowed { consume_once } => {
+                    if consume_once {
+                        tracker
+                            .consumed_once
+                            .insert(profile::CAPABILITY_HOST_AGENT_EXECUTE.to_owned());
+                    }
+                }
+            }
+        }
+
+        let org_scope = resolve_plugin_org_scope(
+            &manifest.id,
+            request.organization_id.as_deref(),
+            request.authority_ref.as_deref(),
+        )?;
+        let authority = lico_project::AuthorityReference::declare(
+            lico_project::AuthorityKind::Grant,
+            format!("extension:{}:org:{org_scope}", manifest.id),
+        )
+        .map_err(map_project_failure)?;
+        let authority_dir = PluginScopedProjectAuthority {
+            granted: authority.clone(),
+        };
+
+        let project_id =
+            lico_project::ProjectId::declare(normalize_project_identifier(&request.project_id))
+                .map_err(map_project_failure)?;
+        let plan_id = lico_project::PlanId::declare(normalize_project_identifier(&request.plan_id))
+            .map_err(map_project_failure)?;
+        let raw_workspace_id = request
+            .workspace_id
+            .as_deref()
+            .map(normalize_project_identifier)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "default".to_owned());
+        let workspace_id = lico_project::WorkspaceId::declare(encode_scoped_workspace_id(
+            &manifest.id,
+            &org_scope,
+            &raw_workspace_id,
+        ))
+        .map_err(map_project_failure)?;
+
+        let (authorized_root, rebind_authorized_root) = match request
+            .workspace_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(explicit_root) => {
+                let p = Path::new(explicit_root);
+                if !p.is_absolute() {
+                    return Err(refusal("host_project_virtual_node_invalid", STAGE)
+                        .with_field("workspacePath"));
+                }
+                if request.wakeup_policy == HostWakeupPolicy::AutoDispatch && !p.is_dir() {
+                    return Err(refusal("host_agent_workspace_unavailable", STAGE)
+                        .with_field("workspacePath"));
+                }
+                let declared = lico_project::AuthorizedRoot::declare(explicit_root)
+                    .map_err(map_project_failure)?;
+                (declared, true)
+            }
+            None => {
+                if request.wakeup_policy == HostWakeupPolicy::AutoDispatch {
+                    return Err(refusal("host_agent_workspace_unavailable", STAGE)
+                        .with_field("workspacePath"));
+                }
+                let staging = self
+                    .data_home
+                    .join("client-state")
+                    .join("project-plan")
+                    .join("unbound-workspaces")
+                    .join(&manifest.id)
+                    .join(project_id.as_str());
+                let declared =
+                    lico_project::AuthorizedRoot::declare(staging.to_string_lossy().into_owned())
+                        .map_err(map_project_failure)?;
+                (declared, false)
+            }
+        };
+
+        let source = lico_project::SourceIdentity {
+            source_id: lico_project::SourceId::declare(normalize_project_identifier(
+                &request.source.source_id,
+            ))
+            .map_err(map_project_failure)?,
+            source_kind: lico_project::SourceKind::declare(normalize_project_identifier(
+                &request.source.source_kind,
+            ))
+            .map_err(map_project_failure)?,
+            locator: lico_project::SourceLocator::declare(request.source.locator.trim())
+                .map_err(map_project_failure)?,
+        };
+
+        let work_item_id = lico_project::WorkItemId::declare(normalize_project_identifier(
+            &request.virtual_node.work_item_id,
+        ))
+        .map_err(map_project_failure)?;
+        let outcome_text = request
+            .virtual_node
+            .outcome
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                request
+                    .virtual_node
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                request
+                    .virtual_node
+                    .prompt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| work_item_id.as_str())
+            .to_owned();
+        let acceptance = if request.virtual_node.acceptance.is_empty() {
+            vec![format!(
+                "Organizational virtual node {} satisfied.",
+                work_item_id
+            )]
+        } else {
+            request.virtual_node.acceptance.clone()
+        };
+        let mut roles = Vec::with_capacity(request.virtual_node.roles.len());
+        for role in &request.virtual_node.roles {
+            let scope = lico_project::RoleScope::parse(role.scope.trim()).ok_or_else(|| {
+                refusal("host_project_virtual_node_invalid", STAGE)
+                    .with_field("virtualNode.roles.scope")
+            })?;
+            let capability = match &role.capability {
+                Some(cap) => Some(
+                    lico_project::CapabilityId::declare(normalize_project_identifier(cap))
+                        .map_err(map_project_failure)?,
+                ),
+                None => None,
+            };
+            roles.push(lico_project::RoleReference {
+                role_id: lico_project::RoleId::declare(normalize_project_identifier(&role.role_id))
+                    .map_err(map_project_failure)?,
+                scope,
+                capability,
+            });
+        }
+        let source_anchor = request
+            .virtual_node
+            .source_anchor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("node:{}", work_item_id.as_str()));
+
+        let display_name = request
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                request
+                    .virtual_node
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| project_id.as_str())
+            .to_owned();
+
+        let wakeup_policy = match request.wakeup_policy {
+            HostWakeupPolicy::NotifyOnly => lico_project::VirtualNodeWakeupPolicy::NotifyOnly,
+            HostWakeupPolicy::ProjectAndConfirm => {
+                lico_project::VirtualNodeWakeupPolicy::ProjectAndConfirm
+            }
+            HostWakeupPolicy::AutoDispatch => lico_project::VirtualNodeWakeupPolicy::AutoDispatch,
+        };
+
+        let store = lico_project::ProjectIdentityStore::open(&self.data_home)
+            .map_err(map_project_failure)?;
+        let upsert_outcome = store
+            .upsert_virtual_node(
+                &authority_dir,
+                &lico_project::VirtualNodeUpsertRequest {
+                    project_id,
+                    display_name,
+                    authorized_root,
+                    rebind_authorized_root,
+                    workspace_id,
+                    plan_id,
+                    authority,
+                    expected_revision: request.expected_revision,
+                    source,
+                    work_item: lico_project::PlanWorkItem {
+                        work_item_id,
+                        outcome: outcome_text,
+                        acceptance,
+                        inputs: Vec::new(),
+                        roles,
+                        source_anchor,
+                    },
+                    wakeup_policy,
+                },
+            )
+            .map_err(map_project_failure)?;
+
+        Ok(json!({
+            "ok": true,
+            "projectId": upsert_outcome.project_id.as_str(),
+            "planId": upsert_outcome.plan_id.as_str(),
+            "workItemId": upsert_outcome.work_item_id.as_str(),
+            "sourceId": upsert_outcome.source_id.as_str(),
+            "wakeupPolicy": upsert_outcome.wakeup_policy.as_str(),
+            "revision": upsert_outcome.revision,
+            "digest": upsert_outcome.digest,
+            "applied": upsert_outcome.applied,
+            "replayed": upsert_outcome.replayed,
+            "projected": upsert_outcome.projected,
+        }))
     }
 
     fn append_notice(
@@ -2264,6 +2640,7 @@ struct PluginSession {
     stdout_thread: Option<thread::JoinHandle<()>>,
     stderr_thread: Option<thread::JoinHandle<()>>,
     next_id: u64,
+    write_root: PathBuf,
 }
 
 impl PluginSession {
@@ -2531,6 +2908,10 @@ fn callback_capability(method: &str) -> Option<&'static str> {
         profile::METHOD_HOST_COLLABORATION_UPSERT => {
             Some(profile::CAPABILITY_HOST_COLLABORATION_WRITE)
         }
+        profile::METHOD_HOST_PROJECT_UPSERT_VIRTUAL_NODE
+        | profile::METHOD_HOST_PROJECT_UPSERT_VIRTUAL_NODE_SNAKE => {
+            Some(profile::CAPABILITY_HOST_PROJECT_WRITE)
+        }
         profile::METHOD_HOST_NOTIFY_POST => Some(profile::CAPABILITY_HOST_NOTIFY_POST),
         profile::METHOD_HOST_CUSTODY_GET
         | profile::METHOD_HOST_CUSTODY_SET
@@ -2544,6 +2925,78 @@ fn callback_capability(method: &str) -> Option<&'static str> {
         | profile::METHOD_HOST_PEER_REQUEST_HANDOFF => Some(profile::CAPABILITY_HOST_PEER_HANDOFF),
         _ => None,
     }
+}
+
+struct PluginScopedProjectAuthority {
+    granted: lico_project::AuthorityReference,
+}
+
+impl lico_project::ProjectAuthorityDirectory for PluginScopedProjectAuthority {
+    fn admits(&self, reference: &lico_project::AuthorityReference) -> bool {
+        reference == &self.granted
+    }
+}
+
+fn resolve_plugin_org_scope(
+    plugin_id: &str,
+    explicit_org: Option<&str>,
+    authority_ref: Option<&str>,
+) -> Result<String, ApplicationFailure> {
+    if let Some(raw_auth) = authority_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        for prefix in ["extension:", "plugin:"] {
+            if let Some(rest) = raw_auth.strip_prefix(prefix) {
+                let claimed_plugin = rest.split(':').next().unwrap_or_default();
+                if claimed_plugin != plugin_id {
+                    return Err(refusal("host_project_authority_spoof_refused", STAGE)
+                        .with_field("authorityRef"));
+                }
+            }
+        }
+    }
+    if let Some(org) = explicit_org.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(normalize_project_identifier(org));
+    }
+    if let Some(raw_auth) = authority_ref.map(str::trim).filter(|s| !s.is_empty())
+        && let Some((_, org_tail)) = raw_auth.split_once(":org:")
+        && !org_tail.is_empty()
+    {
+        return Ok(normalize_project_identifier(org_tail));
+    }
+    Ok("default".to_owned())
+}
+
+fn normalize_project_identifier(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains("..") || trimmed.contains('\0') {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() || matches!(lower, '-' | '_' | '.' | ':') {
+            out.push(lower);
+        } else if matches!(lower, '/' | ' ') {
+            out.push('-');
+        } else {
+            return String::new();
+        }
+    }
+    out
+}
+
+fn encode_scoped_workspace_id(plugin_id: &str, org_scope: &str, workspace_id: &str) -> String {
+    let canonical = serde_json::to_vec(&[plugin_id, org_scope, workspace_id]).unwrap_or_default();
+    let digest = Sha256::digest(&canonical);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!("workspace:sha256:{hex}")
+}
+
+fn map_project_failure(err: lico_project::ProjectFailure) -> ApplicationFailure {
+    refusal(err.code(), err.stage())
 }
 
 fn os_pid_alive(pid: u32) -> bool {
@@ -2657,5 +3110,407 @@ mod tests {
             assert_eq!(sup.effective_mode(&verified), IsolationMode::Restricted);
             assert_eq!(sup.effective_mode(&third_party), IsolationMode::Restricted);
         }
+    }
+
+    #[test]
+    fn host_project_upsert_virtual_node_enforces_unbound_workspace_wakeup_policies_and_org_isolation()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_home = dir.path().join("lico-home");
+        let real_workspace = dir.path().join("workspace-repo");
+        std::fs::create_dir_all(&data_home).expect("data_home");
+        std::fs::create_dir_all(&real_workspace).expect("workspace");
+
+        let sup = HostBridgeSupervisor::open(&data_home, IsolationMode::Restricted).expect("open");
+
+        let manifest: PackageManifest = serde_json::from_value(json!({
+            "schema": "licoup.extension-package.v1",
+            "id": "io.meshrix.entry",
+            "version": "1.0.0",
+            "displayName": "Entry Ext",
+            "hostProtocol": { "major": 1, "minimumMinor": 0 },
+            "compatibility": { "clientVersions": [">=0.1.0, <2.0.0"] },
+            "profiles": [{ "id": "host-bridge", "major": 1, "capabilities": [] }],
+            "runtime": { "mode": "process", "entry": "bin/ext" },
+            "activation": "on-demand",
+            "permissions": [
+                { "capability": "licoup.host/project.write", "scope": "plugin:io.meshrix.entry" },
+                { "capability": "licoup.host/agent.execute", "scope": "workspace:governed" }
+            ],
+            "contributions": []
+        }))
+        .expect("manifest");
+
+        let installed = InstalledPackage {
+            package_id: "io.meshrix.entry".to_owned(),
+            version: "1.0.0".to_owned(),
+            digest: "sha256:1111".to_owned(),
+            source: PackageSource::LocalImport,
+            trust_channel: PackageLifecycle::LocalApproved,
+            installed_at_unix_ms: 0,
+            compressed_bytes: 0,
+            expanded_bytes: 0,
+            entry_count: 0,
+            install_scripts: Vec::new(),
+            runtime_ref: None,
+            permissions: manifest.permissions.clone(),
+            registrations: Vec::new(),
+        };
+
+        let mut tracker = CallbackTracker::default();
+
+        // 1. notify_only returns projected: false and writes nothing to lico-project.
+        let notify_res = sup
+            .handle_host_callback(
+                "host.project.upsertVirtualNode",
+                json!({
+                    "projectId": "meshrix-org1-ValoriusAI-Lico",
+                    "planId": "plan-77",
+                    "workspacePath": Value::Null,
+                    "organizationId": "org1",
+                    "authorityRef": "extension:io.meshrix.entry",
+                    "source": {
+                        "sourceId": "meshrix-plan-77",
+                        "sourceKind": "organizational-virtual-node",
+                        "locator": "https://mcp.meshrix.io/mcp#plan=77&node=1"
+                    },
+                    "virtualNode": {
+                        "workItemId": "node-1",
+                        "title": "Build bridge",
+                        "outcome": "Bridge verified",
+                        "acceptance": ["cargo test passes"],
+                        "roles": [{ "roleId": "developer", "scope": "work-item" }],
+                        "sourceAnchor": "task:1"
+                    },
+                    "wakeupPolicy": "notify_only"
+                }),
+                &installed,
+                &manifest,
+                &mut tracker,
+            )
+            .expect("notify_only");
+        assert_eq!(notify_res["projected"], false);
+        assert_eq!(notify_res["applied"], false);
+
+        // 2. project_and_confirm with workspacePath: null succeeds using confined staging root.
+        let confirm_res = sup
+            .handle_host_callback(
+                "host.project.upsert_virtual_node",
+                json!({
+                    "projectId": "meshrix-org1-ValoriusAI-Lico",
+                    "planId": "plan-77",
+                    "workspacePath": Value::Null,
+                    "organizationId": "org1",
+                    "authorityRef": "extension:io.meshrix.entry",
+                    "source": {
+                        "sourceId": "meshrix-plan-77",
+                        "sourceKind": "organizational-virtual-node",
+                        "locator": "https://mcp.meshrix.io/mcp#plan=77&node=1"
+                    },
+                    "virtualNode": {
+                        "workItemId": "node-1",
+                        "title": "Build bridge",
+                        "outcome": "Bridge verified",
+                        "acceptance": ["cargo test passes"]
+                    },
+                    "wakeupPolicy": "project_and_confirm"
+                }),
+                &installed,
+                &manifest,
+                &mut tracker,
+            )
+            .expect("project_and_confirm unbound");
+        assert_eq!(confirm_res["projected"], true);
+        assert_eq!(confirm_res["applied"], true);
+        assert_eq!(confirm_res["revision"], 1);
+        assert_eq!(confirm_res["projectId"], "meshrix-org1-valoriusai-lico");
+
+        // 3. Spoofed authorityRef for another plugin is refused.
+        let spoof_err = sup
+            .handle_host_callback(
+                "host.project.upsertVirtualNode",
+                json!({
+                    "projectId": "meshrix-org1-ValoriusAI-Lico",
+                    "planId": "plan-77",
+                    "authorityRef": "extension:com.evil.plugin",
+                    "source": { "sourceId": "s1", "locator": "https://example.com" },
+                    "virtualNode": { "workItemId": "n1", "outcome": "x" }
+                }),
+                &installed,
+                &manifest,
+                &mut tracker,
+            )
+            .expect_err("spoofed authorityRef must fail");
+        assert_eq!(spoof_err.code, "host_project_authority_spoof_refused");
+
+        // 4. auto_dispatch without explicit high-risk agent.execute grant is default-deny!
+        let unapproved_auto = sup
+            .handle_host_callback(
+                "host.project.upsertVirtualNode",
+                json!({
+                    "projectId": "meshrix-org1-ValoriusAI-Lico",
+                    "planId": "plan-77",
+                    "workspacePath": real_workspace.to_string_lossy(),
+                    "organizationId": "org1",
+                    "source": {
+                        "sourceId": "meshrix-plan-77",
+                        "locator": "https://mcp.meshrix.io/mcp#plan=77&node=1"
+                    },
+                    "virtualNode": {
+                        "workItemId": "node-1",
+                        "outcome": "Bridge verified"
+                    },
+                    "wakeupPolicy": "auto_dispatch"
+                }),
+                &installed,
+                &manifest,
+                &mut tracker,
+            )
+            .expect_err("auto_dispatch requires explicit high-risk grant");
+        assert_eq!(unapproved_auto.code, "plugin_permission_required");
+
+        // Grant allow-always for licoup.host/agent.execute on exact (id, version, digest).
+        sup.record_permission_for_generation(
+            "io.meshrix.entry",
+            "1.0.0",
+            "sha256:1111",
+            profile::CAPABILITY_HOST_AGENT_EXECUTE,
+            PermissionDecisionKind::AllowAlways,
+        )
+        .expect("record grant");
+
+        // auto_dispatch with workspacePath: null is refused even with grant.
+        let missing_wp = sup
+            .handle_host_callback(
+                "host.project.upsertVirtualNode",
+                json!({
+                    "projectId": "meshrix-org1-ValoriusAI-Lico",
+                    "planId": "plan-77",
+                    "workspacePath": Value::Null,
+                    "organizationId": "org1",
+                    "source": {
+                        "sourceId": "meshrix-plan-77",
+                        "locator": "https://mcp.meshrix.io/mcp#plan=77&node=1"
+                    },
+                    "virtualNode": {
+                        "workItemId": "node-1",
+                        "outcome": "Bridge verified"
+                    },
+                    "wakeupPolicy": "auto_dispatch"
+                }),
+                &installed,
+                &manifest,
+                &mut tracker,
+            )
+            .expect_err("auto_dispatch requires bound workspacePath");
+        assert_eq!(missing_wp.code, "host_agent_workspace_unavailable");
+
+        // auto_dispatch with bound real workspacePath upgrades authorized_root and succeeds!
+        let auto_ok = sup
+            .handle_host_callback(
+                "host.project.upsertVirtualNode",
+                json!({
+                    "projectId": "meshrix-org1-ValoriusAI-Lico",
+                    "planId": "plan-77",
+                    "workspacePath": real_workspace.to_string_lossy(),
+                    "organizationId": "org1",
+                    "source": {
+                        "sourceId": "meshrix-plan-77",
+                        "locator": "https://mcp.meshrix.io/mcp#plan=77&node=1"
+                    },
+                    "virtualNode": {
+                        "workItemId": "node-1",
+                        "outcome": "Bridge verified",
+                        "acceptance": ["cargo test passes"]
+                    },
+                    "wakeupPolicy": "auto_dispatch"
+                }),
+                &installed,
+                &manifest,
+                &mut tracker,
+            )
+            .expect("auto_dispatch with grant + workspace succeeds");
+        assert_eq!(auto_ok["projected"], true);
+        assert_eq!(auto_ok["wakeupPolicy"], "auto_dispatch");
+
+        let proj_store = lico_project::ProjectIdentityStore::open(sup.data_home()).unwrap();
+        let stored_proj = proj_store
+            .read(&lico_project::ProjectId::declare("meshrix-org1-valoriusai-lico").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored_proj.authorized_root.as_str(),
+            real_workspace.to_string_lossy()
+        );
+
+        // Two distinct orgs using the EXACT same planId ("plan-77") under default
+        // workspaceId must NOT collide on UNIQUE(workspace_id, plan_id).
+        let org2_ok = sup
+            .handle_host_callback(
+                "host.project.upsertVirtualNode",
+                json!({
+                    "projectId": "meshrix-org2-ValoriusAI-Lico",
+                    "planId": "plan-77",
+                    "workspacePath": Value::Null,
+                    "organizationId": "org2",
+                    "authorityRef": "plugin:io.meshrix.entry:org:org2",
+                    "source": {
+                        "sourceId": "meshrix-plan-77",
+                        "locator": "https://mcp.meshrix.io/mcp#org=org2&plan=77&node=1"
+                    },
+                    "virtualNode": {
+                        "workItemId": "node-1",
+                        "outcome": "Org2 independent plan with same planId",
+                        "acceptance": ["passes"]
+                    },
+                    "wakeupPolicy": "project_and_confirm"
+                }),
+                &installed,
+                &manifest,
+                &mut tracker,
+            )
+            .expect("org2 with same planId must not collide with org1");
+        assert_eq!(org2_ok["projected"], true);
+        assert_eq!(org2_ok["projectId"], "meshrix-org2-valoriusai-lico");
+    }
+
+    #[test]
+    fn host_project_write_does_not_fallback_to_collaboration_write_and_network_outbound_requires_explicit_grant()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_home = dir.path().join("lico-home");
+        std::fs::create_dir_all(&data_home).expect("data_home");
+        let sup = HostBridgeSupervisor::open(&data_home, IsolationMode::Restricted).expect("open");
+
+        let manifest: PackageManifest = serde_json::from_value(json!({
+            "schema": "licoup.extension-package.v1",
+            "id": "io.meshrix.entry",
+            "version": "1.0.0",
+            "displayName": "Entry Ext",
+            "hostProtocol": { "major": 1, "minimumMinor": 0 },
+            "compatibility": { "clientVersions": [">=0.1.0, <2.0.0"] },
+            "profiles": [{ "id": "host-bridge", "major": 1, "capabilities": [] }],
+            "runtime": { "mode": "process", "entry": "bin/ext" },
+            "activation": "startup",
+            "permissions": [
+                { "capability": "licoup.host/collaboration.write", "scope": "plugin:io.meshrix.entry" },
+                { "capability": "licoup.host/carrier.background", "scope": "plugin:io.meshrix.entry" },
+                { "capability": "licoup.host/network.outbound", "scope": "cloud:mcp" }
+            ],
+            "contributions": []
+        }))
+        .expect("manifest");
+        let installed = InstalledPackage {
+            package_id: "io.meshrix.entry".to_owned(),
+            version: "1.0.0".to_owned(),
+            digest: "sha256:2222".to_owned(),
+            source: PackageSource::LocalImport,
+            trust_channel: PackageLifecycle::LocalApproved,
+            installed_at_unix_ms: 0,
+            compressed_bytes: 0,
+            expanded_bytes: 0,
+            entry_count: 0,
+            install_scripts: Vec::new(),
+            runtime_ref: None,
+            permissions: manifest.permissions.clone(),
+            registrations: Vec::new(),
+        };
+
+        // 1. collaboration.write alone MUST NOT authorize host.project.upsertVirtualNode.
+        let mut tracker = CallbackTracker::default();
+        let err = sup
+            .handle_host_callback(
+                "host.project.upsertVirtualNode",
+                json!({
+                    "projectId": "org1-repo",
+                    "planId": "plan-1",
+                    "source": { "sourceId": "s1", "locator": "https://mcp.meshrix.io/mcp#1" },
+                    "virtualNode": { "workItemId": "n1", "outcome": "o" }
+                }),
+                &installed,
+                &manifest,
+                &mut tracker,
+            )
+            .expect_err("collaboration.write must not satisfy project.write");
+        assert_eq!(err.code, "plugin_capability_undeclared");
+
+        // 2. network.outbound is High-risk -> NetworkGrant::Denied until explicitly granted,
+        //    and granting carrier.background MUST NOT bypass a denied/ungranted network.outbound.
+        sup.record_permission_for_generation(
+            "io.meshrix.entry",
+            "1.0.0",
+            "sha256:2222",
+            profile::CAPABILITY_HOST_CARRIER_BACKGROUND,
+            PermissionDecisionKind::AllowAlways,
+        )
+        .expect("grant carrier.background");
+        sup.record_permission_for_generation(
+            "io.meshrix.entry",
+            "1.0.0",
+            "sha256:2222",
+            profile::CAPABILITY_HOST_NETWORK_OUTBOUND,
+            PermissionDecisionKind::Deny,
+        )
+        .expect("deny network.outbound");
+        assert_eq!(
+            sup.resolve_network_grant(&installed, &manifest)
+                .expect("resolve with carrier.background allowed and network.outbound denied"),
+            NetworkGrant::Denied
+        );
+
+        // 3. AllowOnce on network.outbound grants Outbound atomically to AT MOST ONE
+        //    concurrent caller and consumes the grant.
+        sup.record_permission_for_generation(
+            "io.meshrix.entry",
+            "1.0.0",
+            "sha256:2222",
+            profile::CAPABILITY_HOST_NETWORK_OUTBOUND,
+            PermissionDecisionKind::AllowOnce,
+        )
+        .expect("grant outbound once");
+        let sup_a = HostBridgeSupervisor::open(&data_home, IsolationMode::Restricted).unwrap();
+        let sup_b = HostBridgeSupervisor::open(&data_home, IsolationMode::Restricted).unwrap();
+        let inst_a = installed.clone();
+        let man_a = manifest.clone();
+        let inst_b = installed.clone();
+        let man_b = manifest.clone();
+        let t_a = thread::spawn(move || sup_a.resolve_network_grant(&inst_a, &man_a).unwrap());
+        let t_b = thread::spawn(move || sup_b.resolve_network_grant(&inst_b, &man_b).unwrap());
+        let results = [t_a.join().unwrap(), t_b.join().unwrap()];
+        assert_eq!(
+            results
+                .iter()
+                .filter(|g| **g == NetworkGrant::Outbound)
+                .count(),
+            1,
+            "exactly one concurrent caller may consume AllowOnce"
+        );
+        assert_eq!(
+            results
+                .iter()
+                .filter(|g| **g == NetworkGrant::Denied)
+                .count(),
+            1
+        );
+
+        // 4. Scoped workspace IDs with embedded `:` in tuple fields never collide.
+        assert_ne!(
+            encode_scoped_workspace_id("io.meshrix.entry", "a:b", "c"),
+            encode_scoped_workspace_id("io.meshrix.entry", "a", "b:c")
+        );
+
+        sup.record_permission_for_generation(
+            "io.meshrix.entry",
+            "1.0.0",
+            "sha256:2222",
+            profile::CAPABILITY_HOST_NETWORK_OUTBOUND,
+            PermissionDecisionKind::AllowAlways,
+        )
+        .expect("grant outbound always");
+        assert_eq!(
+            sup.resolve_network_grant(&installed, &manifest)
+                .expect("resolve after AllowAlways"),
+            NetworkGrant::Outbound
+        );
     }
 }

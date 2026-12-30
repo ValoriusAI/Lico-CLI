@@ -67,6 +67,9 @@ pub enum NetworkGrant {
     Denied,
     /// Outbound TCP to one loopback port only (for a local gateway or service).
     Loopback { port: u16 },
+    /// Outbound TCP/DNS (HTTPS/WSS) for explicitly approved cloud plugins;
+    /// inbound network and process-fork remain denied.
+    Outbound,
 }
 
 impl NetworkGrant {
@@ -74,6 +77,7 @@ impl NetworkGrant {
         match self {
             Self::Denied => "denied",
             Self::Loopback { .. } => "loopback",
+            Self::Outbound => "outbound",
         }
     }
 }

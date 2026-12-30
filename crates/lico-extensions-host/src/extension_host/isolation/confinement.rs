@@ -424,10 +424,33 @@ fn seatbelt_profile(
     profile.push_str(&format!(
         " (subpath \"{write}\"))(allow file-write* (subpath \"{write}\"))"
     ));
-    if let NetworkGrant::Loopback { port } = network {
-        profile.push_str(&format!(
-            "(allow network-outbound (remote tcp \"localhost:{port}\"))"
-        ));
+    match network {
+        NetworkGrant::Denied => {}
+        NetworkGrant::Loopback { port } => {
+            profile.push_str(&format!(
+                "(allow network-outbound (remote tcp \"localhost:{port}\"))"
+            ));
+        }
+        NetworkGrant::Outbound => {
+            profile.push_str("(allow network-outbound (remote ip))");
+            profile
+                .push_str("(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))");
+            profile.push_str(
+                "(allow mach-lookup \
+                 (global-name \"com.apple.SystemConfiguration.configd\") \
+                 (global-name \"com.apple.SystemConfiguration.DNSConfiguration\") \
+                 (global-name \"com.apple.dnssd.service\"))",
+            );
+            profile.push_str(
+                "(allow file-read* \
+                 (literal \"/etc/resolv.conf\") \
+                 (literal \"/private/etc/resolv.conf\") \
+                 (literal \"/etc/hosts\") \
+                 (literal \"/private/etc/hosts\") \
+                 (subpath \"/etc/ssl\") \
+                 (subpath \"/private/etc/ssl\"))",
+            );
+        }
     }
     Ok(profile)
 }
@@ -487,6 +510,24 @@ mod tests {
                 .get_envs()
                 .any(|(key, value)| key == "LANG" && value == Some("C".as_ref()))
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn outbound_seatbelt_profile_excludes_keychain_and_inbound_network() {
+        let root = tempfile::tempdir().unwrap();
+        let program =
+            ResolvedProgram::new("/usr/bin/env").with_write_root(root.path().join("instance"));
+        let validated = validate_program(IsolationMode::Restricted, root.path(), &program).unwrap();
+        let profile = seatbelt_profile(NetworkGrant::Outbound, &validated).unwrap();
+        assert!(profile.contains("(allow network-outbound (remote ip))"));
+        assert!(profile.contains("/private/var/run/mDNSResponder"));
+        assert!(!profile.contains("Keychains"));
+        assert!(!profile.contains("securityd"));
+        assert!(!profile.contains("SecurityServer"));
+        assert!(!profile.contains("TrustEvaluationAgent"));
+        assert!(!profile.contains("network-inbound"));
+        assert!(!profile.contains("network-bind"));
     }
 
     #[cfg(target_os = "macos")]

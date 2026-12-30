@@ -27,7 +27,6 @@ pub const DOC_ROSTER: &str = "roster";
 pub const DOC_BLACKBOARD: &str = "blackboard";
 pub const DOC_RUNTIME_BINDINGS: &str = "runtime_bindings";
 pub const DOC_BLIND_ROOM_BINDING: &str = "blind_room_binding";
-pub const DOC_MESHRIX_PLAN_LINKS: &str = "meshrix_plan_links";
 pub const DOC_WRITE_SCOPES: &str = "write_scopes";
 
 /// Lightweight 4-field structured handoff metadata (Law 3).
@@ -714,26 +713,6 @@ impl ConversationStore {
                 delta: None,
                 expected_revision: None,
                 updated_at_ms: Some(binding.updated_at_unix_ms),
-            });
-            Ok(())
-        });
-    }
-
-    pub(super) fn sync_telostate_meshrix_links(&self, conversation_id: &str) {
-        let Ok(links) = self.list_meshrix_plan_links(conversation_id) else {
-            return;
-        };
-        let _ = self.ensure_telostate_dialogue(conversation_id);
-        let snapshot = serde_json::to_value(&links).unwrap_or(Value::Null);
-        let _ = self.with_telostate(|ts| {
-            let _ = ts.put_document(PutDocumentRequest {
-                dialogue_id: conversation_id.to_owned(),
-                doc_id: DOC_MESHRIX_PLAN_LINKS.to_owned(),
-                doc_kind: DOC_MESHRIX_PLAN_LINKS.to_owned(),
-                snapshot,
-                delta: None,
-                expected_revision: None,
-                updated_at_ms: Some(now_ms()),
             });
             Ok(())
         });

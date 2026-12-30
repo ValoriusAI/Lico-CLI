@@ -27,8 +27,8 @@ use crate::identity::{
 };
 use crate::import::{
     IMPORT_PLAN_MISMATCH, IMPORT_PROJECT_UNAUTHORIZED, IMPORT_RECORD_INVALID, IMPORT_STALE_APPLY,
-    ImportSlice, PlanAdmission, PlanImportChange, PlanImportOutcome, SourceId, SourceKind,
-    SourceLocator,
+    ImportSlice, PlanAdmission, PlanImportChange, PlanImportOutcome, PlanWorkItem, RoleReference,
+    SourceId, SourceKind, SourceLocator,
 };
 use crate::schedule::{BlockedWork, OutstandingWork, StopScope, WorkReadiness};
 use anyhow::{Result, anyhow, ensure};
@@ -252,6 +252,332 @@ impl ProjectIdentityStore {
         read_project_row(&connection, project_id.as_str())
     }
 
+    /// Rebind the declared authorized root of an existing project under the same authority.
+    pub fn rebind_authorized_root(
+        &self,
+        authorities: &dyn ProjectAuthorityDirectory,
+        project_id: &ProjectId,
+        authorized_root: &AuthorizedRoot,
+    ) -> Result<RegisteredProject, ProjectFailure> {
+        let mut connection = self.connect()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(store_error)?;
+        let existing = read_project_row(&transaction, project_id.as_str())?
+            .ok_or_else(|| ProjectFailure::registration("project_authority_unauthorized"))?;
+        if !authorities.admits(&existing.authority) {
+            return Err(ProjectFailure::registration(
+                "project_authority_unauthorized",
+            ));
+        }
+        if &existing.authorized_root != authorized_root {
+            transaction
+                .execute(
+                    "UPDATE project_identities SET authorized_root = ?1 WHERE project_id = ?2",
+                    params![authorized_root.as_str(), project_id.as_str()],
+                )
+                .map_err(store_error)?;
+        }
+        let updated = read_project_row(&transaction, project_id.as_str())?
+            .ok_or_else(|| ProjectFailure::store("project_identity_record_invalid"))?;
+        transaction.commit().map_err(store_error)?;
+        Ok(updated)
+    }
+
+    /// Execute one organizational virtual-node read-validate-merge-commit inside a
+    /// single `IMMEDIATE` SQLite write transaction so concurrent upserts serialize,
+    /// multiple upstream cloud plans can target the same `(org, repo)` project,
+    /// and any authority/revision/admission refusal leaves zero partial mutations.
+    pub(crate) fn upsert_virtual_node_atomic(
+        &self,
+        authorities: &dyn ProjectAuthorityDirectory,
+        request: &crate::virtual_node::VirtualNodeUpsertRequest,
+        normalized_item: PlanWorkItem,
+    ) -> Result<crate::virtual_node::VirtualNodeUpsertOutcome, ProjectFailure> {
+        use crate::import::{
+            IMPORT_PLAN_MISMATCH, IMPORT_STALE_APPLY, PLAN_DOCUMENT_SCHEMA, PlanDocument,
+        };
+        use crate::virtual_node::{
+            VirtualNodeUpsertOutcome, VirtualNodeWakeupPolicy, is_under_unbound_staging_root,
+        };
+
+        if !authorities.admits(&request.authority) {
+            return Err(ProjectFailure::registration(
+                "project_authority_unauthorized",
+            ));
+        }
+
+        let mut connection = self.connect()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(store_error)?;
+
+        let existing_project = read_project_row(&transaction, request.project_id.as_str())?;
+        if let Some(ref existing) = existing_project
+            && !authorities.admits(&existing.authority)
+        {
+            return Err(ProjectFailure::registration(
+                "project_authority_unauthorized",
+            ));
+        }
+
+        let existing_slice = if existing_project.is_some() {
+            read_import_slice(&transaction, &request.project_id, &request.source.source_id)?
+        } else {
+            None
+        };
+        if let Some(ref slice) = existing_slice
+            && slice.plan_id != request.plan_id
+        {
+            return Err(
+                ProjectFailure::import(IMPORT_PLAN_MISMATCH).with_detail(format!(
+                    "source {} carries plan {}, not {}",
+                    request.source.source_id, slice.plan_id, request.plan_id
+                )),
+            );
+        }
+
+        if request.wakeup_policy == VirtualNodeWakeupPolicy::NotifyOnly {
+            let preview_doc = PlanDocument {
+                schema: PLAN_DOCUMENT_SCHEMA.to_owned(),
+                project_id: request.project_id.clone(),
+                plan_id: request.plan_id.clone(),
+                source: request.source.clone(),
+                work_items: vec![normalized_item],
+            };
+            preview_doc.admit().map_err(|diagnostics| {
+                let code = diagnostics
+                    .first()
+                    .map_or("project_plan_document_invalid", |d| d.code);
+                let detail = diagnostics
+                    .first()
+                    .map(|d| d.to_string())
+                    .unwrap_or_default();
+                ProjectFailure::import(code).with_detail(detail)
+            })?;
+            let existing_rev = existing_slice.as_ref().map(|s| s.revision).unwrap_or(0);
+            return Ok(VirtualNodeUpsertOutcome {
+                project_id: request.project_id.clone(),
+                plan_id: request.plan_id.clone(),
+                work_item_id: request.work_item.work_item_id.clone(),
+                source_id: request.source.source_id.clone(),
+                wakeup_policy: request.wakeup_policy,
+                revision: existing_rev,
+                digest: preview_doc.digest(),
+                applied: false,
+                replayed: false,
+                projected: false,
+            });
+        }
+
+        let mut items = if existing_project.is_some() {
+            read_import_work_items(&transaction, &request.project_id, &request.source.source_id)?
+        } else {
+            Vec::new()
+        };
+        if let Some(slot) = items
+            .iter_mut()
+            .find(|existing| existing.work_item_id == normalized_item.work_item_id)
+        {
+            *slot = normalized_item;
+        } else {
+            items.push(normalized_item);
+        }
+
+        let document = PlanDocument {
+            schema: PLAN_DOCUMENT_SCHEMA.to_owned(),
+            project_id: request.project_id.clone(),
+            plan_id: request.plan_id.clone(),
+            source: request.source.clone(),
+            work_items: items,
+        };
+        let admission = document.admit().map_err(|diagnostics| {
+            let code = diagnostics
+                .first()
+                .map_or("project_plan_document_invalid", |d| d.code);
+            let detail = diagnostics
+                .first()
+                .map(|d| d.to_string())
+                .unwrap_or_default();
+            ProjectFailure::import(code).with_detail(detail)
+        })?;
+
+        let current_rev = existing_slice.as_ref().map(|s| s.revision).unwrap_or(0);
+        let digest = document.digest();
+        let replayed = existing_slice
+            .as_ref()
+            .is_some_and(|slice| slice.digest == digest);
+
+        // Validate expected_revision BEFORE any mutation to project_identities or slices.
+        if let Some(expected_rev) = request.expected_revision {
+            let replay_matches =
+                replayed && (expected_rev == current_rev || expected_rev + 1 == current_rev);
+            if !replay_matches && expected_rev != current_rev {
+                return Err(
+                    ProjectFailure::import(IMPORT_STALE_APPLY).with_detail(format!(
+                        "expected revision {expected_rev}, current revision is {current_rev}"
+                    )),
+                );
+            }
+        }
+
+        // All validation passed; now register or safely upgrade staging authorized_root.
+        match existing_project {
+            None => {
+                let registration = ProjectRegistration {
+                    identity: crate::identity::ProjectIdentitySource::Declared {
+                        project_id: request.project_id.as_str().to_owned(),
+                    },
+                    display_name: request.display_name.clone(),
+                    authorized_root: request.authorized_root.as_str().to_owned(),
+                    authority: Some(request.authority.clone()),
+                    workspace_id: request.workspace_id.as_str().to_owned(),
+                    plan_id: request.plan_id.as_str().to_owned(),
+                };
+                let record = registration.declare(authorities)?;
+                if plan_exists(
+                    &transaction,
+                    record.workspace_id.as_str(),
+                    record.plan_id.as_str(),
+                )? {
+                    return Err(ProjectFailure::registration(
+                        "project_plan_identity_duplicate",
+                    ));
+                }
+                transaction
+                    .execute(
+                        "INSERT INTO project_identities(
+                           project_id, display_name, authorized_root, authority_kind,
+                           authority_reference, workspace_id, plan_id
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![
+                            record.project_id.as_str(),
+                            record.display_name,
+                            record.authorized_root.as_str(),
+                            record.authority.kind().as_str(),
+                            record.authority.reference(),
+                            record.workspace_id.as_str(),
+                            record.plan_id.as_str(),
+                        ],
+                    )
+                    .map_err(store_error)?;
+            }
+            Some(existing) => {
+                // Only auto-upgrade authorized_root when replacing a path strictly beneath
+                // this store's `<state_root>/project-plan/unbound-workspaces` directory.
+                if request.rebind_authorized_root
+                    && existing.authorized_root != request.authorized_root
+                    && is_under_unbound_staging_root(
+                        &self.state_root,
+                        existing.authorized_root.as_str(),
+                    )
+                {
+                    transaction
+                        .execute(
+                            "UPDATE project_identities SET authorized_root = ?1 WHERE project_id = ?2",
+                            params![request.authorized_root.as_str(), request.project_id.as_str()],
+                        )
+                        .map_err(store_error)?;
+                }
+            }
+        }
+
+        if replayed {
+            transaction.commit().map_err(store_error)?;
+            return Ok(VirtualNodeUpsertOutcome {
+                project_id: request.project_id.clone(),
+                plan_id: request.plan_id.clone(),
+                work_item_id: request.work_item.work_item_id.clone(),
+                source_id: request.source.source_id.clone(),
+                wakeup_policy: request.wakeup_policy,
+                revision: current_rev,
+                digest,
+                applied: false,
+                replayed: true,
+                projected: true,
+            });
+        }
+
+        for item in &admission.document.work_items {
+            let acceptance = serde_json::to_string(&item.acceptance)
+                .map_err(|error| import_error(error.to_string()))?;
+            let roles = serde_json::to_string(&item.roles)
+                .map_err(|error| import_error(error.to_string()))?;
+            transaction
+                .execute(
+                    "INSERT INTO project_plan_imports(
+                       project_id, plan_id, source_id, work_item_id, outcome,
+                       acceptance_json, roles_json, source_anchor
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(project_id, source_id, work_item_id) DO UPDATE SET
+                       plan_id = excluded.plan_id,
+                       outcome = excluded.outcome,
+                       acceptance_json = excluded.acceptance_json,
+                       roles_json = excluded.roles_json,
+                       source_anchor = excluded.source_anchor",
+                    params![
+                        admission.document.project_id.as_str(),
+                        admission.document.plan_id.as_str(),
+                        admission.document.source.source_id.as_str(),
+                        item.work_item_id.as_str(),
+                        item.outcome,
+                        acceptance,
+                        roles,
+                        item.source_anchor,
+                    ],
+                )
+                .map_err(store_error)?;
+            for input in &item.inputs {
+                admit_dependency_in(
+                    &transaction,
+                    &WorkDependency {
+                        project_id: admission.document.project_id.clone(),
+                        work_item_id: item.work_item_id.clone(),
+                        artifact: input.clone(),
+                    },
+                )?;
+            }
+        }
+        let next_rev = current_rev + 1;
+        transaction
+            .execute(
+                "INSERT INTO project_import_sources(
+                   project_id, source_id, plan_id, source_kind, source_locator,
+                   revision, digest
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(project_id, source_id) DO UPDATE SET
+                   plan_id = excluded.plan_id,
+                   source_kind = excluded.source_kind,
+                   source_locator = excluded.source_locator,
+                   revision = excluded.revision,
+                   digest = excluded.digest",
+                params![
+                    admission.document.project_id.as_str(),
+                    admission.document.source.source_id.as_str(),
+                    admission.document.plan_id.as_str(),
+                    admission.document.source.source_kind.as_str(),
+                    admission.document.source.locator.as_str(),
+                    next_rev as i64,
+                    digest,
+                ],
+            )
+            .map_err(store_error)?;
+
+        transaction.commit().map_err(store_error)?;
+        Ok(VirtualNodeUpsertOutcome {
+            project_id: request.project_id.clone(),
+            plan_id: request.plan_id.clone(),
+            work_item_id: request.work_item.work_item_id.clone(),
+            source_id: request.source.source_id.clone(),
+            wakeup_policy: request.wakeup_policy,
+            revision: next_rev,
+            digest,
+            applied: true,
+            replayed: false,
+            projected: true,
+        })
+    }
+
     /// Every registered project, in registration order.
     pub fn list(&self) -> Result<Vec<RegisteredProject>, ProjectFailure> {
         let connection = self.connect()?;
@@ -384,6 +710,52 @@ impl ProjectIdentityStore {
             return Err(ProjectFailure::import(IMPORT_PROJECT_UNAUTHORIZED));
         }
         read_import_slice(&connection, project_id, source_id)
+    }
+
+    /// Every source-owned import slice stored for one registered project.
+    pub fn import_slices(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<Vec<ImportSlice>, ProjectFailure> {
+        let connection = self.connect()?;
+        if !project_exists(&connection, project_id.as_str())? {
+            return Err(ProjectFailure::import(IMPORT_PROJECT_UNAUTHORIZED));
+        }
+        let mut statement = connection
+            .prepare(
+                "SELECT source_id FROM project_import_sources
+                  WHERE project_id = ?1
+                  ORDER BY source_id",
+            )
+            .map_err(store_error)?;
+        let raw_ids = statement
+            .query_map(params![project_id.as_str()], |row| row.get::<_, String>(0))
+            .map_err(store_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(store_error)?;
+        let mut slices = Vec::with_capacity(raw_ids.len());
+        for raw_id in raw_ids {
+            let source_id = SourceId::declare(raw_id).map_err(|_| {
+                import_error("a stored source identity is not one this owner admits")
+            })?;
+            if let Some(slice) = read_import_slice(&connection, project_id, &source_id)? {
+                slices.push(slice);
+            }
+        }
+        Ok(slices)
+    }
+
+    /// Read the declared work items stored for one `(project_id, source_id)` slice.
+    pub fn import_work_items(
+        &self,
+        project_id: &ProjectId,
+        source_id: &SourceId,
+    ) -> Result<Vec<PlanWorkItem>, ProjectFailure> {
+        let connection = self.connect()?;
+        if !project_exists(&connection, project_id.as_str())? {
+            return Err(ProjectFailure::import(IMPORT_PROJECT_UNAUTHORIZED));
+        }
+        read_import_work_items(&connection, project_id, source_id)
     }
 
     /// What one admitted document would change, without changing anything.
@@ -954,6 +1326,101 @@ fn read_import_slice(
         digest,
         work_item_ids,
     }))
+}
+
+fn read_import_work_items(
+    connection: &Connection,
+    project_id: &ProjectId,
+    source_id: &SourceId,
+) -> Result<Vec<PlanWorkItem>, ProjectFailure> {
+    let mut statement = connection
+        .prepare(
+            "SELECT work_item_id, outcome, acceptance_json, roles_json, source_anchor
+               FROM project_plan_imports
+              WHERE project_id = ?1 AND source_id = ?2
+              ORDER BY import_sequence",
+        )
+        .map_err(store_error)?;
+    let rows = statement
+        .query_map(params![project_id.as_str(), source_id.as_str()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(store_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(store_error)?;
+
+    let mut slice_ids = BTreeSet::new();
+    let mut partial = Vec::with_capacity(rows.len());
+    for (raw_id, outcome, acceptance_json, roles_json, source_anchor) in rows {
+        let work_item_id = WorkItemId::declare(raw_id).map_err(|_| {
+            import_error("a stored work-item identity is not one this owner admits")
+        })?;
+        let acceptance: Vec<String> = serde_json::from_str(&acceptance_json)
+            .map_err(|e| import_error(format!("invalid acceptance_json: {e}")))?;
+        let roles: Vec<RoleReference> = serde_json::from_str(&roles_json)
+            .map_err(|e| import_error(format!("invalid roles_json: {e}")))?;
+        slice_ids.insert(work_item_id.clone());
+        partial.push((work_item_id, outcome, acceptance, roles, source_anchor));
+    }
+
+    let mut dep_stmt = connection
+        .prepare(
+            "SELECT dependency_sequence, project_id, work_item_id, artifact_kind,
+                    producer_project_id, producer_work_item_id, local_path
+               FROM project_dependencies
+              WHERE project_id = ?1
+              ORDER BY dependency_sequence",
+        )
+        .map_err(store_error)?;
+    let dep_rows = dep_stmt
+        .query_map(params![project_id.as_str()], decode_dependency_row)
+        .map_err(store_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(store_error)?;
+
+    let mut inputs_by_item: BTreeMap<WorkItemId, Vec<ArtifactReference>> = BTreeMap::new();
+    for decoded in dep_rows {
+        let (_, dep) = decoded?;
+        let include = match &dep.artifact {
+            ArtifactReference::Local {
+                producer_work_item_id,
+                ..
+            } => slice_ids.contains(producer_work_item_id),
+            ArtifactReference::CrossProject {
+                project_id: target_proj,
+                work_item_id: target_item,
+            } => target_proj != project_id || slice_ids.contains(target_item),
+        };
+        if include && slice_ids.contains(&dep.work_item_id) {
+            inputs_by_item
+                .entry(dep.work_item_id)
+                .or_default()
+                .push(dep.artifact);
+        }
+    }
+
+    Ok(partial
+        .into_iter()
+        .map(
+            |(work_item_id, outcome, acceptance, roles, source_anchor)| {
+                let inputs = inputs_by_item.remove(&work_item_id).unwrap_or_default();
+                PlanWorkItem {
+                    work_item_id,
+                    outcome,
+                    acceptance,
+                    inputs,
+                    roles,
+                    source_anchor,
+                }
+            },
+        )
+        .collect())
 }
 
 /// What one admitted document changes about the slice it belongs to.

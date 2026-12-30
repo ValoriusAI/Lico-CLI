@@ -315,7 +315,9 @@ fn conversation_host_exits_promptly_when_client_pid_exits() {
         .join("client-state")
         .join("conversation-runtime")
         .join("host-generation");
-    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    // Allow generous startup headroom for macOS dyld/amfid first-exec scan of
+    // the debug binary before measuring the strict 300ms parent-exit shutdown SLA.
+    let ready_deadline = Instant::now() + Duration::from_secs(15);
     while !gen_path.exists() {
         assert!(
             Instant::now() < ready_deadline,

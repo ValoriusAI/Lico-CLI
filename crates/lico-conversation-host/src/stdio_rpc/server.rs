@@ -1052,38 +1052,6 @@ where
                         )?,
                     }
                 }
-                StdioRpcMethod::MeshrixPlugin {
-                    operation,
-                    params,
-                    portable_data_dir,
-                } => {
-                    let execution = catch_unwind(AssertUnwindSafe(|| {
-                        let _guard = PortableDataDirOverrideGuard::set(portable_data_dir);
-                        crate::domain::client_conversation::orditela_blind_room::execute_meshrix_plugin_rpc(
-                            None,
-                            &operation,
-                            &params,
-                        )
-                    }));
-                    match execution {
-                        Ok(Ok(value)) => {
-                            store_watch::notify_conversation_store_changed();
-                            write_json_success(&writer, request.lane, &json_id, value)?
-                        }
-                        Ok(Err(error)) => write_json_client_error(
-                            &writer,
-                            request.lane,
-                            &json_id,
-                            &stdio_rpc_command_error(&error),
-                        )?,
-                        Err(_) => write_stdio_rpc_error_shared(
-                            writer.lane_target(request.lane),
-                            Some(&request.id),
-                            Some(&request.workflow_id),
-                            "command_panicked",
-                        )?,
-                    }
-                }
                 StdioRpcMethod::ConversationObserve {
                     params: _,
                     portable_data_dir,

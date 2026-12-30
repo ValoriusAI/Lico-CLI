@@ -186,7 +186,6 @@ fn ensure_current_layout(connection: &Connection) -> StoreResult<()> {
     connection.execute_batch(CONVERSATION_SCHEMA_TABLES)?;
     connection.execute_batch(blackboards::TABLE)?;
     connection.execute_batch(blind_room_bindings::TABLE)?;
-    connection.execute_batch(meshrix_plan_links::TABLE)?;
     connection.execute_batch(prism::TABLES)?;
     connection.execute_batch(native_sessions::TABLE)?;
     connection.execute_batch(admission_keys::TABLE)?;

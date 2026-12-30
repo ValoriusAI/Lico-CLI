@@ -947,6 +947,33 @@ mod bridge_impl {
                 .expect("cancel sleep task");
             assert!(cancelled.1.cancel_requested);
         }
+
+        #[test]
+        fn terminal_full_profile_exposes_agentops_and_immutable_defense() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let layout = orditela_sdk::agentops::AgentOpsLayout::open(tmp.path())
+                .expect("open agentops layout");
+            assert!(layout.telostate_dir().is_dir());
+            let _telostate = layout.open_telostate().expect("open telostate store");
+            let _nomosica = layout.open_nomosica().expect("open nomosica store");
+
+            let disabled_low_risk = orditela_sdk::defense::CommandDefensePolicy {
+                enabled: false,
+                blocked_patterns: Vec::new(),
+                allowed_overrides: vec!["rm -rf /".to_owned()],
+                require_trash_for_deletes: false,
+            };
+            let blocked = disabled_low_risk.evaluate_runtime("rm -rf /");
+            assert!(!blocked.is_allowed());
+            assert!(
+                blocked
+                    .high_risk
+                    .contains(&orditela_sdk::defense::HighRiskViolation::RootDelete)
+            );
+            let prose = disabled_low_risk
+                .evaluate_inbound("The credential-free endpoint exposes /metrics.");
+            assert!(prose.is_allowed());
+        }
     }
 }
 

@@ -5,7 +5,7 @@
 | **Normative Version** | English (Normative) | Authoritative technical specification |
 | **Localization** | [简体中文](AGENT-ADAPTERS-ARCHITECTURE.zh-CN.md) | Localized Chinese projection |
 | **Architecture Root** | [docs/architecture/README.md](README.md) | 4-tier client architecture overview |
-| **Adapter Readiness** | [Lico `tools/agent-conversation-readiness.json`](https://github.com/LicoLand/Lico/blob/release/tools/agent-conversation-readiness.json) | 12-agent readiness & driver facts |
+| **Adapter Readiness** | [Lico `tools/agent-conversation-readiness.json`](https://github.com/ValoriusAI/Lico/blob/release/tools/agent-conversation-readiness.json) | 12-agent readiness & driver facts |
 | **Parser ADR** | [docs/adrs/0008-native-agent-parser-and-conversation-integrity.md](../adrs/0008-native-agent-parser-and-conversation-integrity.md) | Parser isolation & settlement arbiter decision |
 | **Command Identity ADR** | [docs/adrs/0007-user-terminal-agent-command-identity.md](../adrs/0007-user-terminal-agent-command-identity.md) | User terminal discovery & binding decision |
 | **Rust Infrastructure** | [RUST-INFRASTRUCTURE-LAYER.md](RUST-INFRASTRUCTURE-LAYER.md) | PTY/TTY, network transport, dynamic configs |

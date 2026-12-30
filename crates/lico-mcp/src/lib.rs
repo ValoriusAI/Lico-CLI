@@ -22,6 +22,7 @@ pub mod platform {
     pub mod mcp_service_process;
     pub mod mcp_streamable_http;
     pub mod provider_mcp_registration;
+    pub mod remote_mcp_registry;
     pub mod subagent_mcp_ensure;
 }
 
@@ -30,5 +31,6 @@ pub use core::mcp;
 pub use domain::mcp_adapter;
 pub use platform::{
     antigravity_subagent_mcp_manager, claude_code_subagent_mcp_manager, mcp_approval_plan_store,
-    mcp_service_process, mcp_streamable_http, provider_mcp_registration, subagent_mcp_ensure,
+    mcp_service_process, mcp_streamable_http, provider_mcp_registration, remote_mcp_registry,
+    subagent_mcp_ensure,
 };

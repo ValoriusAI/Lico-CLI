@@ -391,3 +391,257 @@ fn an_activity_answer_round_trips_through_its_own_spelling() {
     }
     assert_eq!(WorkActivity::parse("running"), None);
 }
+
+#[test]
+fn virtual_node_upsert_respects_wakeup_policy_idempotency_and_personal_decomposition() {
+    struct SingleGrant(AuthorityReference);
+    impl ProjectAuthorityDirectory for SingleGrant {
+        fn admits(&self, reference: &AuthorityReference) -> bool {
+            reference == &self.0
+        }
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "licoup-project-vnode-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&base).expect("tempdir");
+    let _guard = TempDirGuard(base.clone());
+    let data_home = base.join("lico-home");
+    let unbound_root = data_home
+        .join("client-state")
+        .join("project-plan")
+        .join("unbound-workspaces")
+        .join("io.meshrix.entry")
+        .join("meshrix-org-a-lico");
+    let bound_root = base.join("bound-repo");
+    let other_root = base.join("other-repo");
+    std::fs::create_dir_all(&bound_root).expect("bound repo");
+    std::fs::create_dir_all(&other_root).expect("other repo");
+
+    let store = ProjectIdentityStore::open(&data_home).expect("open store");
+    let org_a_auth =
+        AuthorityReference::declare(AuthorityKind::Grant, "extension:io.meshrix.entry:org:org-a")
+            .unwrap();
+    let org_b_auth =
+        AuthorityReference::declare(AuthorityKind::Grant, "extension:io.meshrix.entry:org:org-b")
+            .unwrap();
+
+    let base_req = VirtualNodeUpsertRequest {
+        project_id: ProjectId::declare("meshrix-org-a-lico").unwrap(),
+        display_name: "Lico Org A".to_owned(),
+        authorized_root: AuthorizedRoot::declare(unbound_root.to_string_lossy().into_owned())
+            .unwrap(),
+        rebind_authorized_root: false,
+        workspace_id: WorkspaceId::declare("workspace:default").unwrap(),
+        plan_id: PlanId::declare("plan-101").unwrap(),
+        authority: org_a_auth.clone(),
+        expected_revision: None,
+        source: SourceIdentity {
+            source_id: SourceId::declare("meshrix-plan-101").unwrap(),
+            source_kind: SourceKind::declare(ORGANIZATIONAL_VIRTUAL_NODE_SOURCE_KIND).unwrap(),
+            locator: SourceLocator::declare("https://mcp.meshrix.io/mcp#plan=101&node=42").unwrap(),
+        },
+        work_item: PlanWorkItem {
+            work_item_id: WorkItemId::declare("org-task-42").unwrap(),
+            outcome: "Deliver decoupled virtual node bridge".to_owned(),
+            acceptance: vec!["cargo test passes".to_owned()],
+            inputs: Vec::new(),
+            roles: Vec::new(),
+            source_anchor: "node:42".to_owned(),
+        },
+        wakeup_policy: VirtualNodeWakeupPolicy::NotifyOnly,
+    };
+
+    // 1. notify_only validates without persisting project or slice.
+    let notify_out = store
+        .upsert_virtual_node(&SingleGrant(org_a_auth.clone()), &base_req)
+        .expect("notify_only succeeds");
+    assert!(!notify_out.projected);
+    assert!(!notify_out.applied);
+    assert!(store.read(&base_req.project_id).unwrap().is_none());
+
+    // 2. project_and_confirm registers project and imports slice at revision 1.
+    let mut confirm_req = base_req.clone();
+    confirm_req.wakeup_policy = VirtualNodeWakeupPolicy::ProjectAndConfirm;
+    let projected = store
+        .upsert_virtual_node(&SingleGrant(org_a_auth.clone()), &confirm_req)
+        .expect("project_and_confirm succeeds");
+    assert!(projected.projected);
+    assert!(projected.applied);
+    assert_eq!(projected.revision, 1);
+
+    // 3. Idempotent replay changes nothing and keeps revision 1.
+    let replay = store
+        .upsert_virtual_node(&SingleGrant(org_a_auth.clone()), &confirm_req)
+        .expect("idempotent replay");
+    assert!(!replay.applied);
+    assert!(replay.replayed);
+    assert_eq!(replay.revision, 1);
+
+    // 4. Stale expected_revision with changed digest conflicts cleanly AND never mutates authorized_root.
+    let mut stale_req = confirm_req.clone();
+    stale_req.expected_revision = Some(0);
+    stale_req.authorized_root =
+        AuthorizedRoot::declare(bound_root.to_string_lossy().into_owned()).unwrap();
+    stale_req.rebind_authorized_root = true;
+    stale_req.work_item.outcome = "Updated outcome".to_owned();
+    let stale_err = store
+        .upsert_virtual_node(&SingleGrant(org_a_auth.clone()), &stale_req)
+        .expect_err("stale revision must conflict");
+    assert_eq!(stale_err.code(), IMPORT_STALE_APPLY);
+    assert_eq!(
+        store
+            .read(&confirm_req.project_id)
+            .unwrap()
+            .unwrap()
+            .authorized_root
+            .as_str(),
+        unbound_root.to_string_lossy(),
+        "rejected stale apply must never mutate authorized_root"
+    );
+
+    // 5. Cross-org authority cannot hijack org-a's project.
+    let mut cross_org_req = confirm_req.clone();
+    cross_org_req.authority = org_b_auth.clone();
+    let cross_err = store
+        .upsert_virtual_node(&SingleGrant(org_b_auth), &cross_org_req)
+        .expect_err("cross-org hijack must fail");
+    assert_eq!(cross_err.code(), "project_authority_unauthorized");
+
+    // 6. Rebind authorized_root from unbound-workspaces staging to real workspace succeeds,
+    //    and a subsequent attempt to overwrite an already-bound real workspace is ignored.
+    let mut bind_req = confirm_req.clone();
+    bind_req.authorized_root =
+        AuthorizedRoot::declare(bound_root.to_string_lossy().into_owned()).unwrap();
+    bind_req.rebind_authorized_root = true;
+    store
+        .upsert_virtual_node(&SingleGrant(org_a_auth.clone()), &bind_req)
+        .expect("rebind root");
+    assert_eq!(
+        store
+            .read(&bind_req.project_id)
+            .unwrap()
+            .unwrap()
+            .authorized_root
+            .as_str(),
+        bound_root.to_string_lossy()
+    );
+
+    let mut overwrite_attempt = bind_req.clone();
+    overwrite_attempt.authorized_root =
+        AuthorizedRoot::declare(other_root.to_string_lossy().into_owned()).unwrap();
+    overwrite_attempt.rebind_authorized_root = true;
+    store
+        .upsert_virtual_node(&SingleGrant(org_a_auth.clone()), &overwrite_attempt)
+        .expect("replay against bound root");
+    assert_eq!(
+        store
+            .read(&bind_req.project_id)
+            .unwrap()
+            .unwrap()
+            .authorized_root
+            .as_str(),
+        bound_root.to_string_lossy(),
+        "already-bound real workspace root must not be silently overwritten"
+    );
+
+    // 7. A second upstream cloud plan targeting the same (org, repo) projectId succeeds cleanly.
+    let mut second_plan_req = bind_req.clone();
+    second_plan_req.plan_id = PlanId::declare("plan-202").unwrap();
+    second_plan_req.source = SourceIdentity {
+        source_id: SourceId::declare("meshrix-plan-202").unwrap(),
+        source_kind: SourceKind::declare(ORGANIZATIONAL_VIRTUAL_NODE_SOURCE_KIND).unwrap(),
+        locator: SourceLocator::declare("https://mcp.meshrix.io/mcp#plan=202&node=99").unwrap(),
+    };
+    second_plan_req.work_item = PlanWorkItem {
+        work_item_id: WorkItemId::declare("org-task-99").unwrap(),
+        outcome: "Second cloud plan targeting same repo".to_owned(),
+        acceptance: vec!["passes".to_owned()],
+        inputs: Vec::new(),
+        roles: Vec::new(),
+        source_anchor: "node:99".to_owned(),
+    };
+    let second_out = store
+        .upsert_virtual_node(&SingleGrant(org_a_auth.clone()), &second_plan_req)
+        .expect("second cloud plan on same projectId must succeed");
+    assert!(second_out.applied);
+    assert_eq!(second_out.plan_id.as_str(), "plan-202");
+    assert_eq!(store.import_slices(&bind_req.project_id).unwrap().len(), 2);
+
+    // 8. A real repo path elsewhere on disk whose path happens to contain
+    //    `/unbound-workspaces/` MUST NOT be treated as a host staging root or rebound.
+    let decoy_repo = base
+        .join("decoy")
+        .join("unbound-workspaces")
+        .join("real-repo");
+    std::fs::create_dir_all(&decoy_repo).expect("decoy repo");
+    let mut decoy_req = bind_req.clone();
+    decoy_req.project_id = ProjectId::declare("meshrix-org-a-decoy").unwrap();
+    decoy_req.plan_id = PlanId::declare("plan-decoy").unwrap();
+    decoy_req.authorized_root =
+        AuthorizedRoot::declare(decoy_repo.to_string_lossy().into_owned()).unwrap();
+    decoy_req.rebind_authorized_root = false;
+    store
+        .upsert_virtual_node(&SingleGrant(org_a_auth.clone()), &decoy_req)
+        .expect("register decoy repo");
+    let mut decoy_rebind = decoy_req.clone();
+    decoy_rebind.authorized_root =
+        AuthorizedRoot::declare(other_root.to_string_lossy().into_owned()).unwrap();
+    decoy_rebind.rebind_authorized_root = true;
+    store
+        .upsert_virtual_node(&SingleGrant(org_a_auth), &decoy_rebind)
+        .expect("rebind attempt on decoy repo");
+    assert_eq!(
+        store
+            .read(&decoy_req.project_id)
+            .unwrap()
+            .unwrap()
+            .authorized_root
+            .as_str(),
+        decoy_repo.to_string_lossy(),
+        "real repo outside <state_root>/project-plan/unbound-workspaces must never be auto-rebound"
+    );
+
+    let decomposed = store
+        .decompose_virtual_node(
+            &bind_req.project_id,
+            &WorkItemId::declare("org-task-42").unwrap(),
+            None,
+            &[
+                PersonalSubTaskSpec {
+                    work_item_id: WorkItemId::declare("sub-1-schema").unwrap(),
+                    outcome: "Define schema".to_owned(),
+                    acceptance: vec!["Schema compiles".to_owned()],
+                    depends_on_subtasks: Vec::new(),
+                },
+                PersonalSubTaskSpec {
+                    work_item_id: WorkItemId::declare("sub-2-tests").unwrap(),
+                    outcome: "Verify tests".to_owned(),
+                    acceptance: vec!["Tests pass".to_owned()],
+                    depends_on_subtasks: vec![(
+                        WorkItemId::declare("sub-1-schema").unwrap(),
+                        ".lico-plan/sub-1.done".to_owned(),
+                    )],
+                },
+            ],
+        )
+        .expect("decompose virtual node");
+    assert!(decomposed.applied);
+
+    let readiness = store.work_readiness(&bind_req.project_id).unwrap();
+    assert!(readiness.is_ready(&WorkItemId::declare("sub-1-schema").unwrap()));
+    assert!(!readiness.is_ready(&WorkItemId::declare("sub-2-tests").unwrap()));
+    assert!(!readiness.is_ready(&WorkItemId::declare("org-task-42").unwrap()));
+}

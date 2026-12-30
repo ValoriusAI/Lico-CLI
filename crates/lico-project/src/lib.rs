@@ -72,6 +72,7 @@ mod identity;
 mod import;
 mod schedule;
 mod store;
+mod virtual_node;
 
 pub use activity::{NoWorkActivityDirectory, WorkActivity, WorkActivityDirectory};
 pub use authority::{NoAuthorityDirectory, ProjectAuthorityDirectory};
@@ -107,6 +108,11 @@ pub use schedule::{
 pub use store::{
     PROJECT_DEPENDENCY_COLUMNS, PROJECT_IDENTITY_COLUMNS, PROJECT_IMPORT_SOURCE_COLUMNS,
     PROJECT_PLAN_IMPORT_COLUMNS, PROJECT_STORE_SCHEMA_VERSION, ProjectIdentityStore,
+};
+pub use virtual_node::{
+    ORGANIZATIONAL_VIRTUAL_NODE_ROLE_ID, ORGANIZATIONAL_VIRTUAL_NODE_SOURCE_KIND,
+    PERSONAL_LOCAL_PLAN_SOURCE_KIND, PersonalSubTaskSpec, VirtualNodeUpsertOutcome,
+    VirtualNodeUpsertRequest, VirtualNodeWakeupPolicy,
 };
 
 #[cfg(test)]

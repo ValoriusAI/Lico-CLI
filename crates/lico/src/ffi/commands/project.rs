@@ -56,6 +56,8 @@ use lico_application::{
     ApplicationCommand, ApplicationFailure, CommandResolution, DependencyDeclarationRequest,
     ProjectCommand, ProjectRegistrationRequest,
 };
+use lico_foundation::platform::paths::portable_data_dir;
+use lico_project::{PersonalSubTaskSpec, ProjectId, ProjectIdentityStore, SourceId, WorkItemId};
 use serde_json::{Value, json};
 
 /// Stable identifier of the envelope this surface publishes.
@@ -141,6 +143,133 @@ pub(super) fn handle_project_dependency_blocked(command: AdmittedCommand) -> Res
         project_id: command.required_text("project-id").to_owned(),
         work_item_id: command.required_text("work-item-id").to_owned(),
     }))
+}
+
+/// Flat CLI query listing organizational virtual-node and personal decomposition slices on a project.
+pub(super) fn handle_project_virtual_node_list(command: AdmittedCommand) -> Result<CliExecution> {
+    let raw_project = command
+        .option_text("project-id")
+        .ok_or_else(|| handler_error("cli_argument_invalid", "provide_project_id"))?;
+    let root = portable_data_dir()?;
+    let store = match ProjectIdentityStore::open(&root) {
+        Ok(s) => s,
+        Err(err) => {
+            return Ok(CliExecution::Json(json!({
+                "schema": PROJECT_ENVELOPE_SCHEMA,
+                "family": "project",
+                "status": "failed",
+                "failure": { "code": err.code(), "stage": err.stage(), "retryable": true },
+            })));
+        }
+    };
+    let project_id = match ProjectId::declare(raw_project.to_owned()) {
+        Ok(id) => id,
+        Err(err) => {
+            return Ok(CliExecution::Json(json!({
+                "schema": PROJECT_ENVELOPE_SCHEMA,
+                "family": "project",
+                "status": "failed",
+                "failure": { "code": err.code(), "stage": err.stage(), "retryable": false },
+            })));
+        }
+    };
+    match store.import_slices(&project_id) {
+        Ok(slices) => {
+            let mut detailed = Vec::with_capacity(slices.len());
+            for slice in slices {
+                let items = store
+                    .import_work_items(&project_id, &slice.source_id)
+                    .unwrap_or_default();
+                detailed.push(json!({
+                    "sourceId": slice.source_id.as_str(),
+                    "sourceKind": slice.source_kind.as_str(),
+                    "locator": slice.source_locator.as_str(),
+                    "revision": slice.revision,
+                    "digest": slice.digest,
+                    "workItems": items,
+                }));
+            }
+            Ok(CliExecution::Json(json!({
+                "schema": PROJECT_ENVELOPE_SCHEMA,
+                "family": "project",
+                "status": "ok",
+                "projectId": project_id.as_str(),
+                "slices": detailed,
+            })))
+        }
+        Err(err) => Ok(CliExecution::Json(json!({
+            "schema": PROJECT_ENVELOPE_SCHEMA,
+            "family": "project",
+            "status": "failed",
+            "failure": { "code": err.code(), "stage": err.stage(), "retryable": false },
+        }))),
+    }
+}
+
+/// Flat CLI decomposition turning an admitted organizational virtual node into personal local sub-tasks.
+pub(super) fn handle_project_virtual_node_decompose(
+    command: AdmittedCommand,
+) -> Result<CliExecution> {
+    let raw_project = command
+        .option_text("project-id")
+        .ok_or_else(|| handler_error("cli_argument_invalid", "provide_project_id"))?;
+    let raw_virtual_node = command
+        .option_text("virtual-node")
+        .ok_or_else(|| handler_error("cli_argument_invalid", "provide_virtual_node"))?;
+    let raw_subtasks = command.option_texts("subtask");
+    if raw_subtasks.is_empty() {
+        return Err(handler_error("cli_argument_invalid", "provide_subtask").into());
+    }
+
+    let acceptance: Vec<String> = command.option_texts("accept").to_vec();
+    let mut specs = Vec::with_capacity(raw_subtasks.len());
+    for raw in raw_subtasks {
+        let Some((raw_id, raw_outcome)) = raw.split_once('=') else {
+            return Err(handler_error("cli_argument_invalid", "subtask_id_equals_outcome").into());
+        };
+        let work_item_id = WorkItemId::declare(raw_id.trim().to_owned())
+            .map_err(|_| handler_error("cli_argument_invalid", "provide_valid_subtask_id"))?;
+        let outcome = raw_outcome.trim();
+        if outcome.is_empty() {
+            return Err(handler_error("cli_argument_invalid", "provide_subtask_outcome").into());
+        }
+        specs.push(PersonalSubTaskSpec {
+            work_item_id,
+            outcome: outcome.to_owned(),
+            acceptance: acceptance.clone(),
+            depends_on_subtasks: Vec::new(),
+        });
+    }
+
+    let project_id = ProjectId::declare(raw_project.to_owned())
+        .map_err(|_| handler_error("cli_argument_invalid", "provide_project_id"))?;
+    let virtual_id = WorkItemId::declare(raw_virtual_node.to_owned())
+        .map_err(|_| handler_error("cli_argument_invalid", "provide_virtual_node"))?;
+    let personal_source = match command.option_text("source-id") {
+        Some(raw) => Some(
+            SourceId::declare(raw.to_owned())
+                .map_err(|_| handler_error("cli_argument_invalid", "provide_valid_source_id"))?,
+        ),
+        None => None,
+    };
+
+    let root = portable_data_dir()?;
+    let store = ProjectIdentityStore::open(&root)
+        .map_err(|_| handler_error("project_identity_store_unavailable", "retry"))?;
+    match store.decompose_virtual_node(&project_id, &virtual_id, personal_source, &specs) {
+        Ok(outcome) => Ok(CliExecution::Json(json!({
+            "schema": PROJECT_ENVELOPE_SCHEMA,
+            "family": "project",
+            "status": "ok",
+            "outcome": outcome,
+        }))),
+        Err(err) => Ok(CliExecution::Json(json!({
+            "schema": PROJECT_ENVELOPE_SCHEMA,
+            "family": "project",
+            "status": "failed",
+            "failure": { "code": err.code(), "stage": err.stage(), "retryable": false },
+        }))),
+    }
 }
 
 /// Run one project command through the shared facade and frame its resolution.

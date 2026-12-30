@@ -56,7 +56,7 @@ lico rpc call METHOD --stdin-json true < params.json
 记录归属、游标与观察契约由
 [本地执行过程查看](CONVERSATION-DOMAIN.zh-CN.md#13-本地执行过程查看) 定义。
 
-## 独立 MCP 进程
+## 独立 MCP 进程与远程 HTTP MCP
 
 本地[模型注册表](MODEL-REGISTRY.zh-CN.md)拥有公开模型目录刷新与标准身份，
 其命令不属于远程 MCP 操作。
@@ -67,6 +67,18 @@ lico rpc call METHOD --stdin-json true < params.json
 MCP 进程。开发时 `start` 与 `reload` 可通过 `--binary` 明确指定 MCP
 可执行文件。MCP 适配器收窄的远程能力面由其
 [协议文档](../protocols/subagent-mcp.zh-CN.md)拥有。
+
+针对远程 Streamable HTTP MCP 服务器，`lico mcp remote` 提供扁平 CLI 子命令
+（`register`、`list`、`status`、`remove`、`tools`、`call`、`stdio`），原生支持
+基于共享 `host.custody` 凭据检索的 `Authorization: Bearer` 与 OAuth 令牌刷新
+（`--token-stdin`、`--custody-namespace`、`--custody-ref`、`--token-env`）、命名预设
+（`--preset`）以及扁平参数选项（`--tool`、`--arg key=value`），避免智能体或调用方
+手写深层嵌套 JSON 信封或重复登录。
+
+针对组织虚拟节点本地计划拆解，`lico project virtual-node list --project-id <id> --json`
+与 `lico project virtual-node decompose --project-id <id> --virtual-node <work-item-id>
+--subtask <id=outcome> [--accept <criterion>] --json` 可查看并将 C14 扩展投影进
+`lico-project` 的组织虚拟节点拆解为个人本地子任务切片。
 
 ## 实现权威
 

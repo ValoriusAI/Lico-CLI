@@ -103,6 +103,7 @@ pub use catalog::{
     CapabilityCatalog, CatalogAdmission, CatalogCapability, CatalogDocument, CatalogEntry,
     CatalogEpoch, CatalogProfile, CatalogProfileStatus, CatalogSnapshot, SessionOwner,
 };
+pub use custody_broker::{HostCustodyBroker, decode_secret_b64, encode_secret_b64};
 pub use host::ExtensionHost;
 pub use host_bridge::{
     CollaborationRunsOutcome, HostAgentExecutor, HostBridgeActionOutcome,
