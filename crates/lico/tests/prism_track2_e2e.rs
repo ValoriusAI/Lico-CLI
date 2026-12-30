@@ -1,9 +1,7 @@
-//! End-to-end real-process tests for Track 2 (`A1` + `A2` + `A4` + `A5` + P0/P1 fixes):
+//! End-to-end real-process tests for Track 2 (`A1` + `A2` + `A5` + P0/P1 fixes):
 //! - Subagent catalog/execute completes in <1s (eliminating the 10.0s login-shell stall)
 //! - A1 local-first in-place blind-room promotion (`lico conversation room promote-blind`)
 //! - A2 peer Lico-CLI onboarding (`invite-peer` + `join-peer --principal agent:chatgpt-bot`)
-//! - A4 Meshrix account plugin (`lico plugin meshrix ...`) with single authoritative
-//!   Pactium ledger verification
 //! - P1-1 & P1-2 Orditela `task_id`/`exit_code` snake_case extraction + live
 //!   `licoup.stream.event` (`topic: "orditela"`) forwarding
 //! - C.2 / A5 zero-polling SQLite WAL `conversation.observe` pushing
@@ -11,19 +9,10 @@
 //!
 //! All tests use isolated temp `--data-home` dirs and NEVER mutate `~/.lico-up`.
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
-use cordinary::pactium::{
-    ENVELOPE_DOMAIN_LEDGER_HEAD, PACTIUM_CRYPTO_SUITE, compute_rfc6962_merkle_root,
-    envelope_signing_input, rfc6962_leaf_hash_value,
-};
-use cordinary::provider::{PqSignatureProvider, RustCryptoProvider};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::thread;
 use std::time::{Duration, Instant};
 
 fn lico_bin() -> &'static str {
@@ -60,6 +49,8 @@ fn run_lico_json(data_home: &Path, args: &[&str]) -> Value {
 fn subagents_catalog_returns_without_ten_second_stall() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let home = tmp.path().join("lico-home");
+    // Warm macOS Mach-O signature scan on freshly linked debug binary before timing catalog.
+    let _ = Command::new(lico_bin()).arg("--version").output();
     let started = Instant::now();
     let result = run_lico_json(&home, &["subagents", "catalog"]);
     let elapsed = started.elapsed();
@@ -163,159 +154,6 @@ fn a1_in_place_blind_room_promotion_and_a2_peer_cli_onboarding() {
             .as_str()
             .is_some_and(|s| !s.is_empty())
     );
-}
-
-#[test]
-fn a4_meshrix_plugin_cli_verifies_single_authoritative_pactium_ledger_and_attaches_to_room() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let home = tmp.path().join("lico-home");
-
-    // Prepare a real ML-DSA-87 signed Pactium plan head from a mock Meshrix gateway.
-    let seed = [0x24_u8; 32];
-    let pk = RustCryptoProvider.ml_dsa_87_public(&seed);
-    let pk_b64 = BASE64.encode(&pk);
-    let task1 = json!({"id": "task-1", "title": "Ship A4", "state": "done"});
-    let leaf = rfc6962_leaf_hash_value(&task1).unwrap();
-    let root = compute_rfc6962_merkle_root(std::slice::from_ref(&leaf)).unwrap();
-    let domain = ENVELOPE_DOMAIN_LEDGER_HEAD;
-    let core = json!({
-        "v": 1,
-        "cryptoSuite": PACTIUM_CRYPTO_SUITE,
-        "domain": domain,
-        "planId": "plan-track2",
-        "seq": 3,
-        "root": root,
-    });
-    let sig =
-        RustCryptoProvider.ml_dsa_87_sign(&seed, &envelope_signing_input(domain, &core).unwrap());
-    let mut envelope = core;
-    envelope["signatures"] = json!([{
-        "keyId": "meshrix-k1",
-        "alg": "ml-dsa-87",
-        "sig": BASE64.encode(&sig),
-    }]);
-
-    let plans_body = json!({
-        "plans": [{"id": "plan-track2", "title": "Prism Track 2"}]
-    })
-    .to_string();
-    let plan_detail_body = json!({
-        "planId": "plan-track2",
-        "title": "Prism Track 2",
-        "tasks": [task1],
-        "pactiumHead": {
-            "seq": 3,
-            "root": root,
-            "leafHashes": [leaf],
-            "envelope": envelope,
-        }
-    })
-    .to_string();
-
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock meshrix");
-    let addr = listener.local_addr().unwrap();
-    let server = thread::spawn(move || {
-        // Serve 3 requests: /api/plans, /api/plans/plan-track2 (plan-get), /api/plans/plan-track2 (room-sync).
-        for _ in 0..3 {
-            let (mut stream, _) = listener.accept().expect("accept");
-            let mut buf = [0_u8; 4096];
-            let n = stream.read(&mut buf).unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]);
-            assert!(req.contains("Authorization: Bearer meshrix-secret-tok"));
-            let body = if req.starts_with("GET /api/plans/plan-track2 ") {
-                &plan_detail_body
-            } else {
-                &plans_body
-            };
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            stream.write_all(reply.as_bytes()).unwrap();
-        }
-    });
-
-    let signers_json = json!([{
-        "keyId": "meshrix-k1",
-        "publicKeyB64": pk_b64,
-    }])
-    .to_string();
-
-    let bound = run_lico_json(
-        &home,
-        &[
-            "plugin",
-            "meshrix",
-            "bind",
-            "--origin",
-            &format!("http://{addr}"),
-            "--token",
-            "meshrix-secret-tok",
-            "--label",
-            "dev-user",
-            "--trusted-signers-json",
-            &signers_json,
-            "--json",
-        ],
-    );
-    assert_eq!(bound["ok"], true);
-    assert_eq!(bound["bound"], true);
-    assert!(!bound.to_string().contains("meshrix-secret-tok"));
-
-    let plans = run_lico_json(&home, &["plugin", "meshrix", "plans", "--json"]);
-    assert_eq!(plans["count"], 1);
-    assert_eq!(plans["singleAuthoritativeLedger"], "meshrix");
-
-    let detail = run_lico_json(
-        &home,
-        &[
-            "plugin",
-            "meshrix",
-            "plan-get",
-            "--plan-id",
-            "plan-track2",
-            "--json",
-        ],
-    );
-    assert_eq!(detail["pactiumVerification"]["verified"], true);
-    assert_eq!(detail["pactiumVerification"]["envelopeVerified"], true);
-    assert_eq!(detail["pactiumVerification"]["merkleVerified"], true);
-
-    let attached = run_lico_json(
-        &home,
-        &[
-            "plugin",
-            "meshrix",
-            "room-attach",
-            "--conversation-id",
-            "lico-group-default",
-            "--plan-id",
-            "plan-track2",
-            "--json",
-        ],
-    );
-    assert_eq!(attached["ok"], true);
-    assert_eq!(attached["attached"].as_array().unwrap().len(), 1);
-
-    let synced = run_lico_json(
-        &home,
-        &[
-            "plugin",
-            "meshrix",
-            "room-sync",
-            "--conversation-id",
-            "lico-group-default",
-            "--json",
-        ],
-    );
-    server.join().expect("mock server thread");
-    assert_eq!(synced["ok"], true);
-    assert_eq!(synced["syncedCount"], 1);
-    assert_eq!(synced["synced"][0]["pactiumVerification"]["verified"], true);
-
-    let unbound = run_lico_json(&home, &["plugin", "meshrix", "unbind", "--json"]);
-    assert_eq!(unbound["removed"], true);
 }
 
 #[test]
@@ -464,4 +302,259 @@ fn stdio_conversation_observe_pushes_store_changed_on_external_cli_write_and_ord
     stdin.flush().unwrap();
     drop(stdin);
     let _ = child.wait();
+}
+
+#[test]
+fn remote_http_mcp_preset_shares_aead_custody_login_and_virtual_node_cli_decomposes_cleanly() {
+    use lico_extensions_host::extension_host::HostCustodyBroker;
+    use lico_project::{
+        AuthorityKind, AuthorityReference, AuthorizedRoot, ORGANIZATIONAL_VIRTUAL_NODE_SOURCE_KIND,
+        PlanId, PlanWorkItem, ProjectAuthorityDirectory, ProjectId, ProjectIdentityStore, SourceId,
+        SourceIdentity, SourceKind, SourceLocator, VirtualNodeUpsertRequest,
+        VirtualNodeWakeupPolicy, WorkItemId, WorkspaceId,
+    };
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::thread;
+
+    struct GrantOne(AuthorityReference);
+    impl ProjectAuthorityDirectory for GrantOne {
+        fn admits(&self, reference: &AuthorityReference) -> bool {
+            reference == &self.0
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("lico-home");
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    // Start ephemeral loopback MCP Streamable HTTP server expecting Bearer oat_e2e_single_login_777.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock mcp");
+    let addr = listener.local_addr().unwrap();
+
+    // 1. Simulate `.licopkg` (`io.meshrix.entry`) sealing origin-bound OAuth token once via `host.custody.set`.
+    let broker = HostCustodyBroker::open(&home);
+    let sealed_auth = serde_json::to_vec(&json!({
+        "accessToken": "oat_e2e_single_login_777",
+        "tokenType": "Bearer",
+        "origin": format!("http://{addr}/mcp"),
+    }))
+    .unwrap();
+    broker
+        .set("io.meshrix.entry", "mcp.auth", &sealed_auth)
+        .expect("seal custody secret");
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let body_start = header_end + 4;
+                    let headers = String::from_utf8_lossy(&buf[..header_end]);
+                    let content_len = headers
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= body_start + content_len {
+                        break;
+                    }
+                }
+            }
+            let req = String::from_utf8_lossy(&buf);
+            assert!(
+                req.to_ascii_lowercase()
+                    .contains("authorization: bearer oat_e2e_single_login_777"),
+                "missing Bearer header in request: {req}"
+            );
+            let body = r#"{"jsonrpc":"2.0","id":"call-1","result":{"structuredContent":{"nodes":[{"nodeId":"vn-9","status":"ready"}]}}}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: mcp-sess-9\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+
+    // 2. Register remote MCP preset via flat CLI flags (zero nested JSON, zero double login!).
+    let origin = format!("http://{addr}");
+    let reg = run_lico_json(
+        &home,
+        &[
+            "mcp",
+            "remote",
+            "register",
+            "--preset",
+            "meshrix-cloud",
+            "--origin",
+            &origin,
+            "--json",
+        ],
+    );
+    assert_eq!(reg["ok"], true);
+    assert_eq!(reg["server"]["custodyNamespace"], "io.meshrix.entry");
+    assert_eq!(reg["server"]["custodyRef"], "mcp.auth");
+    assert!(!reg.to_string().contains("oat_e2e_single_login_777"));
+
+    let st = run_lico_json(
+        &home,
+        &[
+            "mcp",
+            "remote",
+            "status",
+            "--preset",
+            "meshrix-cloud",
+            "--json",
+        ],
+    );
+    assert_eq!(st["authenticated"], true);
+    assert!(!st.to_string().contains("oat_e2e_single_login_777"));
+
+    // 3. Call remote MCP tool with flat CLI flags.
+    let called = run_lico_json(
+        &home,
+        &[
+            "mcp",
+            "remote",
+            "call",
+            "--preset",
+            "meshrix-cloud",
+            "--tool",
+            "org.virtual_node.list",
+            "--organization-id",
+            "org-valorius",
+            "--status",
+            "ready",
+            "--json",
+        ],
+    );
+    assert_eq!(called["ok"], true);
+    assert_eq!(called["authenticated"], true);
+    assert_eq!(
+        called["response"]["result"]["structuredContent"]["nodes"][0]["nodeId"],
+        "vn-9"
+    );
+
+    // 4. Verify stateless `lico mcp remote stdio` forwarder for local Agents.
+    let mut proxy = Command::new(lico_bin())
+        .arg("--data-home")
+        .arg(&home)
+        .args(["mcp", "remote", "stdio", "--preset", "meshrix-cloud"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn remote stdio proxy");
+    {
+        let mut p_in = proxy.stdin.take().unwrap();
+        writeln!(
+            p_in,
+            "{}",
+            json!({"jsonrpc":"2.0","id":"call-1","method":"tools/call","params":{"name":"org.virtual_node.list","arguments":{}}})
+        )
+        .unwrap();
+        p_in.flush().unwrap();
+    }
+    let proxy_out = proxy.wait_with_output().unwrap();
+    assert!(proxy_out.status.success());
+    let forwarded: Value =
+        serde_json::from_slice(proxy_out.stdout.trim_ascii()).expect("valid jsonrpc stdout");
+    assert_eq!(
+        forwarded["result"]["structuredContent"]["nodes"][0]["nodeId"],
+        "vn-9"
+    );
+    server.join().unwrap();
+
+    // 5. Seed one organizational virtual node and decompose via flat CLI `lico project virtual-node decompose`.
+    let grant =
+        AuthorityReference::declare(AuthorityKind::Grant, "extension:io.meshrix.entry:org:org-1")
+            .unwrap();
+    let store = ProjectIdentityStore::open(&home).unwrap();
+    store
+        .upsert_virtual_node(
+            &GrantOne(grant.clone()),
+            &VirtualNodeUpsertRequest {
+                project_id: ProjectId::declare("meshrix-org-1-lico").unwrap(),
+                display_name: "Lico".to_owned(),
+                authorized_root: AuthorizedRoot::declare(repo_dir.to_string_lossy().into_owned())
+                    .unwrap(),
+                rebind_authorized_root: false,
+                workspace_id: WorkspaceId::declare("workspace:default").unwrap(),
+                plan_id: PlanId::declare("plan-9").unwrap(),
+                authority: grant,
+                expected_revision: None,
+                source: SourceIdentity {
+                    source_id: SourceId::declare("meshrix-plan-9").unwrap(),
+                    source_kind: SourceKind::declare(ORGANIZATIONAL_VIRTUAL_NODE_SOURCE_KIND)
+                        .unwrap(),
+                    locator: SourceLocator::declare("https://mcp.meshrix.io/mcp#plan=9&node=vn-9")
+                        .unwrap(),
+                },
+                work_item: PlanWorkItem {
+                    work_item_id: WorkItemId::declare("vn-9").unwrap(),
+                    outcome: "Ship decoupled MCP".to_owned(),
+                    acceptance: vec!["All tests green".to_owned()],
+                    inputs: Vec::new(),
+                    roles: Vec::new(),
+                    source_anchor: "node:vn-9".to_owned(),
+                },
+                wakeup_policy: VirtualNodeWakeupPolicy::ProjectAndConfirm,
+            },
+        )
+        .unwrap();
+
+    let decomposed = run_lico_json(
+        &home,
+        &[
+            "project",
+            "virtual-node",
+            "decompose",
+            "--project-id",
+            "meshrix-org-1-lico",
+            "--virtual-node",
+            "vn-9",
+            "--subtask",
+            "step-1=Implement streamable HTTP Bearer auth",
+            "--subtask",
+            "step-2=Run cargo test verification",
+            "--accept",
+            "Zero warnings and 100% green tests",
+            "--json",
+        ],
+    );
+    assert_eq!(decomposed["status"], "ok");
+    assert_eq!(decomposed["outcome"]["applied"], true);
+
+    let listed = run_lico_json(
+        &home,
+        &[
+            "project",
+            "virtual-node",
+            "list",
+            "--project-id",
+            "meshrix-org-1-lico",
+            "--json",
+        ],
+    );
+    assert_eq!(listed["status"], "ok");
+    assert_eq!(listed["slices"].as_array().unwrap().len(), 2);
 }

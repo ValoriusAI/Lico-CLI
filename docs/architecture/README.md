@@ -9,7 +9,7 @@
 This repository owns the Lico CLI workspace: the Rust crates behind
 `lico`, plus their schemas, SDK and
 components. The Flutter desktop client and the product-level guides live in the
-[Lico](https://github.com/LicoLand/Lico) monorepo; this page indexes only the architecture documentation kept in
+[Lico](https://github.com/ValoriusAI/Lico) monorepo; this page indexes only the architecture documentation kept in
 this tree.
 
 ## Architecture document index

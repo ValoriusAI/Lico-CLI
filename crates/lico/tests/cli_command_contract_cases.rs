@@ -26,7 +26,7 @@ const MAX_CLI_ARGUMENT_BYTES: usize = 2 * 1024 * 1024;
 // re-derived from `build_command_table` whenever a route lands. The
 // cross-device entry's five routes and the project family's routes are part of
 // the registry and were missing from this authority before them.
-const AUTHORITATIVE_ROUTE_COUNT: usize = 226;
+const AUTHORITATIVE_ROUTE_COUNT: usize = 240;
 /// The  catalog also carries the three process-mode lanes the binary
 /// serves before command admission (, ,
 /// ).
@@ -2493,6 +2493,90 @@ fn route_authorities() -> Vec<RouteAuthority> {
     );
     add_authority_routes(
         &mut routes,
+        "mcp.rs",
+        "handle_remote_register",
+        &["mcp remote register"],
+        Options,
+    );
+    add_authority_routes(
+        &mut routes,
+        "mcp.rs",
+        "handle_remote_list",
+        &["mcp remote list"],
+        Options,
+    );
+    add_authority_routes(
+        &mut routes,
+        "mcp.rs",
+        "handle_remote_status",
+        &["mcp remote status"],
+        Options,
+    );
+    add_authority_routes(
+        &mut routes,
+        "mcp.rs",
+        "handle_remote_remove",
+        &["mcp remote remove"],
+        Options,
+    );
+    add_authority_routes(
+        &mut routes,
+        "mcp.rs",
+        "handle_remote_tools",
+        &["mcp remote tools"],
+        Options,
+    );
+    add_authority_routes(
+        &mut routes,
+        "mcp.rs",
+        "handle_remote_call",
+        &["mcp remote call"],
+        Options,
+    );
+    add_authority_routes(
+        &mut routes,
+        "mcp.rs",
+        "handle_remote_stdio",
+        &["mcp remote stdio"],
+        Options,
+    );
+    add_authority_routes(
+        &mut routes,
+        "room_blind.rs",
+        "handle_room_promote_blind",
+        &["conversation room promote-blind"],
+        Options,
+    );
+    add_authority_routes(
+        &mut routes,
+        "room_blind.rs",
+        "handle_room_blind_binding",
+        &["conversation room blind-binding"],
+        Options,
+    );
+    add_authority_routes(
+        &mut routes,
+        "room_blind.rs",
+        "handle_room_sync_blind",
+        &["conversation room sync-blind"],
+        Options,
+    );
+    add_authority_routes(
+        &mut routes,
+        "room_blind.rs",
+        "handle_room_invite_peer",
+        &["conversation room invite-peer"],
+        Options,
+    );
+    add_authority_routes(
+        &mut routes,
+        "room_blind.rs",
+        "handle_room_join_peer",
+        &["conversation room join-peer"],
+        Options,
+    );
+    add_authority_routes(
+        &mut routes,
         "devices.rs",
         "handle_status",
         &["devices status"],
@@ -3094,6 +3178,20 @@ fn route_authorities() -> Vec<RouteAuthority> {
         &["project dependency blocked"],
         Exact,
     );
+    add_authority_routes(
+        &mut routes,
+        "project.rs",
+        "handle_project_virtual_node_list",
+        &["project virtual-node list"],
+        Options,
+    );
+    add_authority_routes(
+        &mut routes,
+        "project.rs",
+        "handle_project_virtual_node_decompose",
+        &["project virtual-node decompose"],
+        Options,
+    );
     // The cross-device entry's own routes are part of the published registry, so
     // the authority is incomplete without them: the projection comparison below
     // is between this list and the live table, not a subset of it.
@@ -3484,6 +3582,142 @@ fn options_for_route(path: &str) -> Vec<OptionAuthority> {
             },
         ],
         "mcp http preview" | "mcp http execute" => &[value_option("stdin-json", Json, true)],
+        "mcp remote register" => &[
+            value_option("preset", Text, false),
+            value_option("server", Text, false),
+            value_option("url", Text, false),
+            value_option("origin", Text, false),
+            value_option("custody-namespace", Text, false),
+            value_option("custody-ref", Text, false),
+            value_option("token-env", Text, false),
+            boolean_option("token-stdin"),
+            boolean_option("json"),
+        ],
+        "mcp remote list" => &[boolean_option("json")],
+        "mcp remote status" => &[
+            value_option("preset", Text, false),
+            value_option("server", Text, false),
+            value_option("origin", Text, false),
+            boolean_option("json"),
+        ],
+        "mcp remote remove" => &[
+            value_option("preset", Text, false),
+            value_option("server", Text, false),
+            boolean_option("json"),
+        ],
+        "mcp remote tools" => &[
+            value_option("preset", Text, false),
+            value_option("server", Text, false),
+            value_option("origin", Text, false),
+            boolean_option("initialize"),
+            boolean_option("json"),
+        ],
+        "mcp remote call" => &[
+            value_option("preset", Text, false),
+            value_option("server", Text, false),
+            value_option("origin", Text, false),
+            value_option("tool", Text, false),
+            OptionAuthority {
+                name: "arg",
+                arity: OptionArity::Value,
+                repeatable: true,
+                value_kind: Text,
+                required: false,
+            },
+            value_option("organization-id", Text, false),
+            value_option("plan-id", Text, false),
+            value_option("node-id", Text, false),
+            value_option("status", Text, false),
+            value_option("summary", Text, false),
+            value_option("title", Text, false),
+            value_option("commit-sha", Text, false),
+            value_option("candidate-ref", Text, false),
+            value_option("claim-token", Text, false),
+            value_option("local-plan-id", Text, false),
+            value_option("error-code", Text, false),
+            boolean_option("initialize"),
+            boolean_option("json"),
+        ],
+        "mcp remote stdio" => &[
+            value_option("preset", Text, false),
+            value_option("server", Text, false),
+            value_option("origin", Text, false),
+        ],
+        "conversation room promote-blind" => &[
+            value_option("conversation-id", Text, false),
+            value_option("station", Text, false),
+            value_option("station-url", Text, false),
+            value_option("bearer-token", Text, false),
+            value_option("ca-cert-path", Text, false),
+            boolean_option("offline"),
+            boolean_option("allow-insecure-loopback"),
+            value_option("stdin-json", Json, false),
+            boolean_option("json"),
+        ],
+        "conversation room blind-binding" => &[
+            value_option("conversation-id", Text, false),
+            value_option("stdin-json", Json, false),
+            boolean_option("json"),
+        ],
+        "conversation room sync-blind" => &[
+            value_option("conversation-id", Text, false),
+            value_option("station", Text, false),
+            value_option("bearer-token", Text, false),
+            value_option("ca-cert-path", Text, false),
+            value_option("limit", Text, false),
+            boolean_option("allow-insecure-loopback"),
+            value_option("stdin-json", Json, false),
+            boolean_option("json"),
+        ],
+        "conversation room invite-peer" => &[
+            value_option("conversation-id", Text, false),
+            value_option("station", Text, false),
+            value_option("station-invitation", Text, false),
+            value_option("principal", Text, false),
+            value_option("recipient-json", Text, false),
+            value_option("mode", Text, false),
+            value_option("ca-cert-path", Text, false),
+            boolean_option("include-history"),
+            boolean_option("offline"),
+            boolean_option("allow-insecure-loopback"),
+            value_option("stdin-json", Json, false),
+            boolean_option("json"),
+        ],
+        "conversation room join-peer" => &[
+            value_option("invite", Text, false),
+            value_option("principal", Text, false),
+            value_option("display-name", Text, false),
+            value_option("title", Text, false),
+            boolean_option("offline"),
+            boolean_option("online"),
+            boolean_option("allow-insecure-loopback"),
+            value_option("stdin-json", Json, false),
+            boolean_option("json"),
+        ],
+        "project virtual-node list" => &[
+            value_option("project-id", Text, false),
+            boolean_option("json"),
+        ],
+        "project virtual-node decompose" => &[
+            value_option("project-id", Text, false),
+            value_option("virtual-node", Text, false),
+            value_option("source-id", Text, false),
+            OptionAuthority {
+                name: "subtask",
+                arity: OptionArity::Value,
+                repeatable: true,
+                value_kind: Text,
+                required: false,
+            },
+            OptionAuthority {
+                name: "accept",
+                arity: OptionArity::Value,
+                repeatable: true,
+                value_kind: Text,
+                required: false,
+            },
+            boolean_option("json"),
+        ],
         "self-update" => &[
             boolean_option("check"),
             boolean_option("force"),

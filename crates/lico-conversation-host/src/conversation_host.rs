@@ -722,7 +722,6 @@ pub fn serve_host() -> Result<()> {
         }
         Err(error) => return Err(error).context("conversation host listener failed"),
     };
-    write_host_generation()?;
     let root = lico_foundation::platform::paths::portable_data_dir()?;
     let _prism_hook = match super::prism_hook::PrismHookServer::bind(&root) {
         Ok(server) => Some(server),
@@ -746,6 +745,7 @@ pub fn serve_host() -> Result<()> {
             eprintln!("Conversation storage unavailable; serving independent operations.");
         })
         .ok();
+    write_host_generation()?;
     serve_listener(listener, conversation, None, Some(root), true)
 }
 

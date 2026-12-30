@@ -1068,9 +1068,6 @@ impl ConversationService {
             a if a.starts_with("conversation.room.blind.") => {
                 super::orditela_blind_room::execute_room_blind(&self.store, a, object)
             }
-            a if a.starts_with("conversation.room.meshrix.") => {
-                super::orditela_blind_room::execute_room_meshrix(&self.store, a, object)
-            }
             "apply-interpretation"
             | "correct-association"
             | "revise-agreement"
@@ -2694,8 +2691,7 @@ fn ensure_allowed_fields(action: &str, object: &serde_json::Map<String, Value>) 
         | "conversation.room.revoke_peer"
         | "conversation.room.join_peer" => return Ok(()),
         a if a.starts_with("conversation.room.orditela.")
-            || a.starts_with("conversation.room.blind.")
-            || a.starts_with("conversation.room.meshrix.") =>
+            || a.starts_with("conversation.room.blind.") =>
         {
             return Ok(());
         }

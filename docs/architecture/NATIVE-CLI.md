@@ -65,7 +65,7 @@ The local `agent.conversation.execution` stream inspects one exact dispatch.
 Its record ownership, cursor and observation contract is defined by
 [Local execution inspection](CONVERSATION-DOMAIN.md#13-local-execution-inspection).
 
-## Independent MCP process
+## Independent MCP process and remote HTTP MCP
 
 The local [model registry](MODEL-REGISTRY.md) owns public model-directory
 refresh and canonical identity. Its commands are not remote MCP operations.
@@ -77,6 +77,20 @@ refresh and canonical identity. Its commands are not remote MCP operations.
 Development `start` and `reload` accept `--binary` for an explicit MCP
 executable. The MCP adapter's narrower remote exposure is owned by its
 [protocol document](../protocols/subagent-mcp.md).
+
+For remote Streamable HTTP MCP servers, `lico mcp remote` provides flat CLI
+subcommands (`register`, `list`, `status`, `remove`, `tools`, `call`, `stdio`)
+with native `Authorization: Bearer` and OAuth token support backed by shared
+`host.custody` secret lookup (`--token-stdin`, `--custody-namespace`,
+`--custody-ref`, `--token-env`), named presets (`--preset`), and flat argument
+options (`--tool`, `--arg key=value`) so agents and callers never hand-craft
+nested JSON envelopes or duplicate logins.
+
+For organizational virtual-node plan decomposition, `lico project virtual-node
+list --project-id <id> --json` and `lico project virtual-node decompose
+--project-id <id> --virtual-node <work-item-id> --subtask <id=outcome>
+[--accept <criterion>] --json` inspect and decompose virtual nodes projected by
+C14 extensions into personal local sub-task slices in `lico-project`.
 
 ## Implementation owners
 

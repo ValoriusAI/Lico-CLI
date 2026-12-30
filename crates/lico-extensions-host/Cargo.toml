@@ -11,6 +11,7 @@ description = "Standalone L2 extension host, Option-2 strict Seatbelt sandbox ru
 lico-application.workspace = true
 lico-extension-contracts.workspace = true
 lico-foundation.workspace = true
+lico-project.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 chacha20poly1305.workspace = true
@@ -29,6 +30,8 @@ url.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 zip.workspace = true
+
+[dev-dependencies]
 tempfile.workspace = true
 
 [build-dependencies]

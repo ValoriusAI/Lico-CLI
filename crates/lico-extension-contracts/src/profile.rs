@@ -80,6 +80,8 @@ pub const METHOD_HOST_UI_PUBLISH: &str = "host.ui.publish";
 pub const METHOD_HOST_AGENT_EXECUTE: &str = "host.agent.execute";
 pub const METHOD_HOST_AGENT_CANCEL: &str = "host.agent.cancel";
 pub const METHOD_HOST_COLLABORATION_UPSERT: &str = "host.collaboration.upsert";
+pub const METHOD_HOST_PROJECT_UPSERT_VIRTUAL_NODE: &str = "host.project.upsertVirtualNode";
+pub const METHOD_HOST_PROJECT_UPSERT_VIRTUAL_NODE_SNAKE: &str = "host.project.upsert_virtual_node";
 pub const METHOD_HOST_NOTIFY_POST: &str = "host.notify.post";
 pub const METHOD_HOST_CUSTODY_GET: &str = "host.custody.get";
 pub const METHOD_HOST_CUSTODY_SET: &str = "host.custody.set";
@@ -94,10 +96,12 @@ pub const METHOD_HOST_PEER_REQUEST_HANDOFF: &str = "host.peer.requestHandoff";
 pub const CAPABILITY_HOST_UI_PUBLISH: &str = "licoup.host/ui.publish";
 pub const CAPABILITY_HOST_AGENT_EXECUTE: &str = "licoup.host/agent.execute";
 pub const CAPABILITY_HOST_COLLABORATION_WRITE: &str = "licoup.host/collaboration.write";
+pub const CAPABILITY_HOST_PROJECT_WRITE: &str = "licoup.host/project.write";
 pub const CAPABILITY_HOST_NOTIFY_POST: &str = "licoup.host/notify.post";
 pub const CAPABILITY_HOST_CUSTODY_ACCESS: &str = "licoup.host/custody.access";
 pub const CAPABILITY_HOST_PEER_HANDOFF: &str = "licoup.host/peer.handoff";
 pub const CAPABILITY_HOST_CARRIER_BACKGROUND: &str = "licoup.host/carrier.background";
+pub const CAPABILITY_HOST_NETWORK_OUTBOUND: &str = "licoup.host/network.outbound";
 
 /// Classify a host-bridge capability into its authorization risk tier.
 ///
@@ -107,7 +111,8 @@ pub const fn capability_risk_tier(capability: &str) -> CapabilityRiskTier {
     match capability.as_bytes() {
         b"licoup.host/ui.publish"
         | b"licoup.host/notify.post"
-        | b"licoup.host/collaboration.write" => CapabilityRiskTier::Low,
+        | b"licoup.host/collaboration.write"
+        | b"licoup.host/project.write" => CapabilityRiskTier::Low,
         _ => CapabilityRiskTier::High,
     }
 }

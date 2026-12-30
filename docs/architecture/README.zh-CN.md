@@ -8,7 +8,7 @@
 
 本仓库承载 Lico CLI 工作区：`lico`
 背后的 Rust crate 集合及其 schemas、SDK 与组件。Flutter 桌面客户端与产品级
-指南位于 [Lico](https://github.com/LicoLand/Lico) monorepo；本页只索引本仓库保留的架构文档。
+指南位于 [Lico](https://github.com/ValoriusAI/Lico) monorepo；本页只索引本仓库保留的架构文档。
 
 ## 架构文档索引
 

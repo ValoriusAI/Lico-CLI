@@ -4,7 +4,6 @@
 pub mod blind_rooms;
 pub mod devices;
 pub mod gateway_runtime;
-pub mod meshrix_plugin;
 pub mod telegram_channel_service;
 
 use anyhow::Result;

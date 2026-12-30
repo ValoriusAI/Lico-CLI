@@ -306,7 +306,7 @@ fn the_projection_cache_only_accelerates_never_changes_semantics() {
     );
     assert_eq!(first["page"], second["page"]);
     assert!(
-        cache_root.join("history-projections.json").is_file(),
+        cache_root.join("history-projections.sqlite3").is_file(),
         "the cache is written beneath the requested root"
     );
 

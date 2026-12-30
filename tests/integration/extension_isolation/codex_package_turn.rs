@@ -133,6 +133,7 @@ fn package_program() -> PathBuf {
     {
         candidates.push(directory.join(&binary_name));
     }
+    candidates.push(repository_root().join("target/debug").join(&binary_name));
     candidates.push(
         repository_root()
             .join("build/crates/lico/target/debug")

@@ -243,14 +243,6 @@ pub fn parse_stdio_rpc_request(
                 portable_data_dir: None,
             }
         }
-        m if m.starts_with("plugin.meshrix.") => {
-            let operation = m.strip_prefix("plugin.meshrix.").unwrap_or(m).to_string();
-            StdioRpcMethod::MeshrixPlugin {
-                operation,
-                params,
-                portable_data_dir: None,
-            }
-        }
         "conversation.observe" => StdioRpcMethod::ConversationObserve {
             params,
             portable_data_dir: None,

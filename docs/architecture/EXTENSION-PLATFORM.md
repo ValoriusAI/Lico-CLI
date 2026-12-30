@@ -61,6 +61,7 @@ indistinguishable from "this pack is broken".
 | `usage-metric` | C11 | the handshake, and at least one of `usage.publish` or `usage.query` | `usage.describe` | The kernel usage journal, or an optional source package |
 | `package-deployment` | C12 | none | none | Declarations and package facts; no call is made |
 | `declarative-ui` | C13 | none | none | A resource other profiles' packages contribute |
+| `host-bridge` | C14 | `extension.initialize`, `extension.ready`, `extension.shutdown` | `host.custody.*`, `host.peer.*`, `host.project.upsert_virtual_node`, `ui.action` | Bounded declarative `licoup.ui.page-resource.v1` pages and host-brokered custody / virtual-node plan projection |
 
 A profile decision is **local**. An extension that declares a profile this host
 does not publish keeps working — the declaration is preserved and never acted on.
@@ -275,7 +276,15 @@ belong to those host primitives.
 - There is no script field, no widget tree and no direct RPC handle. A downloaded
   package cannot put code into an already-shipped client, and a capability that
   genuinely needs a new primitive negotiates a core version instead of shipping
-  one.
+  one. External or organizational integrations render solely through these
+  declarative `.licopkg` (`C13`/`C14`) primitives with no hardcoded vendor
+  panels compiled into the client.
+- Under `C14` (`host-bridge`), a confined `.licopkg` extension may project an
+  upstream organizational task into `lico-project` via
+  `host.project.upsert_virtual_node` (`source_kind = "organizational-virtual-node"`)
+  subject to the user's configured wakeup policy (`notify_only`,
+  `project_and_confirm`, or `auto_dispatch`), after which the user or local Agent
+  decomposes it into personal local sub-tasks (`personal-local-plan`).
 - A contribution that needs a profile this host does not serve is not mounted.
   Every other contribution, and every other feature of the client, mounts exactly
   as before; a missing optional package cannot stop an unrelated page from

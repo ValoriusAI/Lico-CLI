@@ -4,7 +4,7 @@
 |:---|:---|:---|
 | **规范版本** | [English (Normative)](AGENT-ADAPTERS-ARCHITECTURE.md) | 智能体适配器架构英文规范 |
 | **架构主文档** | [docs/architecture/README.zh-CN.md](README.zh-CN.md) | 四层顶层客户端架构与总览 |
-| **适配器就绪清单** | [Lico `tools/agent-conversation-readiness.json`](https://github.com/LicoLand/Lico/blob/release/tools/agent-conversation-readiness.json) | 12 个智能体就绪度与驱动清单事实 |
+| **适配器就绪清单** | [Lico `tools/agent-conversation-readiness.json`](https://github.com/ValoriusAI/Lico/blob/release/tools/agent-conversation-readiness.json) | 12 个智能体就绪度与驱动清单事实 |
 | **报文解析 ADR** | [docs/adrs/0008-native-agent-parser-and-conversation-integrity.md](../adrs/0008-native-agent-parser-and-conversation-integrity.md) | 隔离解析器与终态仲裁设计决策 |
 | **命令身份 ADR** | [docs/adrs/0007-user-terminal-agent-command-identity.md](../adrs/0007-user-terminal-agent-command-identity.md) | 用户终端命令发现与启动绑定决策 |
 | **Rust 基础设施层** | [RUST-INFRASTRUCTURE-LAYER.zh-CN.md](RUST-INFRASTRUCTURE-LAYER.zh-CN.md) | PTY/TTY、网络传输与动态配置 |

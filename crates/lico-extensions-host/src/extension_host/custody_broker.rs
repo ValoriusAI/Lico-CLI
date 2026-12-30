@@ -47,7 +47,7 @@ struct SealedCustodyRecord {
 }
 
 /// Decode a bounded base64url string (padding tolerated) into zeroizing bytes.
-pub(crate) fn decode_secret_b64(encoded: &str) -> Result<Zeroizing<Vec<u8>>, ApplicationFailure> {
+pub fn decode_secret_b64(encoded: &str) -> Result<Zeroizing<Vec<u8>>, ApplicationFailure> {
     let stripped = encoded.trim_end_matches('=');
     let raw = URL_SAFE_NO_PAD
         .decode(stripped.as_bytes())
@@ -60,16 +60,17 @@ pub(crate) fn decode_secret_b64(encoded: &str) -> Result<Zeroizing<Vec<u8>>, App
 }
 
 /// Encode secret bytes as unpadded base64url inside a zeroizing string.
-pub(crate) fn encode_secret_b64(bytes: &[u8]) -> Zeroizing<String> {
+pub fn encode_secret_b64(bytes: &[u8]) -> Zeroizing<String> {
     Zeroizing::new(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-pub(crate) struct HostCustodyBroker {
+/// Host-encrypted per-namespace custody broker (`extension-custody/<namespace>/<ref>.json`).
+pub struct HostCustodyBroker {
     root: PathBuf,
 }
 
 impl HostCustodyBroker {
-    pub(crate) fn open(data_home: &Path) -> Self {
+    pub fn open(data_home: &Path) -> Self {
         Self {
             root: data_home.join(CUSTODY_DIR),
         }
@@ -219,7 +220,7 @@ impl HostCustodyBroker {
         Ok(Zeroizing::new(plaintext))
     }
 
-    pub(crate) fn get(
+    pub fn get(
         &self,
         plugin_id: &str,
         ref_name: &str,
@@ -237,7 +238,7 @@ impl HostCustodyBroker {
         })
     }
 
-    pub(crate) fn set(
+    pub fn set(
         &self,
         plugin_id: &str,
         ref_name: &str,
@@ -260,7 +261,7 @@ impl HostCustodyBroker {
         })
     }
 
-    pub(crate) fn set_if_absent(
+    pub fn set_if_absent(
         &self,
         plugin_id: &str,
         ref_name: &str,
@@ -288,7 +289,7 @@ impl HostCustodyBroker {
         })
     }
 
-    pub(crate) fn delete(&self, plugin_id: &str, ref_name: &str) -> Result<(), ApplicationFailure> {
+    pub fn delete(&self, plugin_id: &str, ref_name: &str) -> Result<(), ApplicationFailure> {
         Self::validate_namespace(plugin_id, ref_name)?;
         self.with_lock(|| {
             let path = self.record_path(plugin_id, ref_name);
@@ -300,7 +301,7 @@ impl HostCustodyBroker {
         })
     }
 
-    pub(crate) fn delete_if_matches(
+    pub fn delete_if_matches(
         &self,
         plugin_id: &str,
         ref_name: &str,

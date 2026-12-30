@@ -437,8 +437,15 @@ fn dispatch_blind_room_operation(
 
 const BLIND_EVENT_KIND: &str = "lico.conversation.event.v1";
 const BLIND_SNAPSHOT_KIND: &str = "lico.blackboard.snapshot.v1";
-const BLIND_PLAN_LINKS_KIND: &str = "lico.room.plan_links.v1";
 const BLIND_EPOCH_TRANSITION_KIND: &str = "lico.blind_room.epoch_transition.v1";
+const LEGACY_BLIND_PLAN_LINKS_KIND: &str = "lico.room.plan_links.v1";
+
+fn is_ignored_blind_control_kind(kind: Option<&str>) -> bool {
+    matches!(
+        kind,
+        Some(BLIND_EPOCH_TRANSITION_KIND) | Some(LEGACY_BLIND_PLAN_LINKS_KIND)
+    )
+}
 
 fn event_part_kind_str(kind: EventPartKind) -> &'static str {
     match kind {
@@ -680,9 +687,6 @@ fn build_room_snapshot_state(
     blind_room_ctx: Option<(&Path, &str)>,
 ) -> Result<Option<Value>> {
     let board = store.room_blackboard(conversation_id).ok();
-    let plan_links = store
-        .list_meshrix_plan_links(conversation_id)
-        .unwrap_or_default();
     let room_cwd = store.conversation_primary_working_directory(conversation_id);
     let workspace_coord = room_cwd.as_deref().and_then(derive_workspace_coordinate);
 
@@ -809,7 +813,6 @@ fn build_room_snapshot_state(
         .as_ref()
         .is_some_and(|b| b.revision > 0 || !b.content.trim().is_empty() || !b.sections.is_empty());
     if !has_board
-        && plan_links.is_empty()
         && workspace_coord.is_none()
         && folded_events.is_empty()
         && folded_epoch_chunks.is_empty()
@@ -831,7 +834,6 @@ fn build_room_snapshot_state(
         "revision": revision,
         "content": content,
         "sections": sections,
-        "meshrixPlanLinks": plan_links,
         "workspaceCoordinate": workspace_coord,
         "foldedEvents": folded_events,
     });
@@ -892,68 +894,6 @@ fn resolve_synced_author_membership(
         .map(|m| m.id)
 }
 
-fn ingest_synced_meshrix_plan_links(
-    store: &ConversationStore,
-    conversation_id: &str,
-    links_val: &Value,
-    detached_val: Option<&Value>,
-) -> usize {
-    let mut imported = 0_usize;
-    if let Some(detached) = detached_val.and_then(Value::as_array) {
-        for item in detached {
-            if let Some(pid) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                let _ = store.detach_meshrix_plan(conversation_id, pid);
-            }
-        }
-    }
-    if let Some(links) = links_val.as_array() {
-        for link in links {
-            let Some(plan_id) = link
-                .get("planId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let Some(origin) = link
-                .get("meshrixOrigin")
-                .or_else(|| link.get("origin"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let title = link
-                .get("planTitle")
-                .or_else(|| link.get("title"))
-                .and_then(Value::as_str);
-            if store
-                .attach_meshrix_plan(conversation_id, plan_id, origin, title)
-                .is_ok()
-            {
-                let head_root = link.get("lastVerifiedHeadRoot").and_then(Value::as_str);
-                let head_seq = link
-                    .get("lastVerifiedSeq")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                if head_root.is_some() || head_seq > 0 {
-                    let _ = store.update_meshrix_plan_verification(
-                        conversation_id,
-                        plan_id,
-                        title,
-                        head_root,
-                        head_seq,
-                    );
-                }
-                imported += 1;
-            }
-        }
-    }
-    imported
-}
-
 fn deterministic_folded_event_digest(
     conversation_id: &str,
     source_epoch: Option<u64>,
@@ -1002,10 +942,7 @@ fn deterministic_folded_event_digest(
 fn unpack_direct_compacted_event(
     ev_payload: &Value,
 ) -> Option<(Option<Value>, Option<String>, Option<u64>)> {
-    if matches!(
-        ev_payload.get("kind").and_then(Value::as_str),
-        Some(BLIND_EPOCH_TRANSITION_KIND | BLIND_PLAN_LINKS_KIND)
-    ) {
+    if is_ignored_blind_control_kind(ev_payload.get("kind").and_then(Value::as_str)) {
         return None;
     }
     let has_hoisted = ev_payload
@@ -1020,10 +957,7 @@ fn unpack_direct_compacted_event(
         if let Ok(inner) = serde_json::from_str::<Value>(pt)
             && inner.is_object()
         {
-            if matches!(
-                inner.get("kind").and_then(Value::as_str),
-                Some(BLIND_EPOCH_TRANSITION_KIND | BLIND_PLAN_LINKS_KIND)
-            ) {
+            if is_ignored_blind_control_kind(inner.get("kind").and_then(Value::as_str)) {
                 return None;
             }
             if let Some(raw_ep) = inner.get("sourceEpoch")
@@ -1258,9 +1192,9 @@ fn ingest_synced_snapshot_payload(
     existing_event_ids: &mut std::collections::BTreeSet<String>,
     blind_room_ctx: Option<(&Path, &str)>,
     snapshot_epoch: Option<u64>,
-) -> Result<(bool, usize, usize)> {
+) -> Result<(bool, usize)> {
     let Ok(parsed) = serde_json::from_str::<Value>(raw_plaintext) else {
-        return Ok((false, 0, 0));
+        return Ok((false, 0));
     };
     let mut hydrated_any = false;
 
@@ -1305,14 +1239,6 @@ fn ingest_synced_snapshot_payload(
             })
             .is_ok()
     {
-        hydrated_any = true;
-    }
-
-    let imported_links = parsed
-        .get("meshrixPlanLinks")
-        .map(|links| ingest_synced_meshrix_plan_links(store, conversation_id, links, None))
-        .unwrap_or(0);
-    if imported_links > 0 {
         hydrated_any = true;
     }
 
@@ -1386,38 +1312,7 @@ fn ingest_synced_snapshot_payload(
         }
     }
 
-    Ok((hydrated_any, imported_links, imported_events))
-}
-
-/// Best-effort push of a lightweight `lico.room.plan_links.v1` delta whenever
-/// Meshrix cloud plans are attached/detached/synced on a blind-room-bound room.
-fn push_bound_room_plan_links_best_effort(
-    store: &ConversationStore,
-    data_home: &Path,
-    conversation_id: &str,
-    detached_plan_ids: &[&str],
-) {
-    let Ok(Some(binding)) = store.get_blind_room_binding(conversation_id) else {
-        return;
-    };
-    let links = store
-        .list_meshrix_plan_links(conversation_id)
-        .unwrap_or_default();
-    let payload = json!({
-        "kind": BLIND_PLAN_LINKS_KIND,
-        "conversationId": conversation_id,
-        "meshrixPlanLinks": links,
-        "detachedPlanIds": detached_plan_ids,
-    });
-    let _ = lico_network::blind_rooms::append_event_in(
-        data_home,
-        &json!({
-            "roomId": binding.room_id_hex,
-            "payload": payload,
-            "stationUrl": binding.station_url,
-            "offline": binding.station_url.trim().is_empty(),
-        }),
-    );
+    Ok((hydrated_any, imported_events))
 }
 
 // ============================================================================
@@ -1534,7 +1429,7 @@ pub(super) fn promote_room_to_blind(
         }
     }
 
-    // Compact Blackboard + attached Meshrix cloud plan links + workspaceCoordinate!
+    // Compact Blackboard + workspaceCoordinate!
     if let Some(snapshot_state) =
         build_room_snapshot_state(store, conversation_id, Some((&data_home, &room_id_hex)))?
     {
@@ -1627,11 +1522,10 @@ pub(super) fn sync_room_blind(
     let mut imported_events = 0_usize;
     let mut undisclosed_events = 0_usize;
     let mut imported_snapshots = 0_usize;
-    let mut imported_plan_links = 0_usize;
     let mut highest_seq = binding.last_synced_seq;
     let mut existing_event_ids = collect_existing_conversation_event_ids(store, conversation_id);
 
-    // 1. Hydrate synced snapshots FIRST (Blackboard + Meshrix cloud `planId` links +
+    // 1. Hydrate synced snapshots FIRST (Blackboard +
     //    epoch-isolated folded conversation events!) BEFORE building any outbound
     //    snapshot (`R4-P0-04`, `R2B-P0-05`).
     if let Some(snapshots) = synced["syncedSnapshots"].as_array() {
@@ -1641,7 +1535,7 @@ pub(super) fn sync_room_blind(
             }
             let raw_plaintext = snap["plaintext"].as_str().unwrap_or_default();
             let snap_epoch = snap["epoch"].as_u64();
-            let (hydrated, links_count, snap_events_count) = ingest_synced_snapshot_payload(
+            let (hydrated, snap_events_count) = ingest_synced_snapshot_payload(
                 store,
                 conversation_id,
                 raw_plaintext,
@@ -1652,13 +1546,12 @@ pub(super) fn sync_room_blind(
             if hydrated {
                 imported_snapshots += 1;
             }
-            imported_plan_links += links_count;
             imported_events += snap_events_count;
         }
     }
 
-    // 2. Hydrate synced events (preserving authorMembershipId, HandoffCard, DecisionRequest,
-    //    and incremental `lico.room.plan_links.v1` deltas!) BEFORE pushing local snapshots!
+    // 2. Hydrate synced events (preserving authorMembershipId, HandoffCard, DecisionRequest)
+    //    BEFORE pushing local snapshots!
     if let Some(events) = synced["syncedEvents"].as_array() {
         for ev in events {
             let hash = ev["eventHashHex"].as_str().unwrap_or_default();
@@ -1673,22 +1566,10 @@ pub(super) fn sync_room_blind(
             }
             let raw_plaintext = ev["plaintext"].as_str().unwrap_or_default();
             let parsed_payload = serde_json::from_str::<Value>(raw_plaintext).ok();
-            if let Some(ref payload) = parsed_payload {
-                match payload.get("kind").and_then(Value::as_str) {
-                    Some(BLIND_EPOCH_TRANSITION_KIND) => continue,
-                    Some(BLIND_PLAN_LINKS_KIND) => {
-                        if let Some(links) = payload.get("meshrixPlanLinks") {
-                            imported_plan_links += ingest_synced_meshrix_plan_links(
-                                store,
-                                conversation_id,
-                                links,
-                                payload.get("detachedPlanIds"),
-                            );
-                        }
-                        continue;
-                    }
-                    _ => {}
-                }
+            if let Some(ref payload) = parsed_payload
+                && is_ignored_blind_control_kind(payload.get("kind").and_then(Value::as_str))
+            {
+                continue;
             }
 
             let corr = format!("blind:{hash}");
@@ -1966,7 +1847,6 @@ pub(super) fn sync_room_blind(
         "pushedSnapshot": pushed_snapshot,
         "importedEvents": imported_events,
         "importedSnapshots": imported_snapshots,
-        "importedPlanLinks": imported_plan_links,
         "undisclosedEvents": undisclosed_events,
         "binding": updated,
         "sync": synced,
@@ -2152,252 +2032,6 @@ pub(super) fn join_room_peer(
     }))
 }
 
-// ============================================================================
-// A4: Lico <-> Meshrix Account-Bound Plugin (Single Authoritative Pactium Ledger)
-// ============================================================================
-
-/// Execute a top-level `plugin.meshrix.*` JSON-RPC 2.0 or CLI operation.
-pub fn execute_meshrix_plugin_rpc(
-    store: Option<&ConversationStore>,
-    operation: &str,
-    params: &Value,
-) -> Result<Value> {
-    let data_home = blind_room_data_home(store)?;
-    match operation {
-        "bind" => lico_network::meshrix_plugin::bind_in(&data_home, params),
-        "status" => {
-            let mut st = lico_network::meshrix_plugin::status_in(&data_home)?;
-            if let Some(conv_id) = params
-                .get("conversationId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let owned_store;
-                let s = match store {
-                    Some(s) => s,
-                    None => {
-                        owned_store = ConversationStore::open(&data_home)?;
-                        &owned_store
-                    }
-                };
-                if let Ok(links) = s.list_meshrix_plan_links(conv_id)
-                    && let Some(obj) = st.as_object_mut()
-                {
-                    obj.insert("attachedPlans".to_owned(), json!(links));
-                }
-            }
-            Ok(st)
-        }
-        "unbind" => lico_network::meshrix_plugin::unbind_in(&data_home),
-        "plans" => lico_network::meshrix_plugin::list_plans_in(&data_home, params),
-        "plan_get" | "plan-get" => lico_network::meshrix_plugin::get_plan_in(&data_home, params),
-        "plan_upsert" | "plan-upsert" => {
-            lico_network::meshrix_plugin::upsert_plan_in(&data_home, params)
-        }
-        "plan_patch" | "plan-patch" => {
-            lico_network::meshrix_plugin::patch_plan_in(&data_home, params)
-        }
-        "task_set" | "task-set" => {
-            lico_network::meshrix_plugin::set_task_status_in(&data_home, params)
-        }
-        "room_attach" | "room-attach" => {
-            let owned_store;
-            let s = match store {
-                Some(s) => s,
-                None => {
-                    owned_store = ConversationStore::open(&data_home)?;
-                    &owned_store
-                }
-            };
-            let conversation_id =
-                required_str(params, "conversationId", "conversation_id_required")?;
-            if conversation_id == lico_conversation::DEFAULT_LOCAL_AGENT_GROUP_ID {
-                let _ = s.ensure_default_local_group();
-            }
-            let st = lico_network::meshrix_plugin::status_in(&data_home)?;
-            let origin = st["origin"]
-                .as_str()
-                .filter(|o| !o.is_empty())
-                .ok_or_else(|| anyhow!("meshrix_plugin_not_bound"))?;
-            let plan_ids: Vec<String> =
-                if let Some(arr) = params.get("planIds").and_then(Value::as_array) {
-                    arr.iter()
-                        .filter_map(|v| {
-                            v.as_str()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned)
-                        })
-                        .collect()
-                } else {
-                    vec![required_str(params, "planId", "meshrix_plan_id_required")?.to_owned()]
-                };
-            let title = params.get("title").and_then(Value::as_str);
-            let mut attached = Vec::new();
-            for pid in plan_ids {
-                attached.push(s.attach_meshrix_plan(conversation_id, &pid, origin, title)?);
-            }
-            push_bound_room_plan_links_best_effort(s, &data_home, conversation_id, &[]);
-            Ok(json!({
-                "ok": true,
-                "conversationId": conversation_id,
-                "singleAuthoritativeLedger": "meshrix",
-                "attached": attached,
-            }))
-        }
-        "room_detach" | "room-detach" => {
-            let owned_store;
-            let s = match store {
-                Some(s) => s,
-                None => {
-                    owned_store = ConversationStore::open(&data_home)?;
-                    &owned_store
-                }
-            };
-            let conversation_id =
-                required_str(params, "conversationId", "conversation_id_required")?;
-            let plan_id = required_str(params, "planId", "meshrix_plan_id_required")?;
-            let removed = s.detach_meshrix_plan(conversation_id, plan_id)?;
-            if removed {
-                push_bound_room_plan_links_best_effort(s, &data_home, conversation_id, &[plan_id]);
-            }
-            Ok(json!({
-                "ok": true,
-                "conversationId": conversation_id,
-                "planId": plan_id,
-                "removed": removed,
-            }))
-        }
-        "room_links" | "room-links" => {
-            let owned_store;
-            let s = match store {
-                Some(s) => s,
-                None => {
-                    owned_store = ConversationStore::open(&data_home)?;
-                    &owned_store
-                }
-            };
-            let conversation_id =
-                required_str(params, "conversationId", "conversation_id_required")?;
-            let links = s.list_meshrix_plan_links(conversation_id)?;
-            Ok(json!({
-                "ok": true,
-                "conversationId": conversation_id,
-                "singleAuthoritativeLedger": "meshrix",
-                "links": links,
-            }))
-        }
-        "room_sync" | "room-sync" => {
-            let owned_store;
-            let s = match store {
-                Some(s) => s,
-                None => {
-                    owned_store = ConversationStore::open(&data_home)?;
-                    &owned_store
-                }
-            };
-            let conversation_id =
-                required_str(params, "conversationId", "conversation_id_required")?;
-            let links = s.list_meshrix_plan_links(conversation_id)?;
-            let filter_plan = params
-                .get("planId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let project_blackboard = params
-                .get("projectBlackboard")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let mut synced = Vec::new();
-            for link in links {
-                if let Some(target) = filter_plan
-                    && link.plan_id != target
-                {
-                    continue;
-                }
-                let mut req = json!({
-                    "planId": link.plan_id,
-                    "expectedPrevSeq": link.last_verified_seq,
-                    "expectedPrevRoot": link.last_verified_head_root,
-                });
-                if let Some(snap) = params
-                    .get("offlinePlanSnapshots")
-                    .and_then(|m| m.get(&link.plan_id))
-                    .or_else(|| params.get("offlinePlanSnapshot"))
-                {
-                    req["offlinePlanSnapshot"] = snap.clone();
-                }
-                let plan_res = lico_network::meshrix_plugin::get_plan_in(&data_home, &req)?;
-                anyhow::ensure!(
-                    plan_res["pactiumVerification"]["verified"].as_bool() == Some(true),
-                    "meshrix_plan_verification_failed: {}",
-                    link.plan_id
-                );
-                let head_root = plan_res["pactiumVerification"]["headRoot"].as_str();
-                let head_seq = plan_res["pactiumVerification"]["headSeq"]
-                    .as_u64()
-                    .unwrap_or(0);
-                let title = plan_res["title"].as_str();
-                let updated_link = s.update_meshrix_plan_verification(
-                    conversation_id,
-                    &link.plan_id,
-                    title,
-                    head_root,
-                    head_seq,
-                )?;
-                if project_blackboard {
-                    let task_count = plan_res["tasks"].as_array().map(Vec::len).unwrap_or(0);
-                    let section_key = format!("meshrix-plan:{}", link.plan_id);
-                    let summary = format!(
-                        "Meshrix Plan `{}` ({}) — {} tasks | Pactium head seq={} root={} verified=true",
-                        link.plan_id,
-                        title.unwrap_or("untitled"),
-                        task_count,
-                        head_seq,
-                        head_root.unwrap_or("none"),
-                    );
-                    let _ = s.patch_room_blackboard(&SectionPatch {
-                        conversation_id: conversation_id.to_owned(),
-                        key: section_key,
-                        content: Some(summary),
-                        ..Default::default()
-                    });
-                }
-                synced.push(json!({
-                    "planId": link.plan_id,
-                    "link": updated_link,
-                    "title": title,
-                    "tasks": plan_res["tasks"],
-                    "pactiumVerification": plan_res["pactiumVerification"],
-                }));
-            }
-            if !synced.is_empty() {
-                push_bound_room_plan_links_best_effort(s, &data_home, conversation_id, &[]);
-            }
-            Ok(json!({
-                "ok": true,
-                "conversationId": conversation_id,
-                "singleAuthoritativeLedger": "meshrix",
-                "syncedCount": synced.len(),
-                "synced": synced,
-            }))
-        }
-        _ => Err(anyhow!("unsupported_meshrix_plugin_operation: {operation}")),
-    }
-}
-
-pub(super) fn execute_room_meshrix(
-    store: &ConversationStore,
-    action: &str,
-    object: &Map<String, Value>,
-) -> Result<Value> {
-    let sub = action
-        .strip_prefix("conversation.room.meshrix.")
-        .ok_or_else(|| anyhow!("unsupported_action"))?;
-    execute_meshrix_plugin_rpc(Some(store), sub, &Value::Object(object.clone()))
-}
-
 fn required_str<'a>(params: &'a Value, key: &str, code: &str) -> Result<&'a str> {
     params
         .get(key)
@@ -2529,7 +2163,7 @@ mod tests {
             )
             .expect("append mac event");
 
-        // Patch Blackboard AND attach a Meshrix cloud plan with verified head!
+        // Patch Blackboard!
         mac_store
             .patch_room_blackboard(&SectionPatch {
                 conversation_id: "conv-continuity-1".to_owned(),
@@ -2538,23 +2172,6 @@ mod tests {
                 ..Default::default()
             })
             .expect("patch blackboard");
-        mac_store
-            .attach_meshrix_plan(
-                "conv-continuity-1",
-                "plan-cloud-42",
-                "https://gateway.meshrix.io",
-                Some("Overnight Windows Continuity"),
-            )
-            .expect("attach plan");
-        mac_store
-            .update_meshrix_plan_verification(
-                "conv-continuity-1",
-                "plan-cloud-42",
-                Some("Overnight Windows Continuity"),
-                Some("sha256:abcd"),
-                9,
-            )
-            .expect("update plan verification");
 
         // Serialize event & snapshot for blind-room transport.
         let coord = derive_workspace_coordinate(mac_cwd);
@@ -2590,7 +2207,7 @@ mod tests {
 
         let mut win_existing_ids =
             collect_existing_conversation_event_ids(&win_store, "conv-continuity-1");
-        let (hydrated, imported_links, imported_snap_events) = ingest_synced_snapshot_payload(
+        let (hydrated, imported_snap_events) = ingest_synced_snapshot_payload(
             &win_store,
             "conv-continuity-1",
             &snapshot_text,
@@ -2600,13 +2217,12 @@ mod tests {
         )
         .expect("hydrate snapshot");
         assert!(hydrated);
-        assert_eq!(imported_links, 1);
         assert_eq!(
             imported_snap_events, 1,
             "compacted snapshot must recover folded conversation messages (R2B-P0-05)"
         );
         // Re-ingesting the same snapshot is strictly idempotent (zero duplicate events!).
-        let (_, _, replay_events) = ingest_synced_snapshot_payload(
+        let (_, replay_events) = ingest_synced_snapshot_payload(
             &win_store,
             "conv-continuity-1",
             &snapshot_text,
@@ -2626,18 +2242,6 @@ mod tests {
                     .as_deref()
                     .is_some_and(|c| c.contains("Windows unified"))
         }));
-
-        let win_links = win_store
-            .list_meshrix_plan_links("conv-continuity-1")
-            .expect("win plan links");
-        assert_eq!(win_links.len(), 1);
-        assert_eq!(win_links[0].plan_id, "plan-cloud-42");
-        assert_eq!(win_links[0].meshrix_origin, "https://gateway.meshrix.io");
-        assert_eq!(win_links[0].last_verified_seq, 9);
-        assert_eq!(
-            win_links[0].last_verified_head_root.as_deref(),
-            Some("sha256:abcd")
-        );
 
         let resolved_author =
             resolve_synced_author_membership(&win_store, "conv-continuity-1", &serialized_ev);
@@ -2875,7 +2479,7 @@ mod tests {
 
         // 1. Peer A (`includeHistory: false`) hydrates snapshot: sees ONLY Epoch-2.
         let mut peer_a_ids = collect_existing_conversation_event_ids(&no_hist_store, conv_id);
-        let (_, _, a_imported) = ingest_synced_snapshot_payload(
+        let (_, a_imported) = ingest_synced_snapshot_payload(
             &no_hist_store,
             conv_id,
             &snapshot_text,
@@ -2936,7 +2540,7 @@ mod tests {
             .expect("live import ev2");
 
         let mut peer_b_ids = collect_existing_conversation_event_ids(&with_hist_store, conv_id);
-        let (_, _, b_imported) = ingest_synced_snapshot_payload(
+        let (_, b_imported) = ingest_synced_snapshot_payload(
             &with_hist_store,
             conv_id,
             &snapshot_text,
@@ -2977,7 +2581,7 @@ mod tests {
         // Cold-start replay must import 0 events.
         let mut peer_b_cold_ids =
             collect_existing_conversation_event_ids(&with_hist_store, conv_id);
-        let (_, _, b_replay) = ingest_synced_snapshot_payload(
+        let (_, b_replay) = ingest_synced_snapshot_payload(
             &with_hist_store,
             conv_id,
             &snapshot_text,
@@ -3246,7 +2850,7 @@ mod tests {
         .to_string();
 
         let mut existing = collect_existing_conversation_event_ids(&store, conv_id);
-        let (_, _, imported) = ingest_synced_snapshot_payload(
+        let (_, imported) = ingest_synced_snapshot_payload(
             &store,
             conv_id,
             &snap_payload,
@@ -3320,6 +2924,24 @@ mod tests {
         assert!(
             !hydrate_single_folded_event(&store, conv_id, &mixed_control, Some(0), &mut existing),
             "hoisted text/parts must NEVER bypass inner control-event kind filter"
+        );
+        let legacy_plan_links = json!({
+            "eventId": "r7-legacy-plan-links",
+            "sourceEpoch": 0,
+            "plaintext": json!({
+                "kind": LEGACY_BLIND_PLAN_LINKS_KIND,
+                "links": [],
+            }).to_string(),
+        });
+        assert!(
+            !hydrate_single_folded_event(
+                &store,
+                conv_id,
+                &legacy_plan_links,
+                Some(0),
+                &mut existing
+            ),
+            "legacy lico.room.plan_links.v1 control frames must be ignored instead of rendered as raw JSON"
         );
     }
 }

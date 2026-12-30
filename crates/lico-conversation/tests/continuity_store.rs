@@ -1896,18 +1896,12 @@ fn admitted_untyped_json_is_raw_completed_reply() {
         .store
         .admit_runtime_response_mode(&scope, TRUSTED_RESPONSE_MODE_ASSISTANT_TURN)
         .unwrap();
-    let private_only = serde_json::to_string(&harness.proposal(
-        "request:private-only",
-        "goal:private",
-        "matter:private",
-        false,
-    ))
-    .unwrap();
+    let untyped_json = serde_json::json!({"status": "ok", "items": [1, 2]}).to_string();
     let state = harness
         .store
         .finish_runtime_dispatch(
             &scope,
-            &serde_json::json!({"output": private_only}),
+            &serde_json::json!({"output": untyped_json}),
             DispatchState::Completed,
             None,
         )
@@ -1915,7 +1909,7 @@ fn admitted_untyped_json_is_raw_completed_reply() {
     assert_eq!(state, DispatchState::Completed);
     assert_eq!(
         visible_text(&harness.store, &harness.conversation_id, &scope.event_id),
-        private_only
+        untyped_json
     );
     let metadata = metadata_joined(&harness.store, &harness.conversation_id, &scope.event_id);
     assert!(metadata.contains("untyped-assistant-reply"));
@@ -1932,6 +1926,57 @@ fn admitted_untyped_json_is_raw_completed_reply() {
                 || !part.content.contains(ASSISTANT_TURN_INVALID_ERROR)),
         "raw conversation must not be rewritten as an envelope failure"
     );
+
+    let leaked_scope = harness
+        .store
+        .prepare_runtime_dispatch(
+            "agent:local",
+            "",
+            "ordinary question",
+            Some(&harness.conversation_id),
+            Some(&member.id),
+            None,
+            None,
+        )
+        .unwrap();
+    harness
+        .store
+        .admit_runtime_response_mode(&leaked_scope, TRUSTED_RESPONSE_MODE_ASSISTANT_TURN)
+        .unwrap();
+    let private_only = serde_json::to_string(&harness.proposal(
+        "request:private-only",
+        "goal:private",
+        "matter:private",
+        false,
+    ))
+    .unwrap();
+    let leaked_state = harness
+        .store
+        .finish_runtime_dispatch(
+            &leaked_scope,
+            &serde_json::json!({"output": private_only}),
+            DispatchState::Completed,
+            None,
+        )
+        .unwrap();
+    assert_eq!(leaked_state, DispatchState::Failed);
+    assert!(
+        visible_text(
+            &harness.store,
+            &harness.conversation_id,
+            &leaked_scope.event_id
+        )
+        .is_empty()
+    );
+    let leaked_event = harness
+        .store
+        .event(&harness.conversation_id, &leaked_scope.event_id)
+        .unwrap()
+        .unwrap();
+    assert!(leaked_event.parts.iter().any(|part| {
+        part.kind == EventPartKind::Diagnostic
+            && part.content.contains(ASSISTANT_TURN_INVALID_ERROR)
+    }));
 }
 
 #[test]

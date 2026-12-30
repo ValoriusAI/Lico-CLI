@@ -84,11 +84,6 @@ pub enum StdioRpcMethod {
         params: Value,
         portable_data_dir: Option<PathBuf>,
     },
-    MeshrixPlugin {
-        operation: String,
-        params: Value,
-        portable_data_dir: Option<PathBuf>,
-    },
     ConversationObserve {
         #[allow(dead_code)]
         params: Value,
