@@ -333,7 +333,7 @@ impl AdmittedTurns {
                     move |params| {
                         let handle = open.open_admitted_turn(params)?;
                         let turn = open.turn(&handle).expect("admitted turn");
-                        let request = open.params_for_turn(&turn, params);
+                        let request = open.params_for_turn(&turn, params).unwrap();
                         tx.send((turn, request)).unwrap();
                         Ok(json!({"ok": true, "accepted": true, "turnHandle": handle}))
                     },

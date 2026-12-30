@@ -18,6 +18,10 @@ impl PersistentConversationRuntime {
     ) -> crate::domain::client_conversation::StoreResult<Value> {
         turn.last_activity_unix_ms
             .store(unix_now_ms(), Ordering::Release);
+        rotation::observe(
+            &mut turn.state.lock().unwrap_or_else(|p| p.into_inner()).usage,
+            &event,
+        );
         Self::record_native_provenance(turn, &event, false)?;
         if let Some(session_id) = event.get("sessionId").and_then(Value::as_str)
             && !session_id.trim().is_empty()
@@ -87,8 +91,17 @@ impl PersistentConversationRuntime {
         turn.store
             .append_runtime_frame(&turn.scope, cursor, &event)?;
         let session_id = turn.session_id.lock().expect("turn session lock").clone();
-        turn.store
-            .bind_runtime_session(&turn.scope, &turn.agent_id, &session_id, None, None)?;
+        // A replacement is provisional until its terminal success. An
+        // early session announcement must not evict the resumable binding.
+        if !state.isolated && !state.delivery.as_ref().is_some_and(Delivery::rotates) {
+            turn.store.bind_runtime_session(
+                &turn.scope,
+                &turn.agent_id,
+                &session_id,
+                None,
+                None,
+            )?;
+        }
         let assembled = state.take_live_assembly(&event);
         let live_event = if turn.admitted_assistant_turn {
             redact_live_runtime_event_with_assembly(&event, &assembled)
@@ -212,6 +225,12 @@ impl PersistentConversationRuntime {
             .get("ok")
             .and_then(Value::as_bool)
             .unwrap_or(terminal.ok);
+        if let Some(layer) = persistent_state.layer.take() {
+            let receipt = layer.finish(&turn.store, terminal.ok && response_ok)?;
+            if let Some(object) = terminal.payload.as_object_mut() {
+                object.insert("isolation".into(), receipt);
+            }
+        }
         let turn_status = terminal
             .payload
             .get("turnStatus")
@@ -243,12 +262,24 @@ impl PersistentConversationRuntime {
                     .and_then(Value::as_str)
             })
             .flatten();
-        if let Some(session_id) = terminal
-            .payload
-            .get("nativeSessionId")
-            .or_else(|| terminal.payload.get("sessionId"))
-            .and_then(Value::as_str)
-        {
+        let rotating = persistent_state
+            .delivery
+            .as_ref()
+            .is_some_and(Delivery::rotates);
+        let bound = turn
+            .session_id
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let native = terminal.payload["nativeSessionId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                terminal.payload["sessionId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+            });
+        let bind = |session_id: &str| {
             turn.store.bind_runtime_session(
                 &turn.scope,
                 &turn.agent_id,
@@ -262,7 +293,13 @@ impl PersistentConversationRuntime {
                     .payload
                     .get("workingDirectory")
                     .and_then(Value::as_str),
-            )?;
+            )
+        };
+        if !persistent_state.isolated
+            && !rotating
+            && let Some(id) = native
+        {
+            bind(id)?;
         }
         let persisted_state = turn.store.finish_runtime_dispatch(
             &turn.scope,
@@ -270,6 +307,23 @@ impl PersistentConversationRuntime {
             state,
             error_code,
         )?;
+        if persisted_state == DispatchState::Completed {
+            rotation::observe(&mut persistent_state.usage, &terminal.payload);
+            if let Some(plan) = persistent_state.delivery.take() {
+                let native = native.unwrap_or(&bound);
+                if !persistent_state.isolated && rotating && bind(native).is_err() {
+                    log::warn!("replacement binding could not be persisted");
+                } else {
+                    rotation::settle(
+                        &turn.store,
+                        &plan,
+                        native,
+                        &turn.scope.event_id,
+                        &persistent_state.usage,
+                    );
+                }
+            }
+        }
         let mut callback_payload = terminal.payload.clone();
         if persisted_state != state {
             if turn.admitted_assistant_turn
@@ -376,6 +430,9 @@ impl PersistentConversationRuntime {
     /// Register a non-destructive liveness stall observer for an active turn
     /// or subagent dispatch. NEVER kills, cancels, or fails a running process.
     pub(super) fn register_subagent_watchdog(&self, dispatch_id: String, window: Duration) {
+        self.schedule_watchdog(dispatch_id, window, window)
+    }
+    fn schedule_watchdog(&self, dispatch_id: String, delay: Duration, window: Duration) {
         let effective_window = if window.is_zero() {
             Duration::from_millis(DEFAULT_STALL_OBSERVATION_MS)
         } else {
@@ -387,7 +444,7 @@ impl PersistentConversationRuntime {
                 .subagent_watchdog
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            registry.insert(dispatch_id, (Instant::now() + window, effective_window));
+            registry.insert(dispatch_id, (Instant::now() + delay, effective_window));
         }
         self.inner.subagent_watchdog_changed.notify_all();
         if !self
@@ -486,7 +543,7 @@ impl PersistentConversationRuntime {
                 let runtime = PersistentConversationRuntime {
                     inner: Arc::clone(inner),
                 };
-                runtime.register_subagent_watchdog(dispatch_id.to_owned(), remaining);
+                runtime.schedule_watchdog(dispatch_id.to_owned(), remaining, window);
                 return;
             }
             let already_notified = turn

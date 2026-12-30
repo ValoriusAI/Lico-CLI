@@ -17,7 +17,7 @@ use interprocess::local_socket::{
 };
 use std::{
     env,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -273,16 +273,8 @@ fn write_host_generation() -> Result<()> {
     if let Some(client_pid) = configured_client_pid() {
         body.push_str(&format!("{client_pid}\n"));
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&path)
-        .context("conversation host unavailable")?;
-    file.write_all(body.as_bytes())?;
-    file.sync_all()?;
-    lico_foundation::platform::file_security::harden_private_path(&path)?;
-    Ok(())
+    lico_foundation::platform::file_security::atomic_write_private_text(&path, &body)
+        .context("conversation host unavailable")
 }
 
 /// What the local ownership record says about a host for this state root.
@@ -745,7 +737,6 @@ pub fn serve_host() -> Result<()> {
             eprintln!("Conversation storage unavailable; serving independent operations.");
         })
         .ok();
-    write_host_generation()?;
     serve_listener(listener, conversation, None, Some(root), true)
 }
 
@@ -753,6 +744,9 @@ fn open_conversation(root: &Path) -> Result<(ConversationService, PersistentConv
     let service = ConversationService::open(root)?;
     service.store().cold_recover()?;
     service.store().recover_prism_runs()?;
+    if let Err(error) = crate::domain::client_conversation::sweep_prism_layers(service.store()) {
+        log::warn!("LayerFS boot cleanup failed: {error}");
+    }
     let runtime = PersistentConversationRuntime::new(service.store().clone());
     let service = super::stdio_rpc::bind_conversation_runtime(service, &runtime, None);
     {
@@ -806,6 +800,9 @@ impl AttendanceOwner {
                     }
                     let (lock, cv) = &*wake_w;
                     let guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+                    if stop_w.load(Ordering::Acquire) {
+                        break;
+                    }
                     // The wait is computed while holding the wake lock: writers
                     // notify under the same lock, so no wake is lost between
                     // the computation and the wait itself.
@@ -996,6 +993,10 @@ fn serve_listener(
     } else {
         None
     };
+    // Generation is the readiness signal for clients. Publish only after
+    // parent-exit observation and resident startup, before accepting RPC.
+    // A publication failure must still drain the workers below.
+    let mut publish_generation = observe_process_signals;
     let mut sessions = Vec::new();
     let result = loop {
         if let Err(error) = reap_finished_conversation_sessions(&mut sessions) {
@@ -1012,6 +1013,12 @@ fn serve_listener(
             })
         {
             break Ok(());
+        }
+        if publish_generation {
+            if let Err(error) = write_host_generation() {
+                break Err(error);
+            }
+            publish_generation = false;
         }
         match listener.accept() {
             Ok(stream) => {

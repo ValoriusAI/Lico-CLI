@@ -48,6 +48,7 @@ pub trait ApprovalBroker: Send + Sync {
     fn abandon(&self, key: &ApprovalKey);
 }
 
+#[derive(Clone)]
 struct Binding {
     run: String,
     broker: Arc<dyn ApprovalBroker>,
@@ -58,6 +59,16 @@ thread_local! {
     // Matches the synchronous dispatch and its thread-local private event sink.
     // An RPC parameter alone must never be able to install a broker.
     static BINDING: RefCell<Option<Binding>> = const { RefCell::new(None) };
+}
+
+/// Carry the currently admitted approval authority to one worker. No wire
+/// field can create a broker or substitute a different run.
+pub fn bind_worker<T>(work: impl FnOnce() -> T + Send) -> impl FnOnce() -> T + Send {
+    let binding = BINDING.with_borrow(Clone::clone);
+    move || match binding {
+        Some(b) => with_broker(&b.run, b.broker, b.reader, work),
+        None => work(),
+    }
 }
 
 pub fn with_broker<T>(

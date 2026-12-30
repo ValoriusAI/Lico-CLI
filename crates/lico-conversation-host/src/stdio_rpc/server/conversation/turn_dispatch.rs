@@ -5,9 +5,17 @@ impl PersistentConversationRuntime {
     /// store binding may be updated by another lifecycle observer between
     /// open and run; the handle is the authority for this already-admitted
     /// dispatch.
-    pub(super) fn params_for_turn(&self, turn: &Arc<PersistentTurn>, params: &Value) -> Value {
+    pub(super) fn params_for_turn(
+        &self,
+        turn: &Arc<PersistentTurn>,
+        params: &Value,
+    ) -> Result<Value> {
         let mut resolved = params.clone();
-        let session_id = turn.session_id.lock().expect("turn session lock").clone();
+        let session_id = turn
+            .session_id
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         let has_session = resolved
             .get("sessionId")
             .and_then(Value::as_str)
@@ -20,7 +28,54 @@ impl PersistentConversationRuntime {
         {
             object.insert("sessionId".to_owned(), Value::String(session_id));
         }
-        self.resolve_dispatch_params(&resolved)
+        let mut params = self.resolve_dispatch_params(&resolved);
+        let layer = layers::prepare_direct(&turn.store, &turn.scope, &turn.agent_id, &params)?;
+        let isolated =
+            matches!(layer, Some(layers::Turn::Overlay(_))) || params["readOnly"] == true;
+        if isolated && let Some(object) = params.as_object_mut() {
+            for key in [
+                "sessionId",
+                "nativeSessionId",
+                "sourcePath",
+                "conversationPath",
+            ] {
+                object.remove(key);
+            }
+            turn.session_id
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+        }
+        if let Some(plan) = rotation::prepare(
+            &turn.store,
+            &turn.scope.conversation_id,
+            &turn.scope.membership_id,
+            &turn.agent_id,
+            &mut params,
+        ) {
+            if plan.rotates() {
+                turn.session_id
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clear();
+            } else if let Some(active) = &plan.resume_id {
+                turn.session_id
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone_from(active);
+            }
+            turn.state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .delivery = Some(plan);
+        }
+        if let Some(turn) = &layer {
+            turn.configure(&mut params);
+        }
+        let mut state = turn.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.layer = layer;
+        state.isolated = isolated;
+        Ok(params)
     }
 
     fn member_admission(&self, member: &str) -> Arc<Mutex<()>> {
@@ -80,6 +135,7 @@ impl PersistentConversationRuntime {
             .trim();
         let session_id = params
             .get("sessionId")
+            .or_else(|| params.get("nativeSessionId"))
             .and_then(Value::as_str)
             .unwrap_or_default()
             .trim();
@@ -587,7 +643,11 @@ impl PersistentConversationRuntime {
         params: &Value,
         portable_data_dir: Option<PathBuf>,
     ) -> std::result::Result<Value, RuntimeAdapterError> {
-        let params = self.params_for_turn(&turn, params);
+        let params = self.params_for_turn(&turn, params).map_err(|error| {
+            log::error!("Conversation workspace admission failed: {error}");
+            persist_runtime_failure(&turn, &stdio_rpc_client_error("workspace_admission_failed"));
+            RuntimeAdapterError::ConversationDispatchFailed
+        })?;
         turn.state.lock().expect("turn state lock").continuation_dir = portable_data_dir.clone();
         let persistence_failed = Arc::new(AtomicBool::new(false));
         let sink_failed = Arc::clone(&persistence_failed);
@@ -836,6 +896,11 @@ impl PersistentConversationRuntime {
             }
             turn.last_activity_unix_ms
                 .store(unix_now_ms(), Ordering::Release);
+            if direction
+                == lico_foundation::platform::raw_execution::RawExecutionDirection::Received
+            {
+                rotation::observe_raw(&mut state.usage, text);
+            }
             turn.store.append_runtime_local_raw_frame(
                 &turn.scope,
                 &format!("protocol.{source}.{}", direction.as_str()),

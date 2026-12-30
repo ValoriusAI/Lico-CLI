@@ -600,20 +600,64 @@ fn persistent_runtime_reuses_group_conversation_ownership() {
         .unwrap()
         .expect("group dispatch record");
     assert_eq!(dispatch.session_mode, DispatchSessionMode::Resume);
-    let native_params = runtime.params_for_turn(
-        &turn,
-        &json!({
-            "agent": "synthetic",
-            "text": "group prompt",
-            "conversationId": conversation_id,
-            "membershipId": membership_id,
-        }),
-    );
+    let native_params = runtime
+        .params_for_turn(
+            &turn,
+            &json!({
+                "agent": "synthetic",
+                "text": "group prompt",
+                "conversationId": conversation_id,
+                "membershipId": membership_id,
+            }),
+        )
+        .unwrap();
     assert_eq!(native_params["sessionId"], "native-session-existing");
     assert_eq!(native_params["sourcePath"], "conversation.md");
     assert_eq!(native_params["workingDirectory"], "/workspace/project");
     assert_eq!(
         runtime.active(&json!({"conversationId": conversation_id}))["turns"][0]["turnHandle"],
         turn.scope.dispatch_id
+    );
+}
+
+#[test]
+fn direct_turns_in_different_conversations_share_repository_writer_admission() {
+    let runtime = runtime(DEFAULT_TURN_CACHE_BYTES);
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(repo.join(".git/objects")).unwrap();
+    let request = json!({"agent":"synthetic","text":"test","workingDirectory":repo});
+    let first = runtime.begin(&request).unwrap();
+    let a = runtime.params_for_turn(&first, &request).unwrap();
+    assert_eq!(a["workingDirectory"], json!(repo));
+    let second = runtime.begin(&request).unwrap();
+    let b = runtime.params_for_turn(&second, &request).unwrap();
+    let work = std::path::Path::new(b["workingDirectory"].as_str().unwrap());
+    assert_ne!(work, repo);
+    std::fs::write(work.join("change"), "new").unwrap();
+    for turn in [&second, &first] {
+        PersistentConversationRuntime::finish(
+            turn,
+            PersistentTerminal {
+                ok: true,
+                payload: json!({"ok":true,"sessionId":"fixture","output":"ok"}),
+            },
+        )
+        .unwrap();
+        assert!(
+            turn.store
+                .list_write_scopes(&turn.scope.conversation_id)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert_eq!(std::fs::read_to_string(repo.join("change")).unwrap(), "new");
+    assert!(!work.exists());
+    assert!(
+        second
+            .store
+            .private_runtime_binding(&second.scope.conversation_id, &second.scope.membership_id)
+            .unwrap()
+            .is_none_or(|b| b.runtime_session_id.is_empty())
     );
 }

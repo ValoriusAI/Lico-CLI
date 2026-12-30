@@ -331,6 +331,7 @@ impl CallbackDecision {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RoomVerbKind {
+    PeerRecall,
     Tail,
     Say,
     Board,
@@ -339,6 +340,7 @@ pub enum RoomVerbKind {
 impl RoomVerbKind {
     pub const fn action(self) -> &'static str {
         match self {
+            Self::PeerRecall => "room.peer-recall",
             Self::Tail => "room.tail",
             Self::Say => "room.say",
             Self::Board => "room.board",
@@ -347,6 +349,7 @@ impl RoomVerbKind {
 
     pub const fn tool_name(self) -> &'static str {
         match self {
+            Self::PeerRecall => "lico_peer_recall",
             Self::Tail => "lico_tail",
             Self::Say => "lico_say",
             Self::Board => "lico_board",

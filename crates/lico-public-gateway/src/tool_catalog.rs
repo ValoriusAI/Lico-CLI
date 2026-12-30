@@ -4,7 +4,12 @@ use serde_json::Value;
 
 pub const SUBAGENT_NAMES: &[&str] = &["lico_subagents_list", "lico_subagent_probe"];
 
-const ROOM_BASE: &[&str] = &["lico_subagents_list", "lico_subagent_probe", "lico_board"];
+const ROOM_BASE: &[&str] = &[
+    "lico_subagents_list",
+    "lico_subagent_probe",
+    "lico_board",
+    "lico_peer_recall",
+];
 pub const REMOTE_TOOL_NAMES: &[&str] =
     &lico_application::room::with_room_names::<{ ROOM_BASE.len() + MCP_ROOM_COUNT }>(ROOM_BASE);
 
@@ -41,6 +46,14 @@ pub fn admitted_catalog(value: &Value) -> Result<Vec<Value>> {
                     && schema["properties"].is_object(),
                 "mcp_cli_catalog_invalid"
             );
+            if name == "lico_peer_recall" {
+                let expected = lico_application::room::recall_tool();
+                ensure!(
+                    expected["inputSchema"] == *schema
+                        && expected["annotations"] == tool["annotations"],
+                    "mcp_cli_catalog_invalid"
+                );
+            }
             if name == "lico_board" {
                 ensure!(
                     board_tool()["inputSchema"] == *schema,

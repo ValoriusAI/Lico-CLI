@@ -1,7 +1,7 @@
 # Lico CLI
 
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue?style=flat-square)](LICENSE)
-[![Version: 0.6.1](https://img.shields.io/badge/version-0.6.1-e9bc4c?style=flat-square)](https://github.com/ValoriusAI/Lico-CLI/releases/latest)
+[![Version: 0.6.2](https://img.shields.io/badge/version-0.6.2-e9bc4c?style=flat-square)](https://github.com/ValoriusAI/Lico-CLI/releases/latest)
 [![Rust: 1.95.0](https://img.shields.io/badge/rust-1.95.0-3a2d84?style=flat-square)](rust-toolchain.toml)
 
 Lico CLI is the standalone command-line client and native Rust engine behind the `lico` program and its process entry points. It owns the Rust workspace for [Lico](https://lico.chat/): the client kernel, local state and conversation stores, agent adapters, model catalog and quota inspection, gateways, workflow and collaboration runtimes, and publishable crates.
@@ -13,8 +13,8 @@ The Flutter desktop client lives in [Lico](https://github.com/ValoriusAI/Lico) (
 Download the latest release archive and its `.sha256` digest from [GitHub Releases](https://github.com/ValoriusAI/Lico-CLI/releases/latest), verify the checksum, and place `lico` on your `PATH`:
 
 ```sh
-shasum -a 256 -c licoup-0.6.1-aarch64-apple-darwin.tar.gz.sha256
-tar -xzf licoup-0.6.1-aarch64-apple-darwin.tar.gz lico
+shasum -a 256 -c licoup-0.6.2-aarch64-apple-darwin.tar.gz.sha256
+tar -xzf licoup-0.6.2-aarch64-apple-darwin.tar.gz lico
 ```
 
 If you already installed Lico Desktop on macOS, you can also expose the bundled `lico` CLI directly from **Settings** inside the desktop app.

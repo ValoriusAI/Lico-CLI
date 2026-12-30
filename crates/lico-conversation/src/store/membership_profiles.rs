@@ -33,7 +33,9 @@ impl ConversationStore {
                  ON CONFLICT(conversation_id, membership_id, lane) DO UPDATE SET
                    availability='available', safe_reason=NULL,
                    runtime_session_id=excluded.runtime_session_id,
-                   runtime_conversation_path=COALESCE(excluded.runtime_conversation_path, runtime_bindings.runtime_conversation_path),
+                   runtime_conversation_path=CASE WHEN excluded.runtime_session_id IS runtime_bindings.runtime_session_id
+                     THEN COALESCE(excluded.runtime_conversation_path,runtime_bindings.runtime_conversation_path)
+                     ELSE excluded.runtime_conversation_path END,
                    working_directory=COALESCE(excluded.working_directory, runtime_bindings.working_directory)",
                 params![
                     new_id("runtime"),

@@ -104,6 +104,49 @@ Shortened method names in a row reuse the full prefix of its first name.
 The adapter, conversation and strategy action documents remain owned by their
 respective application ports. Do not pass a client-selected data root per call.
 
+### Session continuity
+
+Use `client.conversation.execute` with
+`{"action":"conversation.continuity.receipt","conversationId":"…"}` or send
+that object to `lico conversation execute --stdin-json true --json`.
+The read-only result contains the most recent settlement for each membership.
+It reports the rotation reason, thresholds, context tokens, state-card revision,
+brief and delta byte counts, pre-compaction status and cumulative modified file
+count. It excludes prompts, paths and native identifiers.
+
+New sessions receive a frozen operator profile, same-directory or same-repository agreements, active blackboard decisions and
+up to five recent sessions. The optional settings field `operatorProfile` is
+plain text. Claude Code and Codex use native instruction channels. Other
+adapters receive a first-turn `<lico-state-card>` block. Subsequent changes use at most 120
+UTF-8 bytes at the end of the request. Both MCP transports expose one read-only
+`lico_peer_recall` tool. Supply `sourceConversationId` for `Current` agreements
+and blackboard decisions, add `eventId` for finalized public text, or use
+a case-sensitive `query` with an optional `limit` (1–50). With `runId`, use
+`query` to search a scrubbed run, or `startIndex` and `endIndex` to slice
+up to 200 records. A cursor continues the current search or slice.
+It requires an active caller and
+the same human owner. A blind binding on either side yields `ScopeDenied`.
+Revoked sources yield `SourceRevoked`.
+
+| Live five-hour quota used | Cold threshold | Warm threshold | Handoff byte ceiling |
+| --- | ---: | ---: | ---: |
+| Below 50% or unavailable | 32,000 | 128,000 | 6,000 |
+| 50% through 80% without available Luna Reserve | 24,000 | 96,000 | 3,000 |
+| Above 80% | 16,000 | 64,000 | 1,500 |
+
+Available Luna Reserve keeps the middle band at normal thresholds. Local cache
+expiry estimates are ten minutes for Codex and five minutes for other agents.
+A cold swap requires both expiry and the cold threshold. Reaching the warm
+threshold also triggers a swap. The previous session is archived only after
+successful replacement. The canonical conversation stays open.
+
+At 32,000 tokens below the warm threshold the host stores a deterministic
+brief. With a configured `continuityBypassModel` in settings or available
+Luna Reserve (`gpt-reserve`), the host can summarize that brief asynchronously
+through the authenticated local Lico gateway. Without gateway access the
+local brief remains available. Byte ceilings conservatively bound the added
+tokens for byte-fallback tokenizers.
+
 ### Dynamic Room
 
 Use `client.conversation.execute` with an `action` below, or pass the same
@@ -124,17 +167,13 @@ object on stdin to `lico conversation execute --stdin-json true --json`.
   is already running, an explicit model or effort waits for the next turn
   boundary rather than being dropped by a text-only steer.
 - `conversation.room.capabilities` returns a closed `flr.catalog.v1` document
-  at `/result` of the application envelope. The same seventeen tool schemas
-  are available through `lico mcp stdio --caller <provider>` and the
-  optional public gateway: eight observers (`roster`, `blackboard_read`,
-  `run_status`, `runs_list`, `wait`, `sandbox_inspect`, `context_search`,
-  `context_slice`) marked `effect: false`, and nine mutators (`summon`,
-  `run_cancel`, `run_approve`, `sandbox_prepare`, `sandbox_verify`,
-  `sandbox_promote`, `sandbox_discard`, `blackboard_write`,
-  `blackboard_patch`) marked `effect: true`. The catalog tags every entry with
-  `control: false`. Room effects require the active Assistant's conversation
-  and membership scope. Only observers are replayable.
-- For `summon`, `runs.list`, `run.status`, `wait` and all three blackboard
+  at `/result` of the application envelope. The native catalog retains seventeen
+  operations for CLI and RPC compatibility. MCP exposes seven Prism operations
+  (`roster`, `summon`, `run_status`, `runs_list`, `wait`, `run_cancel` and
+  `run_approve`), two target inventory tools, `lico_board` and `lico_peer_recall`.
+  Local stdio also exposes `lico_say`. The Assistant authorizes room effects.
+- For `summon`, `roster`, `runs.list`, `run.status`, `run.cancel`,
+  `run.approve`, `wait` and all three blackboard
   actions, omit `conversationId` to use the caller's bound room or the local
   default group. `room` is an alias. A bound MCP caller cannot switch rooms.
   Only use one spelling of a field per request.
@@ -207,7 +246,10 @@ object on stdin to `lico conversation execute --stdin-json true --json`.
   profile ID), `allowBlocker` (only with `verifyProfile`) and `contextRefs`
   (up to 16 server-issued context references). Only text from referenced
   events in the same conversation is included, in request order. Worktrees
-  are optional for every model. The default `timeoutMs: 0` has no deadline.
+  are optional for every model. For specialists, omitted or zero `timeoutMs`
+  selects a 900,000 ms idle window. Incoming protocol frames and stream
+  events restart that window. A silent run returns `prism_idle_timeout` and
+  requests cancellation of its identified native turn.
   When `freshSession` is omitted, a busy seat or a change between two
   specified working directories starts an isolated session and preserves
   the original binding. Explicit `false` returns `prism_session_busy` on
@@ -284,6 +326,16 @@ object on stdin to `lico conversation execute --stdin-json true --json`.
   gone or already answered fails with `prism_approval_not_found`. The Owner and
   delegated runs are refused with `prism_scope_denied`, so a decision marked
   `by: assistant` always came through this operation.
+- Use a real repository directory as `cwd`. A read-only specialist runs in
+  place with writes denied. Writable workcards claim `scope` (default `["."]`)
+  until settlement, cancellation or recovery. A single writer or disjoint writers
+  run in place after a LayerFS baseline snapshot. Overlapping writers run in a
+  separate session and temporary workspace with a shared build cache. Successful
+  edits are compared against the initial snapshot and current checkout.
+  `isolation` reports the tier, baseline, checkpoint, applied paths and conflicts
+  where applicable. Conflicts retain a Telostate blob handle and never replace
+  divergent live files. Only fresh specialist sessions receive a bounded wake
+  context. Manual sandbox operations remain available through native CLI/RPC.
 - `conversation.room.sandbox.prepare` takes `sourceDirectory`, optionally
   `conversationId`, `specialist` and `allowedPaths` relative to the source.
   It returns a detached `workingDirectory`, `sandboxId` and `baselineCommit`.

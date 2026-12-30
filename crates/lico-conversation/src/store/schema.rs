@@ -188,6 +188,7 @@ fn ensure_current_layout(connection: &Connection) -> StoreResult<()> {
     connection.execute_batch(blind_room_bindings::TABLE)?;
     connection.execute_batch(prism::TABLES)?;
     connection.execute_batch(native_sessions::TABLE)?;
+    connection.execute_batch(rotation::TABLES)?;
     connection.execute_batch(admission_keys::TABLE)?;
     ensure_column(connection, "event_parts", "execution_kind", "TEXT")?;
     ensure_column(

@@ -22,23 +22,17 @@
         { "const": "lico_subagents_list" },
         { "const": "lico_subagent_probe" },
         { "const": "lico_board" },
+        { "const": "lico_peer_recall" },
         { "const": "lico_prism_roster" },
         { "const": "lico_prism_summon" },
         { "const": "lico_prism_run_status" },
-        { "const": "lico_prism_sandbox_prepare" },
-        { "const": "lico_prism_sandbox_inspect" },
-        { "const": "lico_prism_sandbox_verify" },
-        { "const": "lico_prism_sandbox_promote" },
-        { "const": "lico_prism_sandbox_discard" },
-        { "const": "lico_prism_context_search" },
-        { "const": "lico_prism_context_slice" },
         { "const": "lico_prism_runs_list" },
         { "const": "lico_prism_wait" },
         { "const": "lico_prism_run_cancel" },
         { "const": "lico_prism_run_approve" }
       ],
-      "minItems": 17,
-      "maxItems": 17
+      "minItems": 11,
+      "maxItems": 11
     },
     "receiptSchema": { "const": "licoup.subagent.receipt.v3" }
   }

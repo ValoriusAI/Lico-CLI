@@ -103,6 +103,11 @@ impl ColdRecoverableConversationStore for ConversationStore {
             Ok(report)
         })
         .and_then(|mut report| {
+            let pending=self.with_connection(|db|{
+                let mut q=db.prepare("SELECT d.conversation_id,d.id FROM direct_workspace_writers w JOIN conversation_dispatches d ON d.id=w.dispatch_id WHERE d.state IN ('completed','failed','cancelled')")?;
+                Ok(q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
+            })?;
+            for (room,id) in pending {self.release_direct_writer(&room,&id)?;}
             let boot = self.recover_telostate_tasks_on_boot()?;
             report.telostate_resumed = boot.resumable.len();
             report.telostate_in_doubt = boot.in_doubt.len();
@@ -122,6 +127,10 @@ impl ConversationStore {
             let interrupted = super::prism::recover(&tx)?;
             tx.commit()?;
             Ok(interrupted)
+        })
+        .and_then(|count| {
+            self.release_prism_claims(None)?;
+            Ok(count)
         })
     }
 

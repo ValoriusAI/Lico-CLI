@@ -217,6 +217,9 @@ assert "CODEX_CLI_PATH" not in os.environ
 assert "LICOUP_HOME" not in os.environ
 WORKSPACE = "{ws}"
 next_cb_id = 1
+# A resident callback may publish its notice before the acknowledgement
+# reaches stdin. Preserve concurrent host requests for the main loop.
+pending_requests = []
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -232,6 +235,9 @@ def call_host(method, params):
         if not raw:
             raise RuntimeError("EOF waiting for host reply")
         msg = json.loads(raw)
+        if "method" in msg:
+            pending_requests.append(msg)
+            continue
         if msg.get("id") == cb_id:
             if "error" in msg:
                 return {{"error": msg["error"]}}
@@ -287,11 +293,16 @@ def make_page(generation, badge_count, summary_status, detail_text):
         ]
     }}
 
-for raw in sys.stdin:
-    line = raw.strip()
-    if not line:
-        continue
-    req = json.loads(line)
+while True:
+    if pending_requests:
+        req = pending_requests.pop(0)
+    else:
+        raw = sys.stdin.readline()
+        if not raw:
+            break
+        if not raw.strip():
+            continue
+        req = json.loads(raw)
     req_id = req.get("id")
     method = req.get("method")
     params = req.get("params") or {{}}

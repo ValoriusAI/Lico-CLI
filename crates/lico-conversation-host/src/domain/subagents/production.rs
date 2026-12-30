@@ -182,6 +182,82 @@ impl ConversationHostPort for NativeConversationHost {
         verb: &str,
         arguments: &Map<String, Value>,
     ) -> Result<Value, SubagentError> {
+        if verb == "peer-recall" {
+            let (Some(room), Some(member), Some(source)) = (
+                caller.conversation_id.as_deref(),
+                caller.membership_id.as_deref(),
+                arguments
+                    .get("sourceConversationId")
+                    .and_then(Value::as_str),
+            ) else {
+                return Ok(json!({"status":"ScopeDenied"}));
+            };
+            let unavailable = || retryable("conversation_state_unavailable", "conversation/read");
+            let root = lico_foundation::platform::paths::portable_data_dir_read_only()
+                .map_err(|_| unavailable())?;
+            use crate::domain::conversation::history::prism;
+            use lico_conversation::store::rotation::{Recall, RecallRequest, recall_request};
+            if !lico_application::room::accepts_recall(arguments) {
+                return Err(permanent("invalid_request", "schema/validate"));
+            }
+            let query = arguments.get("query").and_then(Value::as_str);
+            let run = arguments.get("runId").and_then(Value::as_str);
+            let request = if let Some(id) = run {
+                RecallRequest::Run(id)
+            } else if let Some(id) = arguments.get("eventId").and_then(Value::as_str) {
+                RecallRequest::Event(id)
+            } else if let Some(query) = query {
+                RecallRequest::Search {
+                    query,
+                    limit: arguments
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .unwrap_or(10),
+                }
+            } else {
+                RecallRequest::Current
+            };
+            let result = recall_request(
+                &root,
+                room,
+                member,
+                caller.provider_id.as_str(),
+                source,
+                request,
+            )
+            .map_err(|_| unavailable())?;
+            if let Recall::Run(native) = result {
+                let unavailable = || permanent("prism_context_unavailable", "conversation/read");
+                let run = run.ok_or_else(unavailable)?;
+                #[derive(serde::Deserialize)]
+                struct Window {
+                    start: u64,
+                    end: u64,
+                    revision: String,
+                }
+                let pos: Window =
+                    serde_json::from_str(&native.window).map_err(|_| unavailable())?;
+                let window = lico_a4aa_bridge::prism_artifacts::ArtifactScope {
+                    session: native.session,
+                    turn: native.turn,
+                    revision: pos.revision,
+                    start: pos.start,
+                    end: pos.end,
+                };
+                let mut scope = prism::RunReadScope::new(member, source, run, &native.agent);
+                scope.window = Some(&window);
+                let mut args = arguments.clone();
+                args.insert("conversationId".into(), json!(source));
+                return if query.is_some() {
+                    prism::search(&scope, &args)
+                } else {
+                    prism::slice(&scope, &args)
+                }
+                .map_err(|_| unavailable());
+            }
+            return serde_json::to_value(result).map_err(|_| unavailable());
+        }
         let mut payload = arguments.clone();
         payload.remove("caller");
         payload.insert("action".to_owned(), json!(format!("room.{verb}")));

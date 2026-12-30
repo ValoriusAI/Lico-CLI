@@ -514,6 +514,10 @@ pub(super) fn delete_conversation_events(
     connection: &impl CountedSqlite,
     conversation_id: &str,
 ) -> StoreResult<()> {
+    connection.execute(
+        "DELETE FROM rotation_sessions WHERE conversation_id=?1",
+        [conversation_id],
+    )?;
     if table_exists(connection, "prism_runs")? {
         connection.execute(
             "DELETE FROM prism_runs WHERE conversation_id=?1",

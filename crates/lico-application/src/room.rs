@@ -131,6 +131,7 @@ pub const CAPABILITIES: &[RoomCapability] = &[
         effect: false,
         description: "Inspect local specialists, model tiers, reasoning efforts, cached quota and worktrees. Set refreshModels to query installed model lists.",
         fields: &[
+            ("room", Text),
             ("conversationId", Text),
             ("agentId", Text),
             ("refreshModels", Flag),
@@ -375,11 +376,12 @@ pub const CAPABILITIES: &[RoomCapability] = &[
         effect: true,
         description: "Cancel an unsettled room run, notify its live native session if known, and release its seat.",
         fields: &[
+            ("room", Text),
             ("conversationId", Text),
             ("runId", Text),
             ("reason", BoundedText(256)),
         ],
-        required: &["conversationId", "runId"],
+        required: &["runId"],
     },
     RoomCapability {
         operation: RunApprove,
@@ -388,6 +390,7 @@ pub const CAPABILITIES: &[RoomCapability] = &[
         effect: true,
         description: "Settle one pendingApprovals entry of a run, once. The user sees your reason, and for an allow also how it can be done safely. An allow is taken only for a request whose risk is low; leave every other one to the user.",
         fields: &[
+            ("room", Text),
             ("conversationId", Text),
             ("runId", Text),
             ("approvalId", Text),
@@ -395,13 +398,7 @@ pub const CAPABILITIES: &[RoomCapability] = &[
             ("reason", BoundedText(400)),
             ("feasibility", BoundedText(400)),
         ],
-        required: &[
-            "conversationId",
-            "runId",
-            "approvalId",
-            "decision",
-            "reason",
-        ],
+        required: &["runId", "approvalId", "decision", "reason"],
     },
 ];
 
@@ -411,7 +408,7 @@ impl RoomOperation {
     }
 }
 
-pub const MCP_ROOM_COUNT: usize = CAPABILITIES.len() - 3;
+pub const MCP_ROOM_COUNT: usize = CAPABILITIES.len() - 10;
 
 pub fn mcp_capabilities() -> impl Iterator<Item = &'static RoomCapability> {
     CAPABILITIES
@@ -429,6 +426,53 @@ const BOARD_FIELDS: &[(&str, Field)] = &[
     ("expectedRevision", Timeout),
     ("expectedSectionRevision", Timeout),
 ];
+
+const RECALL_FIELDS: &[(&str, Field)] = &[
+    ("sourceConversationId", BoundedText(256)),
+    ("eventId", BoundedText(256)),
+    ("runId", BoundedText(256)),
+    ("query", BoundedText(256)),
+    ("limit", Range(1, 50)),
+    ("startIndex", Timeout),
+    ("endIndex", Timeout),
+    ("cursor", BoundedText(4096)),
+];
+pub fn recall_tool() -> Value {
+    let properties: Map<_, _> = RECALL_FIELDS
+        .iter()
+        .map(|(key, f)| (key.to_string(), f.schema()))
+        .collect();
+    json!({"name":"lico_peer_recall","description":"Read same-owner agreements and board decisions. Use eventId for public text, query for literal search, or runId for scrubbed search and slices.",
+        "annotations":{"readOnlyHint":true,"openWorldHint":false},
+        "inputSchema":{"type":"object","additionalProperties":false,"properties":properties,"required":["sourceConversationId"]}})
+}
+pub fn accepts_recall(args: &Map<String, Value>) -> bool {
+    if !args.contains_key("sourceConversationId")
+        || !args.iter().all(|(key, val)| {
+            RECALL_FIELDS
+                .iter()
+                .any(|(k, f)| k == key && f.accepts(val))
+        })
+    {
+        return false;
+    }
+    if args.contains_key("eventId") {
+        return args.len() == 2;
+    }
+    let query = args.contains_key("query");
+    let run = args.contains_key("runId");
+    let cursor = args.contains_key("cursor");
+    let indexed = args.contains_key("startIndex") || args.contains_key("endIndex");
+    let start = args.get("startIndex").and_then(Value::as_u64).unwrap_or(0);
+    let end = args
+        .get("endIndex")
+        .and_then(Value::as_u64)
+        .or_else(|| start.checked_add(50));
+    (!args.contains_key("limit") || query)
+        && (!cursor || run)
+        && (!indexed
+            || run && !cursor && !query && end.is_some_and(|n| n > start && n - start <= 200))
+}
 
 pub fn board_tool() -> Value {
     let properties: Map<_, _> = BOARD_FIELDS
@@ -597,7 +641,16 @@ impl RoomCapability {
     pub const fn exposed(&self) -> bool {
         !matches!(
             self.operation,
-            BlackboardRead | BlackboardWrite | BlackboardPatch
+            BlackboardRead
+                | BlackboardWrite
+                | BlackboardPatch
+                | Prepare
+                | Inspect
+                | Verify
+                | Promote
+                | Discard
+                | ContextSearch
+                | ContextSlice
         )
     }
 

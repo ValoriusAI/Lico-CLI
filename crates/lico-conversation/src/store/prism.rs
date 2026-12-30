@@ -3,6 +3,10 @@ use anyhow::ensure;
 use serde_json::json;
 
 pub(super) const TABLES: &str = "
+CREATE TABLE IF NOT EXISTS direct_workspace_writers (
+  dispatch_id TEXT PRIMARY KEY REFERENCES conversation_dispatches(id) ON DELETE CASCADE,
+  repo_root TEXT NOT NULL, paths TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS prism_runs (
   id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
   root_id TEXT NOT NULL, parent_id TEXT, actor_id TEXT NOT NULL,
@@ -960,6 +964,10 @@ impl ConversationStore {
             tx.commit()?;
             Ok(event)
         })
+        .and_then(|event| {
+            self.release_prism_claims(Some(end.run_id))?;
+            Ok(event)
+        })
     }
 
     pub fn prism_run(
@@ -1168,6 +1176,9 @@ impl ConversationStore {
                 "eventId": event_id,
                 "reason": safe_reason,
             }))
+        }).and_then(|receipt| {
+            self.release_prism_claims(Some(id))?;
+            Ok(receipt)
         })
     }
 }
@@ -1204,6 +1215,98 @@ impl ConversationStore {
             terminate(&tx, id, "failed", code)?;
             tx.commit()?;
             Ok(())
+        })?;
+        self.release_prism_claims(Some(id))
+    }
+
+    // SQLite and Telostate commit independently. Keep cleanup_pending set until
+    // both releases succeed so an interrupted cleanup is retried at host boot.
+    pub(super) fn release_prism_claims(&self, run: Option<&str>) -> StoreResult<()> {
+        let pending = self.with_connection(|db| {
+            let mut q = db.prepare("SELECT conversation_id,id,json_extract(contract_json,'$.handoff.taskId'),
+                json_type(contract_json,'$.writeScope')='array'
+                FROM prism_runs WHERE settled_at IS NOT NULL AND cleanup_pending=1 AND (?1 IS NULL OR id=?1)")?;
+            Ok(q.query_map([run], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,
+                r.get::<_,Option<String>>(2)?,r.get::<_,Option<bool>>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        for (room, id, handoff, claimed) in pending {
+            if let Some(task) = handoff {
+                self.release_write_scope(&room, &task)?;
+            } else if claimed == Some(true) {
+                self.release_write_scope(&room, &id)?;
+            }
+            self.with_connection(|db| {
+                db.execute("UPDATE prism_runs SET cleanup_pending=0 WHERE id=?", [&id])?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn prism_model_changed(
+        &self,
+        room: &str,
+        seat: &str,
+        native: &str,
+        model: &str,
+    ) -> StoreResult<bool> {
+        self.with_connection(|db|{
+            let prior=db.query_row("SELECT json_extract(contract_json,'$.model') FROM prism_runs WHERE conversation_id=? AND seat_id=? AND native_session_id=? AND state='completed' AND json_extract(contract_json,'$.model') IS NOT NULL ORDER BY settled_at DESC LIMIT 1",params![room,seat,native],|row|row.get::<_,String>(0)).optional()?;
+            Ok(prior.is_some_and(|old|old!=model))
+        })
+    }
+
+    pub fn reserve_direct_writer(
+        &self,
+        dispatch: &str,
+        root: &Path,
+        paths: &[String],
+    ) -> StoreResult<()> {
+        self.with_connection(|db| {
+            db.execute(
+                "INSERT INTO direct_workspace_writers(dispatch_id,repo_root,paths) VALUES(?,?,?)",
+                params![
+                    dispatch,
+                    root.to_str()
+                        .ok_or_else(|| anyhow!("invalid_working_directory"))?,
+                    serde_json::to_string(paths)?
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn release_direct_writer(&self, room: &str, id: &str) -> StoreResult<()> {
+        self.release_write_scope(room, id)?;
+        self.with_connection(|db| {
+            db.execute(
+                "DELETE FROM direct_workspace_writers WHERE dispatch_id=?",
+                [id],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn prism_writer_overlaps(&self, root: &str, paths: &[String]) -> StoreResult<bool> {
+        self.with_connection(|db| {
+            let mut q = db.prepare(
+                "SELECT json_extract(contract_json,'$.writeScope') FROM prism_runs
+                WHERE settled_at IS NULL AND json_extract(contract_json,'$.repoRoot')=?1
+                AND json_type(contract_json,'$.writeScope')='array'
+                UNION ALL SELECT paths FROM direct_workspace_writers WHERE repo_root=?1",
+            )?;
+            let mut rows = q.query([root])?;
+            while let Some(row) = rows.next()? {
+                let existing: Vec<String> = serde_json::from_str(&row.get::<_, String>(0)?)?;
+                if paths.iter().any(|a| {
+                    existing
+                        .iter()
+                        .any(|b| telostate_bridge::scopes_overlap(a, b))
+                }) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         })
     }
 }
@@ -1252,7 +1355,7 @@ fn settle(tx: &Connection, end: &PrismTerminal<'_>) -> StoreResult<Option<String
     let id = end.run_id;
     let session = end.session.map(str::trim).filter(|s| !s.is_empty());
     let turn = end.turn.map(str::trim).filter(|s| !s.is_empty());
-    if tx.execute("UPDATE prism_runs SET state=?2,failure_code=?3,private_result=?4,native_session_id=COALESCE(?5,native_session_id),native_turn_id=COALESCE(?6,native_turn_id),context_window=COALESCE(?9,context_window),result_event_id=?7,updated_at=?8,settled_at=?8,lineage_digest=NULL WHERE id=?1 AND settled_at IS NULL",params![id,end.state,end.failure_code,end.private_result,session,turn,event,now,end.context_window])?==0{return Ok(None)}
+    if tx.execute("UPDATE prism_runs SET state=?2,failure_code=?3,private_result=?4,native_session_id=COALESCE(?5,native_session_id),native_turn_id=COALESCE(?6,native_turn_id),context_window=COALESCE(?9,context_window),result_event_id=?7,updated_at=?8,settled_at=?8,cleanup_pending=CASE WHEN json_type(contract_json,'$.writeScope')='array' OR json_type(contract_json,'$.handoff.taskId')='text' THEN 1 ELSE 0 END,lineage_digest=NULL WHERE id=?1 AND settled_at IS NULL",params![id,end.state,end.failure_code,end.private_result,session,turn,event,now,end.context_window])?==0{return Ok(None)}
     let (room, seat, posture): (String, String, String) = tx.query_row(
         "SELECT conversation_id,seat_id,posture FROM prism_runs WHERE id=?1",
         [id],

@@ -1,10 +1,55 @@
 //! One launch boundary for local conversations, Prism and inbound host turns.
 use lico_foundation::platform::process_supervisor::launch_context::{self, AgentLaunchGuard};
+use orditela_sandbox::{Adapter, Domain, Isolation};
 use orditela_sdk::{
     defense::{self, CommandDefensePolicy},
     runner::{CoreRunner, RunnerError},
 };
 use serde_json::Value;
+use std::process::Stdio;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Workspace {
+    ReadOnly,
+    Writable {
+        root: PathBuf,
+        cache: Option<PathBuf>,
+    },
+}
+
+struct Confinement {
+    adapter: Box<dyn Adapter + Send + Sync>,
+    domain: Domain,
+    spec: Isolation,
+}
+impl Workspace {
+    fn confinement(&self) -> Result<Confinement, GuardError> {
+        let refused = |_| GuardError::Rejected("workspace_confinement_unavailable".into());
+        let domain = match self {
+            Self::ReadOnly => Domain::read_only(),
+            Self::Writable { root, cache } => {
+                let domain = Domain::writable(root, Default::default()).map_err(refused)?;
+                match cache {
+                    Some(dir) => domain.with_extra_writable_root(dir).map_err(refused)?,
+                    None => domain,
+                }
+            }
+        };
+        let spec = Isolation {
+            net_deny: false,
+            no_children: false,
+            scrub_env: false,
+            ..Isolation::strict()
+        };
+        let adapter = orditela_sandbox::platform().map_err(refused)?;
+        adapter.enforces(spec, &domain).map_err(refused)?;
+        Ok(Confinement {
+            adapter: Box::new(adapter),
+            domain,
+            spec,
+        })
+    }
+}
 use std::{
     fmt, fs, io,
     path::{Path, PathBuf},
@@ -50,6 +95,8 @@ fn local_policy(home: &Path) -> Result<CommandDefensePolicy, GuardError> {
 }
 
 struct Guard {
+    workspace: Option<Workspace>,
+    confinement: Option<Confinement>,
     profile: Profile,
     home: PathBuf,
     runner: CoreRunner,
@@ -91,6 +138,20 @@ impl AgentLaunchGuard for Guard {
             .env("PATH", path)
             .env(defense::ORDITELA_DEFENSE_SHIM_DIR_ENV, &self.shims)
             .env(POLICY_ENV, &self.encoded);
+        if let Some(Workspace::Writable {
+            cache: Some(dir), ..
+        }) = &self.workspace
+        {
+            command.env("CARGO_TARGET_DIR", dir);
+        }
+        if let Some(c) = &self.confinement {
+            let mut confined = c.adapter.wrap(c.spec, &c.domain, command);
+            confined
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            *command = confined;
+        }
     }
 
     fn permission_blocked(&self, frame: &Value) -> bool {
@@ -124,6 +185,16 @@ pub fn with_turn<T>(
     prompt: &str,
     dispatch: impl FnOnce() -> T,
 ) -> Result<T, GuardError> {
+    with_workspace(profile, home, workspace, prompt, None, dispatch)
+}
+pub fn with_workspace<T>(
+    profile: Profile,
+    home: &Path,
+    workspace: &Path,
+    prompt: &str,
+    access: Option<Workspace>,
+    dispatch: impl FnOnce() -> T,
+) -> Result<T, GuardError> {
     let policy = match profile {
         Profile::LocalInteractive => local_policy(home)?,
         Profile::InboundCloud => {
@@ -136,10 +207,12 @@ pub fn with_turn<T>(
     let exe = std::env::current_exe()?;
     let mut guards = GUARDS.lock().map_err(|_| GuardError::Registry)?;
     guards.retain(|weak| weak.strong_count() != 0);
-    let existing = guards
-        .iter()
-        .filter_map(Weak::upgrade)
-        .find(|g| g.home == home && g.profile == profile && g.runner.defense_policy() == &policy);
+    let existing = guards.iter().filter_map(Weak::upgrade).find(|g| {
+        g.workspace == access
+            && g.home == home
+            && g.profile == profile
+            && g.runner.defense_policy() == &policy
+    });
     let guard = if let Some(guard) = existing {
         guard
     } else {
@@ -151,6 +224,8 @@ pub fn with_turn<T>(
         let encoded = serde_json::to_string(runner.defense_policy())?;
         let shims = runner.install_path_shims(&exe, "defense-shim")?;
         let guard = Arc::new(Guard {
+            confinement: access.as_ref().map(Workspace::confinement).transpose()?,
+            workspace: access,
             home: home.to_owned(),
             profile,
             runner,
@@ -161,9 +236,14 @@ pub fn with_turn<T>(
         guards.push(Arc::downgrade(&guard));
         guard
     };
-    guard
-        .runner
-        .mount_workspace_defense_hooks(workspace, &exe)?;
+    if !matches!(
+        guard.workspace,
+        Some(Workspace::ReadOnly | Workspace::Writable { cache: Some(_), .. })
+    ) {
+        guard
+            .runner
+            .mount_workspace_defense_hooks(workspace, &exe)?;
+    }
     drop(guards);
     Ok(launch_context::with_guard(guard, dispatch))
 }
@@ -221,6 +301,46 @@ pub fn entry(args: &[String]) -> Option<i32> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_denies_read_only_writes_and_keeps_overlay_cache_writable() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        for writable in [false, true] {
+            let access = if writable {
+                Workspace::Writable {
+                    root: repo.path().into(),
+                    cache: Some(cache.path().into()),
+                }
+            } else {
+                Workspace::ReadOnly
+            };
+            let output = with_workspace(
+                Profile::LocalInteractive,
+                home.path(),
+                repo.path(),
+                "inspect",
+                Some(access),
+                || {
+                    let mut cmd = Command::new("/bin/sh");
+                    cmd.current_dir(repo.path()).args([
+                        "-c",
+                        r#"cat seed && echo ok > result && echo build > "$CARGO_TARGET_DIR/item""#,
+                    ]);
+                    fs::write(repo.path().join("seed"), "seed").unwrap();
+                    launch_context::current_guard().unwrap().configure(&mut cmd);
+                    cmd.output().unwrap()
+                },
+            )
+            .unwrap();
+            assert_eq!(output.stdout, b"seed", "{:?}", output.stderr);
+            assert_eq!(output.status.success(), writable, "{:?}", output.stderr);
+            assert_eq!(repo.path().join("result").exists(), writable);
+            assert_eq!(cache.path().join("item").exists(), writable);
+        }
+    }
 
     #[test]
     fn local_preferences_never_weaken_inbound_admission_or_runtime_protection() {

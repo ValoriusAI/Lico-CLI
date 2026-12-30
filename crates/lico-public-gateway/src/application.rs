@@ -185,6 +185,9 @@ impl McpApplication for SubagentMcpApplication {
         self.catalog.iter().any(|tool| tool["name"] == name)
     }
     fn validate_tool_arguments(&self, name: &str, arguments: &Map<String, Value>) -> bool {
+        if name == "lico_peer_recall" {
+            return self.has_tool(name) && lico_application::room::accepts_recall(arguments);
+        }
         if name == "lico_board" {
             return self.has_tool(name)
                 && lico_application::room::board_request(arguments).is_some();
@@ -454,7 +457,7 @@ mod tests {
         caller.authenticated = true;
         arguments.insert("verifyArgs".to_owned(), json!(["check"]));
         assert!(!app.validate_tool_arguments(inspect, &arguments));
-        assert!(app.validate_tool_arguments("lico_prism_sandbox_verify", &arguments));
+        assert!(!app.validate_tool_arguments("lico_prism_sandbox_verify", &arguments));
         assert_eq!(
             app.invoke_native(&caller, inspect, &arguments)
                 .unwrap_err()
@@ -472,6 +475,7 @@ mod tests {
         partial.push(lico_application::room::CAPABILITIES[0].tool());
         assert!(admitted_catalog(&json!({"tools":partial})).is_err());
         tools.push(lico_application::room::board_tool());
+        tools.push(lico_application::room::recall_tool());
         tools
             .extend(lico_application::room::mcp_capabilities().map(|descriptor| descriptor.tool()));
         let catalog = admitted_catalog(&json!({"tools":tools})).unwrap();
@@ -481,8 +485,8 @@ mod tests {
                 lico_application::room::RoomCapability::by_name(entry["name"].as_str()?)
             })
             .collect::<Vec<_>>();
-        assert_eq!(rooms.len(), 14);
-        assert_eq!(rooms.iter().filter(|room| !room.effect).count(), 7);
+        assert_eq!(rooms.len(), 7);
+        assert_eq!(rooms.iter().filter(|room| !room.effect).count(), 4);
         assert_eq!(
             catalog
                 .iter()
@@ -496,14 +500,14 @@ mod tests {
         let mut mixed = tools.clone();
         let verify = mixed
             .iter_mut()
-            .find(|tool| tool["name"] == "lico_prism_sandbox_verify")
+            .find(|tool| tool["name"] == "lico_prism_summon")
             .unwrap();
         verify["effect"] = json!(false);
         assert!(admitted_catalog(&json!({"tools":mixed})).is_err());
         let mut mixed = tools.clone();
         let inspect = mixed
             .iter_mut()
-            .find(|tool| tool["name"] == "lico_prism_sandbox_inspect")
+            .find(|tool| tool["name"] == "lico_prism_roster")
             .unwrap();
         inspect["inputSchema"]["properties"]["verifyArgs"] = json!({"type":"array"});
         assert!(admitted_catalog(&json!({"tools":mixed})).is_err());

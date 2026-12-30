@@ -606,7 +606,7 @@ fn wave2_aor_workcard_and_workflow_boundaries_enforce_idle_spin_and_retry_circui
     // - "INTERNAL_TOOLS": simulates multiple internal tool calls inside a single turn and succeeds with output -> ALLOWED!
     // - "EMPTY_SPIN": returns empty result string (`""`) with zero file/blackboard progress -> trips idle-spin after 3 turns!
     // - "HARD_FAIL": returns `is_error: true` -> trips retry-loop circuit breaker after 3 identical failures!
-    let claude_hits = home.root.join("workcard-claude.hits");
+    let claude_hits = home.workspace.join("workcard-claude.hits");
     let claude_bin = home.root.join("claude-boundary-synth");
     write_executable(
         &claude_bin,

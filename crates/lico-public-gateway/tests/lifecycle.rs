@@ -179,9 +179,13 @@ fn service_requires_an_explicit_cli_path() {
 }
 
 fn write_room_tools(fixture: &Fixture) -> Vec<Value> {
-    let tools = std::iter::once(lico_application::room::board_tool())
-        .chain(lico_application::room::mcp_capabilities().map(|entry| entry.tool()))
-        .collect::<Vec<_>>();
+    let tools = [
+        lico_application::room::board_tool(),
+        lico_application::room::recall_tool(),
+    ]
+    .into_iter()
+    .chain(lico_application::room::mcp_capabilities().map(|entry| entry.tool()))
+    .collect::<Vec<_>>();
     fs::write(
         fixture.root.join("room.json"),
         serde_json::to_vec(&tools).unwrap(),
@@ -215,7 +219,7 @@ fn gateway_registers_and_routes_the_complete_room_catalog() {
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
     );
     let published = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 9);
     assert_eq!(published.len(), 2 + tools.len());
     for tool in tools {
         assert!(

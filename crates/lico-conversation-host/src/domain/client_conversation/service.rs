@@ -429,11 +429,31 @@ impl ConversationService {
         if let (Some(rt), Some(mut request)) = (runtime, summon) {
             request["conversationId"] = json!(result.room_id);
             request["sourceEventIds"] = json!([result.event_id]);
+            let scope = params.handoff.as_ref().map_or(&params.scope, |h| &h.scope);
+            if !scope.is_empty() {
+                request["scope"] = json!(scope);
+            }
             if let Some(caller) = object.get("caller") {
                 request =
                     json!({"action":"conversation.room.mcp","caller":caller,"request":request});
             }
-            let response = super::dynamic_room::execute(&self.store, request, Some(rt))?;
+            let handoff =
+                result
+                    .task_id
+                    .as_ref()
+                    .map(|task| lico_conversation::store::PrismHandoff {
+                        task_id: task.clone(),
+                        event_id: result.event_id.clone(),
+                        collisions: result.collisions.clone(),
+                    });
+            let response =
+                super::dynamic_room::execute_with_handoff(&self.store, request, Some(rt), handoff);
+            if response.is_err()
+                && let Some(task) = &result.task_id
+            {
+                self.store.release_write_scope(&result.room_id, task)?;
+            }
+            let response = response?;
             result.run_id = response["runId"].as_str().map(str::to_owned);
             result.seat_id = response["seatId"].as_str().map(str::to_owned);
             result.session_id = response
@@ -800,6 +820,10 @@ impl ConversationService {
                 Ok(serde_json::to_value(
                     lico_conversation::room_verbs::room_board(&self.store, &params)?,
                 )?)
+            }
+            "conversation.continuity.receipt" => {
+                let room = required_string(object, "conversationId")?;
+                Ok(json!({"conversationId":room,"sessions":self.store.rotation_receipts(room)?}))
             }
             "conversation.get" => {
                 let conversation_id = required_string(object, "conversationId")?;
@@ -2129,6 +2153,7 @@ impl ConversationService {
             }
             guidance.push_str(&role.instructions);
         }
+        let stable_len = guidance.len();
         if let Some(host) = self.continuity.as_ref()
             && context.is_assistant
             && let Ok(extra) = host.compose_ingress_guidance(
@@ -2159,18 +2184,31 @@ impl ConversationService {
             }
             guidance.push_str(&room_context);
         }
-        if let Some(board) = super::dynamic_room::format_blackboard_context(
-            &self.store,
-            &context.turn.conversation_id,
-        )? {
+        // Portable sessions receive the board in the frozen state card, then
+        // only a bounded delta. Stores without a portable root have no card lane.
+        if self.store.portable_root().is_none()
+            && let Some(board) = super::dynamic_room::format_blackboard_context(
+                &self.store,
+                &context.turn.conversation_id,
+            )?
+        {
             if !guidance.is_empty() {
                 guidance.push_str("\n\n");
             }
             guidance.push_str(&board);
         }
+        // Live room and ingress facts belong to this request only. Never
+        // make them part of a pooled process launch identity.
+        let mut wire_text = context.source_content.clone();
+        if matches!(context.agent_id.as_str(), "claude-code" | "codex")
+            && guidance.len() > stable_len
+        {
+            let live = guidance.split_off(stable_len);
+            wire_text = format!("{}\n\n{wire_text}", live.trim());
+        }
         let delivery = crate::platform::runtime_adapters::compose_generated_instruction_delivery(
             &context.agent_id,
-            &context.source_content,
+            &wire_text,
             (!guidance.is_empty()).then_some(guidance.as_str()),
         )
         .map_err(anyhow::Error::msg)?;
@@ -2595,6 +2633,7 @@ fn ensure_allowed_fields(action: &str, object: &serde_json::Map<String, Value>) 
             "telosId",
             "releaseScopeTaskId",
         ],
+        "conversation.continuity.receipt" => &["action", "conversationId"],
         "conversation.get" => &["action", "conversationId", "includeNativeSessionReferences"],
         "conversation.events.page" => &[
             "action",

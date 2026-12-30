@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 mod approval;
 pub(super) mod events;
 use super::EventKind;
+pub(crate) mod layers;
 mod sandbox;
 pub(super) use sandbox::reconcile_sandboxes;
 
@@ -20,8 +21,17 @@ pub(super) mod runs;
 
 pub(super) fn execute(
     store: &ConversationStore,
+    request: Value,
+    runtime: Option<&Arc<dyn runs::PrismRuntime>>,
+) -> Result<Value> {
+    execute_with_handoff(store, request, runtime, None)
+}
+
+pub(super) fn execute_with_handoff(
+    store: &ConversationStore,
     mut request: Value,
     runtime: Option<&Arc<dyn runs::PrismRuntime>>,
+    handoff: Option<lico_conversation::store::PrismHandoff>,
 ) -> Result<Value> {
     use RoomOperation::*;
     let actor = if request["action"] == "conversation.room.mcp" {
@@ -151,10 +161,17 @@ pub(super) fn execute(
     }
     match operation {
         Roster => handle_room_roster(object),
-        Summon => runs::summon(store, object, &actor, runtime, |params| match runtime {
-            Some(rt) => rt.send(params),
-            None => crate::agent_port::send(params),
-        }),
+        Summon => runs::summon(
+            store,
+            object,
+            &actor,
+            runtime,
+            handoff,
+            |params| match runtime {
+                Some(rt) => rt.send(params),
+                None => crate::agent_port::send(params),
+            },
+        ),
         RunStatus | ContextSearch | ContextSlice => {
             let result = runs::read(store, operation, object, &actor, runtime)?;
             if operation == ContextSearch
@@ -780,7 +797,7 @@ fn part(kind: EventPartKind, content: String) -> NewEventPart {
         content,
     }
 }
-const SUMMON_TIMEOUT_MS: u64 = 0;
+const SUMMON_TIMEOUT_MS: u64 = 900_000;
 const READ_ONLY_BOUNDARY: &str = "[READ-ONLY SPECIALIST TURN: Inspect and report only. Do not create, modify, or delete any files or run mutating commands.]";
 
 fn apply_turn_policy(
@@ -792,11 +809,10 @@ fn apply_turn_policy(
     let timeout = object
         .get("timeoutMs")
         .and_then(Value::as_u64)
+        .filter(|ms| *ms > 0)
         .unwrap_or(SUMMON_TIMEOUT_MS);
     params["timeoutMs"] = json!(timeout);
-    if timeout == 0 {
-        params["timeoutUnbounded"] = json!(true);
-    }
+    params["idleTimeoutMs"] = json!(timeout);
     let permission = optional_str(object, "permissionMode");
     let interactive = matches!(permission, Some("ask" | "normal" | "plan"));
     if !interactive {
@@ -839,7 +855,7 @@ fn summon_with(
     object: &Map<String, Value>,
     send: impl FnOnce(&Value) -> Result<Value, crate::platform::runtime_adapters::RuntimeAdapterError>,
 ) -> Result<Value> {
-    runs::summon(store, object, &PrismActor::Owner, None, send)
+    runs::summon(store, object, &PrismActor::Owner, None, None, send)
 }
 
 /// Provider diagnostics are not assistant content. Keep a short first sentence,
@@ -996,18 +1012,6 @@ fn assemble_context_packet(
     instruction: &str,
 ) -> Result<String> {
     let mut packet = String::new();
-    if let Some(anchor) = store
-        .governance()
-        .ok()
-        .and_then(|gov| gov.format_anchor_context(conversation_id).ok().flatten())
-    {
-        packet.push_str(&anchor);
-        packet.push_str("\n\n");
-    }
-    if let Some(board) = format_blackboard_context(store, conversation_id)? {
-        packet.push_str(&board);
-        packet.push_str("\n\n");
-    }
     if source_event_ids.is_empty() {
         packet.push_str(instruction);
         return Ok(packet);
@@ -1291,7 +1295,7 @@ pub(super) fn execute_room_telos(
 mod tests {
     use super::*;
     #[test]
-    fn specialist_policy_keeps_interactive_requests_explicit_and_zero_unbounded() {
+    fn specialist_policy_keeps_interactive_requests_explicit_and_zero_uses_idle_default() {
         let policy = |agent: &str, object: Value| {
             let mut params = json!({});
             apply_turn_policy(&mut params, agent, object.as_object().unwrap(), false);
@@ -1299,7 +1303,7 @@ mod tests {
         };
         assert_eq!(
             policy("codex", json!({})),
-            json!({"allowAll":true,"approvalScope":"turn","approvalPolicy":"never","sandbox":"workspace-write","timeoutMs":0,"timeoutUnbounded":true})
+            json!({"allowAll":true,"approvalScope":"turn","approvalPolicy":"never","sandbox":"workspace-write","timeoutMs":900000,"idleTimeoutMs":900000})
         );
         assert_eq!(
             policy("codex", json!({"timeoutMs": 30_000}))["timeoutMs"],
@@ -1309,7 +1313,7 @@ mod tests {
             let request = policy("devin", json!({"permissionMode":mode,"timeoutMs":0}));
             assert_eq!(
                 request,
-                json!({"permissionMode":"normal","timeoutMs":0,"timeoutUnbounded":true})
+                json!({"permissionMode":"normal","timeoutMs":900000,"idleTimeoutMs":900000})
             );
         }
         for mode in ["auto", "autonomous", "bypass", "workspace-write"] {
@@ -1417,9 +1421,14 @@ mod tests {
                 assert!(params.get("sessionId").is_none());
                 if agent == "codex" {
                     assert_eq!(params["sandbox"], "read-only");
-                    assert_eq!(params["text"], "Review");
+                    assert!(params["text"].as_str().unwrap().ends_with("Review"));
                 } else {
-                    assert_eq!(params["text"], format!("{READ_ONLY_BOUNDARY}\n\nReview"));
+                    assert!(
+                        params["text"]
+                            .as_str()
+                            .unwrap()
+                            .ends_with(&format!("{READ_ONLY_BOUNDARY}\n\nReview"))
+                    );
                 }
                 Ok(json!({"ok":true,"sessionId":"read-only","output":"inspection"}))
             })
@@ -1456,8 +1465,7 @@ mod tests {
         store
             .write_room_blackboard(&room.id, "shared facts", Some(0), None)
             .unwrap();
-        let block =
-            "[Room Shared Blackboard — revision 1]\nshared facts\n[End Room Shared Blackboard]\n\n";
+        let block = "<lico-wake>\nBoard: shared facts";
         for posture in ["speech", "backstage", "workcard"] {
             for ids in [vec![], vec![source.id.clone()]] {
                 let args = json!({"conversationId":room.id,"agentId":"pi","prompt":"instruction","sourceEventIds":ids,"posture":posture});

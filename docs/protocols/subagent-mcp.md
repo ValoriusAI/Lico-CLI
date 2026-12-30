@@ -50,10 +50,13 @@ The server is `lico-up-subagents` version `0.14.0`. It negotiates revision
 | `lico_subagent_probe` | Read one target's readiness and capability projection |
 | `lico_board` | Read notes, replace with `set` or `clear`, or patch a `section` using `content` or `remove` |
 | `lico_prism_summon` | Start work with `agent` and `prompt`, optionally supplying `room`, `cwd` and `scope` |
-| `lico_prism_run_cancel` | Cancel by `conversationId` and `runId` |
+| `lico_prism_run_cancel` | Cancel by `runId` in the bound room or specify `room` |
+| `lico_peer_recall` | Read agreements and decisions by `sourceConversationId`. Add `eventId` for public text, `query` to search or `runId` to search or slice scrubbed records. |
+
+Pass the repository directory directly as `cwd`. Concurrent writers with overlapping scopes get separate LayerFS workspaces. The result reports conflicts and the artifact handle. Roster, approval and cancellation accept `room` or `conversationId` and default to the bound room.
 
 The [public schema](../../schemas/subagent_mcp/subagent_mcp.schema.json) lists
-all 17 remote operations in order. Local stdio additionally exposes `lico_say`
+all 11 remote operations in order. Local stdio additionally exposes `lico_say`
 for speech, handoffs and decisions. Mentions never start a process.
 All input
 schemas are closed. The connector declares its provider with `--caller` or

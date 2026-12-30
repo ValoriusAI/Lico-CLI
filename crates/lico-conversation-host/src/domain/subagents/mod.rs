@@ -143,6 +143,7 @@ const NATIVE_NAMES: &[&str] = &[
     "lico_assistant_workflow_cancel",
     "lico_subagents_list",
     "lico_subagent_probe",
+    "lico_peer_recall",
     "lico_tail",
     "lico_say",
     "lico_board",
@@ -758,6 +759,14 @@ impl SubagentApplication {
                 .ok_or_else(|| permanent("invalid_request", "schema/validate"))?;
             return self.conversation.room(context.caller, operation, &args);
         }
+        if name == "lico_peer_recall" {
+            if !validate_tool_arguments(name, arguments) {
+                return Err(permanent("invalid_request", "schema/validate"));
+            }
+            return self
+                .conversation
+                .room_verb(context.caller, "peer-recall", arguments);
+        }
         // Legacy delegation cannot account for a Prism run's remaining allowance.
         if context.caller.prism_run_lineage.is_some() {
             return Err(permanent("prism_scope_denied", "conversation/authorize"));
@@ -1046,6 +1055,7 @@ pub fn tool_catalog() -> Vec<Value> {
             &[("agentId", bounded_string(MAX_ID_BYTES))],
             &["agentId"],
         ),
+        lico_application::room::recall_tool(),
         tool(
             "lico_tail",
             &[
@@ -1169,6 +1179,9 @@ fn bounded_string(max: usize) -> Value {
 }
 
 pub fn validate_tool_arguments(name: &str, arguments: &Map<String, Value>) -> bool {
+    if name == "lico_peer_recall" {
+        return lico_application::room::accepts_recall(arguments);
+    }
     if let Some(descriptor) = lico_application::room::RoomCapability::by_name(name) {
         return descriptor.accepts(arguments, false);
     }

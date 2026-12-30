@@ -915,6 +915,16 @@ mod dynamic_room {
                 assert!(status.get(private).is_none(), "{private}");
             }
             if status["state"] == "completed" {
+                // SQLite commits before the host broadcasts its final progress frame.
+                if status["progressEvents"]
+                    .as_array()
+                    .and_then(|events| events.last())
+                    .is_some_and(|last| last["state"] != "completed")
+                {
+                    assert!(start.elapsed() < Duration::from_secs(15), "{status}");
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
                 assert_eq!(status["posture"], "workcard");
                 assert!(status["eventId"].is_string());
                 assert!(
@@ -1157,9 +1167,16 @@ mod dynamic_room {
             if operation == "search" {
                 params["query"] = json!("Review");
             }
-            let tool = format!("lico_prism_context_{operation}");
+            mcp_reject(
+                &mut client,
+                &format!("lico_prism_context_{operation}"),
+                params.clone(),
+            );
+            let mut recall = params.clone();
+            recall.as_object_mut().unwrap().remove("conversationId");
+            recall["sourceConversationId"] = id.clone();
             assert_eq!(
-                mcp_call(&mut client, &tool, params.clone())["reasonCode"],
+                mcp_call(&mut client, "lico_peer_recall", recall)["reasonCode"],
                 "prism_context_unavailable"
             );
             params["action"] = json!(format!("conversation.room.context.{operation}"));
@@ -1290,6 +1307,87 @@ mod dynamic_room {
     }
 
     #[test]
+    fn continuity_receipts_and_local_peer_recall_use_the_selected_home() {
+        use lico_conversation::{ConversationStore, DispatchState, continuity::*};
+        let home = Home::new();
+        let mut session = Session::new(&home);
+        let caller = room_for_cli_reopen(&mut session);
+        let source = room(&mut session);
+        let id = source["id"].as_str().unwrap();
+        let receipt = json!({"action":"conversation.continuity.receipt","conversationId":id});
+        let answer = execute(&mut session, receipt.clone());
+        assert_eq!(answer, cli(&home, &receipt));
+        assert_eq!(answer["sessions"], json!([]));
+        let store = ConversationStore::open(&home.0.join("selected")).unwrap();
+        let scope = store
+            .prepare_runtime_dispatch(
+                "codex",
+                "",
+                "test",
+                Some(id),
+                member(&source, "agent").as_str(),
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .finish_runtime_dispatch(
+                &scope,
+                &json!({"output":"Keep the existing API"}),
+                DispatchState::Completed,
+                None,
+            )
+            .unwrap();
+        commit::put_agreement(
+            &store,
+            id,
+            &ContinuityAgreement {
+                id: "agreement:synthetic".into(),
+                scope: ContinuityAgreementScope::Conversation,
+                statement_ref: ContinuitySourceRef {
+                    owner_kind: ContinuitySourceOwnerKind::Event,
+                    opaque_id: scope.event_id.clone(),
+                    part_id: None,
+                    span: None,
+                    source_revision: 2,
+                    digest: "synthetic".into(),
+                    visibility_scope: ContinuityVisibilityScope::Conversation,
+                    validity: ContinuitySourceValidity::Current,
+                },
+                origin: ContinuityAgreementOrigin::UserExplicit,
+                effective_revision: 1,
+                supersedes: None,
+                valid_from: 1,
+                valid_until: None,
+                revocation_generation: 0,
+            },
+        )
+        .unwrap();
+        let mut client = mcp(&home, &caller);
+        let args = json!({"sourceConversationId":id});
+        let result = mcp_call(&mut client, "lico_peer_recall", args.clone());
+        assert_eq!(result["status"], "Current", "{result}");
+        assert_eq!(result["agreements"][0]["text"], "Keep the existing API");
+        mcp_reject(
+            &mut client,
+            "lico_peer_recall",
+            json!({"sourceConversationId":id,"owner":"forged"}),
+        );
+        commit::revoke_source(&store, id, &scope.event_id, false).unwrap();
+        assert_eq!(
+            mcp_call(&mut client, "lico_peer_recall", args.clone()),
+            json!({"status":"SourceRevoked"})
+        );
+        store
+            .upsert_blind_room_binding(id, "https://example.invalid", "ab", 0, "cd", 0)
+            .unwrap();
+        assert_eq!(
+            mcp_call(&mut client, "lico_peer_recall", args),
+            json!({"status":"ScopeDenied"})
+        );
+    }
+
+    #[test]
     fn prism_catalog_and_scoped_assistant_tools_match_cli_and_rpc() {
         let home = Home::new();
         let mut rpc_session = Session::new(&home);
@@ -1318,19 +1416,26 @@ mod dynamic_room {
             tools[1]["inputSchema"]["properties"]["freshSession"]["type"],
             "boolean"
         );
-        assert_eq!(entries.len(), 18);
+        assert_eq!(entries.len(), 12);
         assert_eq!(entries[2]["name"], "lico_board");
         for name in [
             "lico_subagent_delegate",
             "lico_subagent_continue",
             "lico_subagent_cancel",
+            "lico_prism_sandbox_prepare",
+            "lico_prism_sandbox_inspect",
+            "lico_prism_sandbox_verify",
+            "lico_prism_sandbox_promote",
+            "lico_prism_sandbox_discard",
+            "lico_prism_context_search",
+            "lico_prism_context_slice",
             "lico_prism_blackboard_read",
             "lico_prism_blackboard_write",
             "lico_prism_blackboard_patch",
         ] {
             assert!(!entries.iter().any(|entry| entry["name"] == name));
         }
-        let schema = &entries[4]["inputSchema"];
+        let schema = &entries[5]["inputSchema"];
         assert_eq!(schema["required"], json!(["agent", "prompt"]));
         assert!(schema.get("allOf").is_none() && schema.get("oneOf").is_none());
         for key in [
@@ -1344,6 +1449,11 @@ mod dynamic_room {
         ] {
             assert!(schema["properties"].get(key).is_none());
         }
+        assert!(
+            entries.iter().any(
+                |e| e["name"] == "lico_peer_recall" && e["annotations"]["readOnlyHint"] == true
+            )
+        );
         assert_eq!(entries.last().unwrap()["name"], "lico_say");
         let inspect_fields = &tools[4]["inputSchema"]["properties"];
         for key in ["verifyCommand", "verifyArgs"] {
@@ -1357,19 +1467,20 @@ mod dynamic_room {
                     .as_str()
                     .unwrap()
                     .starts_with("lico_prism_blackboard_")
+                    && !tool["name"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("lico_prism_sandbox_")
+                    && !tool["name"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("lico_prism_context_")
             })
-            .zip(&entries[3..])
+            .zip(&entries[4..])
             .zip([
                 "roster",
                 "summon",
                 "run_status",
-                "sandbox_prepare",
-                "sandbox_inspect",
-                "sandbox_verify",
-                "sandbox_promote",
-                "sandbox_discard",
-                "context_search",
-                "context_slice",
                 "runs_list",
                 "wait",
                 "run_cancel",
@@ -1444,64 +1555,11 @@ mod dynamic_room {
             rpc(&mut rpc_session, bad)["error"]["code"],
             "invalid_request"
         );
-        let repo = home.0.join("workspace");
-        private_dir(&repo).unwrap();
-        git(&repo, &["init"]);
-        private_write(repo.join("file"), "before\n").unwrap();
-        git(&repo, &["add", "file"]);
-        git(&repo, &["commit", "--no-gpg-sign", "-m", "Initial fixture"]);
-        let prepared = mcp_call(
-            &mut client,
-            "lico_prism_sandbox_prepare",
-            json!({"sourceDirectory":repo,"allowedPaths":["file"]}),
-        );
-        assert!(prepared.get("workingDirectory").is_none());
-        let sid = prepared["sandboxId"].as_str().expect("prepared sandbox");
-        let empty = mcp_call(
-            &mut client,
-            "lico_prism_sandbox_promote",
-            json!({"sandboxId":sid}),
-        );
-        assert_eq!(empty["reasonCode"], "sandbox_empty_diff", "{empty}");
-        let tree = home.0.join("selected/sandboxes").join(sid).join("worktree");
-        private_write(tree.join("file"), "after\n").unwrap();
-        let manifest = tree.parent().unwrap().join("manifest.json");
-        let before = fs::read(&manifest).unwrap();
-        let verify = json!({"sandboxId":sid,"verifyArgs":["git","diff","--check"]});
-        mcp_reject(&mut client, "lico_prism_sandbox_inspect", verify.clone());
         mcp_reject(
             &mut client,
-            "lico_prism_sandbox_inspect",
-            json!({"sandboxId":sid,"verifyCommand":["git","diff","--check"]}),
+            "lico_prism_sandbox_prepare",
+            json!({"sourceDirectory":"/tmp"}),
         );
-        let inspect = mcp_call(
-            &mut client,
-            "lico_prism_sandbox_inspect",
-            json!({"sandboxId":sid}),
-        );
-        assert!(inspect.get("verification").is_none());
-        assert_eq!(inspect["changedFiles"], json!(["file"]));
-        assert_eq!(fs::read(&manifest).unwrap(), before);
-        let verified = mcp_call(&mut client, "lico_prism_sandbox_verify", verify);
-        assert_eq!(verified["verification"]["ok"], true, "{verified}");
-        assert_eq!(verified["changedFiles"], inspect["changedFiles"]);
-        assert_ne!(fs::read(&manifest).unwrap(), before);
-        let result = mcp_call(
-            &mut client,
-            "lico_prism_sandbox_promote",
-            json!({"sandboxId":sid}),
-        );
-        assert_eq!(result["promotedFiles"], json!(["file"]));
-        assert_eq!(fs::read(repo.join("file")).unwrap(), b"after\n");
-        assert_eq!(
-            mcp_call(
-                &mut client,
-                "lico_prism_sandbox_discard",
-                json!({"sandboxId":sid})
-            )["ok"],
-            true
-        );
-        assert!(!tree.exists());
     }
 
     fn git(repo: &Path, args: &[&str]) -> Vec<u8> {

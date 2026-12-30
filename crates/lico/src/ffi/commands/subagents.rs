@@ -132,15 +132,18 @@ impl LocalMcpApplication {
     fn from_catalog_value(catalog: &Value) -> Result<Self> {
         // Local room posts must not expand the public gateway's tool surface.
         let mut tools = tool_catalog::admitted_catalog(catalog)?;
-        let say = catalog["tools"]
-            .as_array()
-            .and_then(|entries| {
-                entries
-                    .iter()
-                    .find(|entry| entry["name"] == RoomVerbKind::Say.tool_name())
-            })
-            .ok_or_else(|| anyhow!("mcp_cli_catalog_invalid"))?;
-        tools.push(say.clone());
+        {
+            let verb = RoomVerbKind::Say;
+            let local = catalog["tools"]
+                .as_array()
+                .and_then(|entries| {
+                    entries
+                        .iter()
+                        .find(|entry| entry["name"] == verb.tool_name())
+                })
+                .ok_or_else(|| anyhow!("mcp_cli_catalog_invalid"))?;
+            tools.push(local.clone());
+        }
         Ok(Self { catalog: tools })
     }
 }
@@ -368,6 +371,10 @@ impl Invocation {
                     filters: self.arguments.get("filters").cloned(),
                 })
             }
+            "lico_peer_recall" => ApplicationCommand::Subagent(SubagentCommand::RoomVerb {
+                verb: RoomVerbKind::PeerRecall,
+                arguments: self.arguments.clone(),
+            }),
             "lico_tail" => ApplicationCommand::Subagent(SubagentCommand::RoomVerb {
                 verb: RoomVerbKind::Tail,
                 arguments: self.arguments.clone(),
@@ -921,6 +928,7 @@ mod tests {
             );
         }
         match name {
+            "lico_peer_recall" => json!({"sourceConversationId":"conversation:fixture"}),
             "lico_subagent_probe" => json!({"agentId": "codex"}),
             "lico_subagent_delegate" | "lico_subagent_continue" => {
                 json!({"prompt": "work", "membershipId": "membership:worker"})

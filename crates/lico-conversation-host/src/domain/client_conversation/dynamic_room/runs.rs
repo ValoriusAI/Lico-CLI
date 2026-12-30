@@ -633,18 +633,20 @@ pub(super) fn cancel_run(
         {
             cancel_params["turnId"] = json!(tid);
         }
-        let _ = crate::agent_port::cancel(&cancel_params);
+        if crate::agent_port::cancel(&cancel_params).is_err() {
+            log::warn!("Native Prism cancellation was not acknowledged");
+        }
     }
     let partial_from_hub = hub
         .and_then(|h| h.live_run(run_id))
         .map(|snap| snap.partial_output)
         .filter(|s| !s.trim().is_empty());
     if native_session.is_some() || native_turn.is_some() {
-        let _ = store.update_prism_run_native_identity(
+        store.update_prism_run_native_identity(
             run_id,
             native_session.as_deref(),
             native_turn.as_deref(),
-        );
+        )?;
     }
     let effective_reason = match (
         reason.map(str::trim).filter(|s| !s.is_empty()),
@@ -941,6 +943,7 @@ pub(super) fn read(
 }
 
 struct Prepared {
+    writer: Option<layers::Writer>,
     store: ConversationStore,
     start: PrismStart,
     args: Map<String, Value>,
@@ -1003,6 +1006,7 @@ pub(super) fn summon(
     object: &Map<String, Value>,
     actor: &PrismActor,
     runtime: Option<&Arc<dyn PrismRuntime>>,
+    linked: Option<PrismHandoff>,
     send: impl FnOnce(&Value) -> Result<Value, crate::platform::runtime_adapters::RuntimeAdapterError>,
 ) -> Result<Value> {
     let delegated = matches!(
@@ -1069,15 +1073,16 @@ pub(super) fn summon(
         .and_then(Value::as_array)
         .filter(|paths| !paths.is_empty() && !object.contains_key("sourceEventIds"));
     // Serialize scoped request replay through admission, never through execution.
-    let guard = if scope.is_some() && object.contains_key("requestId") {
-        let file = lico_foundation::platform::file_security::open_private_lock_file(
-            &store.db_path().with_extension("handoff.lock"),
-        )?;
-        file.lock()?;
-        Some(file)
-    } else {
-        None
-    };
+    let guard =
+        if object.contains_key("requestId") || object.get("readOnly") != Some(&Value::Bool(true)) {
+            let file = lico_foundation::platform::file_security::open_private_lock_file(
+                &store.db_path().with_extension("handoff.lock"),
+            )?;
+            file.lock()?;
+            Some(file)
+        } else {
+            None
+        };
     let hash = request_hash(object);
     let request_id = optional_str(object, "requestId");
     if let Some(key) = request_id
@@ -1134,10 +1139,12 @@ pub(super) fn summon(
     let sandbox = sandbox_id
         .map(|_| sandbox::for_summon(object))
         .transpose()?;
+    let bound = store.conversation_primary_working_directory(conversation_id);
     let effective_cwd = sandbox
         .as_ref()
         .map(|manifest| manifest.working_directory.as_str())
-        .or_else(|| optional_str(object, "workingDirectory"));
+        .or_else(|| optional_str(object, "workingDirectory"))
+        .or(bound.as_deref());
     if effective_cwd.is_some_and(|cwd| !std::path::Path::new(cwd).is_absolute()) {
         return Err(anyhow!("invalid_working_directory"));
     }
@@ -1169,7 +1176,28 @@ pub(super) fn summon(
         .transpose()
         .map_err(|_| anyhow!("invalid_request"))?
         .unwrap_or_default();
-    let handoff = if let Some(paths) = scope {
+    let mut paths: Vec<String> = object
+        .get("scope")
+        .map(|s| serde_json::from_value(s.clone()))
+        .transpose()?
+        .unwrap_or_default();
+    let writable =
+        !read_only && !dry_run && (posture == SummonPosture::Workcard || !paths.is_empty());
+    if paths.is_empty() {
+        paths.push(".".into());
+    }
+    let writer = if writable && sandbox.is_none() {
+        effective_cwd
+            .map(|cwd| layers::Writer::plan(store, cwd, &paths))
+            .transpose()?
+            .flatten()
+    } else {
+        None
+    };
+    let isolated = writer.as_ref().is_some_and(|w| w.isolated);
+    let handoff = if linked.is_some() {
+        linked
+    } else if let Some(paths) = scope.filter(|_| writable) {
         use lico_conversation::room_verbs::{SayParams, room_say};
         let result = room_say(
             store,
@@ -1202,7 +1230,13 @@ pub(super) fn summon(
         None
     };
     let assembled_prompt =
-        assemble_context_packet(store, conversation_id, &source_event_ids, prompt)?;
+        assemble_context_packet(store, conversation_id, &source_event_ids, prompt);
+    if assembled_prompt.is_err()
+        && let Some(link) = &handoff
+    {
+        store.release_write_scope(conversation_id, &link.task_id)?;
+    }
+    let assembled_prompt = assembled_prompt?;
     let assembled_prompt = if read_only_mode == Some("advisory") {
         format!("{READ_ONLY_BOUNDARY}\n\n{assembled_prompt}")
     } else {
@@ -1245,7 +1279,7 @@ pub(super) fn summon(
         source_ids: &source_event_ids,
         handoff: handoff.as_ref(),
         budget,
-        session_policy: if dry_run || read_only || sandbox_id.is_some() {
+        session_policy: if dry_run || read_only || isolated || sandbox_id.is_some() {
             PrismSessionPolicy::Isolated
         } else {
             match object.get("freshSession").and_then(Value::as_bool) {
@@ -1258,6 +1292,8 @@ pub(super) fn summon(
         notice,
         invitation,
         contract: json!({
+            "repoRoot":writer.as_ref().map(|w|&w.root),
+            "writeScope":writable.then(||writer.as_ref().map_or(&paths,|w|&w.paths)),
             "verifyProfile": profile,
             "allowBlocker": object.get("allowBlocker"),
             "model": model,
@@ -1273,11 +1309,27 @@ pub(super) fn summon(
         store.release_write_scope(conversation_id, &link.task_id)?;
     }
     let start = admission?;
-    drop(guard);
     let receipt = attach_handoff(serde_json::to_value(&start.receipt)?, &start);
     if start.reused {
         return Ok(receipt);
     }
+    if writable && (handoff.is_none() || !object.contains_key("scope")) {
+        let claim = lico_conversation::store::WriteScopeClaim {
+            task_id: handoff
+                .as_ref()
+                .map_or_else(|| start.receipt.run_id.clone(), |link| link.task_id.clone()),
+            owner: agent_id.into(),
+            scope: paths,
+            deliverable: prompt.into(),
+            parent_id: None,
+            claimed_at_ms: now_unix_ms(),
+        };
+        if let Err(error) = store.claim_write_scope(conversation_id, claim, false) {
+            store.fail_prism_run(&start.receipt.run_id, "write_scope_unavailable")?;
+            return Err(error);
+        }
+    }
+    drop(guard);
     let hub = runtime.and_then(|rt| rt.event_hub().cloned());
     if let Some(ref h) = hub {
         h.notify_durable_event(conversation_id);
@@ -1291,10 +1343,16 @@ pub(super) fn summon(
             "run admitted",
         );
     }
+    let mut args = object.clone();
+    if let Some(cwd) = effective_cwd {
+        args.insert("workingDirectory".into(), json!(cwd));
+    }
+    args.insert("readOnly".into(), json!(read_only));
     let prepared = Prepared {
+        writer,
         store: store.clone(),
         start: start.clone(),
-        args: object.clone(),
+        args,
         sandbox,
         assembled_prompt,
         lineage,
@@ -1337,7 +1395,11 @@ pub(super) fn summon(
             drive(prepared, |params| host.send(params))
         }));
         if !matches!(result, Ok(Ok(_))) {
-            let _ = worker_store.fail_prism_run(&worker.receipt.run_id, "summon_dispatch_rejected");
+            if let Err(error) =
+                worker_store.fail_prism_run(&worker.receipt.run_id, "summon_dispatch_rejected")
+            {
+                log::error!("Prism settlement failed: {error}");
+            }
             if let Some(ref h) = worker_hub {
                 h.transition_run(
                     &room,
@@ -1375,11 +1437,53 @@ pub(super) fn summon(
     Ok(receipt)
 }
 
+fn wake_context(store: &ConversationStore, room: &str, agent: &str) -> Result<String> {
+    fn clip(s: &str, n: usize) -> &str {
+        s.get(..s.floor_char_boundary(n)).unwrap_or_default()
+    }
+    let ctx = store.compose_agent_wake_context(room, Some(&format!("agent:{agent}")), 8)?;
+    let mut out = String::from("<lico-wake>\n");
+    if let Some(board) = ctx.blackboard {
+        out.push_str(&format!(
+            "Board: {}\n",
+            clip(&board.rendered_content()?, 360)
+        ));
+    }
+    if let Some(telos) = ctx.telos_anchor {
+        out.push_str(&format!(
+            "Objective: {}\nOpen: {}\n",
+            clip(&telos.goal_hint, 190),
+            clip(&telos.unsatisfied_conditions.join(", "), 120)
+        ));
+    }
+    let scopes = ctx
+        .active_write_scopes
+        .iter()
+        .map(|c| format!("{} {}", c.owner, c.scope.join(",")))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    out.push_str(&format!("Scopes: {}\n", clip(&scopes, 240)));
+    for entry in ctx.recent_entries.iter().rev() {
+        let line = format!(
+            "{} {}\n",
+            clip(&entry.summary, 100),
+            entry.blob_handles.first().map_or("", String::as_str)
+        );
+        if out.len() + line.len() > 1480 {
+            break;
+        }
+        out.push_str(&line);
+    }
+    out.push_str("</lico-wake>\n\n");
+    Ok(out)
+}
+
 fn drive(
     prepared: Prepared,
     send: impl FnOnce(&Value) -> Result<Value, crate::platform::runtime_adapters::RuntimeAdapterError>,
 ) -> Result<Value> {
     let Prepared {
+        writer,
         store,
         start,
         args,
@@ -1431,7 +1535,8 @@ fn drive(
         .map(|manifest| manifest.working_directory.as_str())
         .or_else(|| optional_str(object, "workingDirectory"));
 
-    let prior_session_id = start
+    let layer = writer.map(|w| w.begin(&store, summon_id)).transpose()?;
+    let mut prior_session_id = start
         .prior
         .as_ref()
         .filter(|prior| {
@@ -1440,6 +1545,11 @@ fn drive(
         })
         .and_then(|prior| prior.session.clone())
         .filter(|id| !id.is_empty());
+    if let (Some(native), Some(model)) = (prior_session_id.as_deref(), model)
+        && store.prism_model_changed(conversation_id, membership_id, native, model)?
+    {
+        prior_session_id = None;
+    }
     let pre_run_watermark = prior_session_id
         .as_deref()
         .and_then(|sid| lico_a4aa_bridge::prism_artifacts::probe_watermark(agent_id, sid))
@@ -1455,6 +1565,9 @@ fn drive(
         .governance()
         .ok()
         .and_then(|g| g.get_triad(conversation_id).ok().flatten());
+    use crate::domain::assistant_continuity::rotation;
+    let mut delivery = None;
+    let mut usage = lico_conversation::store::rotation::Usage::default();
     let mut native_turn = None;
     let mut escalation = None;
     let (ok, output_text, returned_session_id, failure) = if dry_run {
@@ -1526,6 +1639,26 @@ fn drive(
                         | "dangerous"
                 )
         });
+        delivery = rotation::prepare(
+            &store,
+            conversation_id,
+            membership_id,
+            agent_id,
+            &mut params,
+        );
+        if params["sessionId"].as_str().is_none() {
+            let wake = wake_context(&store, conversation_id, agent_id)?;
+            let text = params["text"].as_str().unwrap_or_default();
+            let split = text
+                .find("</lico-state-card>\n\n")
+                .map_or(0, |n| n + "</lico-state-card>\n\n".len());
+            let (head, body) = text.split_at(split);
+            params["text"] = json!(format!("{head}{wake}{body}"));
+        }
+        params["readOnly"] = json!(read_only);
+        if let Some(turn) = &layer {
+            turn.configure(&mut params);
+        }
         let response = if governed {
             approval::with_run(
                 summon_id,
@@ -1541,6 +1674,8 @@ fn drive(
         };
         match response {
             Ok(response) => {
+                rotation::observe(&mut usage, &response);
+                rotation::observe(&mut usage, &response["continuityUsage"]);
                 native_turn = response["turnId"].as_str().map(str::to_owned);
                 escalation = specialist_escalation(agent_id, &response);
                 let turn_ok = response.get("ok").and_then(Value::as_bool).unwrap_or(false);
@@ -1647,6 +1782,16 @@ fn drive(
     };
     let escalation = escalation.or_else(|| scope_escalation(agent_id, sandbox_inspection.as_ref()));
     let ok = ok && failure.is_none() && escalation.is_none();
+    let isolation = if let Some(turn) = layer {
+        let active = store
+            .prism_run(conversation_id, summon_id, &PrismActor::Owner)?
+            .is_some_and(|run| {
+                matches!(run.status["state"].as_str(), Some("running" | "verifying"))
+            });
+        Some(turn.finish(&store, ok && active)?)
+    } else {
+        read_only.then(|| json!({"tier":0}))
+    };
     let changed = sandbox_inspection.as_ref().map(|v| &v["changedFiles"]);
     let stat = sandbox_inspection.as_ref().map(|v| &v["diffStat"]);
     if verify
@@ -1731,6 +1876,8 @@ fn drive(
             .and_then(|s| s.native_session_id.clone())
             .filter(|s| !s.trim().is_empty())
     });
+    let prior_session_id =
+        prior_session_id.filter(|_| !delivery.as_ref().is_some_and(|d| d.rotates()));
     let settled_session = returned_session_id
         .as_deref()
         .or(prior_session_id.as_deref());
@@ -1765,6 +1912,9 @@ fn drive(
         "changedFiles":changed.cloned().unwrap_or_else(||json!([])),
         "diffStat":stat.and_then(Value::as_str).unwrap_or_default(),
     });
+    if let Some(receipt) = &isolation {
+        turn_meta["isolation"] = receipt.clone();
+    }
     if let Some(effort) = effective_effort.filter(|s| !s.trim().is_empty()) {
         turn_meta["reasoningEffort"] = json!(effort);
     }
@@ -1887,6 +2037,9 @@ fn drive(
             summary,
         );
     }
+    if ok && let (Some(plan), Some(native)) = (delivery, settled_session) {
+        rotation::settle(&store, &plan, native, &event_id, &usage);
+    }
     Ok(json!({
         "ok": ok,
         "conversationId": conversation_id,
@@ -1902,6 +2055,7 @@ fn drive(
         "escalation": escalation,
         "sessionId": returned_session_id.or(prior_session_id),
         "sandbox": sandbox_inspection,
+        "isolation":isolation,
     }))
 }
 #[cfg(test)]
@@ -1950,6 +2104,154 @@ mod tests {
             )
             .unwrap();
         (ConversationService::from_store(store), room.id, assistant)
+    }
+
+    #[test]
+    fn automatic_layers_publish_only_clean_scoped_changes_and_release_every_claim() {
+        use std::{fs, path::Path};
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().canonicalize().unwrap();
+        fs::create_dir_all(repo.join(".git/objects")).unwrap();
+        for dir in [
+            "src",
+            "src/old",
+            "target",
+            "node_modules",
+            "build",
+            ".dart_tool",
+        ] {
+            fs::create_dir(repo.join(dir)).unwrap();
+            fs::write(repo.join(dir).join("seed"), "seed").unwrap();
+        }
+        let (service, room, _) = fixture();
+        let store = service.store();
+        let home = store
+            .db_path()
+            .parent()
+            .unwrap()
+            .join("client-state/orditela");
+        let request = json!({"conversationId":room,"agentId":"codex","prompt":"review","workingDirectory":repo,"readOnly":true});
+        let result = summon_with(store, request.as_object().unwrap(), |params| {
+            assert_eq!(params["cwd"], json!(repo));
+            assert_eq!(params["readOnly"], true);
+            assert!(store.list_write_scopes(&room).unwrap().is_empty());
+            Ok(json!({"ok":true,"output":"read"}))
+        })
+        .unwrap();
+        assert_eq!(result["isolation"]["tier"], 0);
+        assert!(!home.exists());
+        let mut primary = request.clone();
+        primary["readOnly"] = json!(false);
+        primary["scope"] = json!(["src"]);
+        let result = summon_with(store, primary.as_object().unwrap(), |params| {
+            assert_eq!(params["cwd"], json!(repo));
+            assert_eq!(store.list_write_scopes(&room).unwrap().len(), 1);
+            assert!(home.join("layers/index.sqlite").is_file());
+            let mut second = primary.clone();
+            second["scope"] = json!(["docs"]);
+            second["agentId"] = json!("pi");
+            let disjoint = summon_with(store, second.as_object().unwrap(), |p| {
+                assert_eq!(p["cwd"], json!(repo));
+                assert_eq!(store.list_write_scopes(&room).unwrap().len(), 2);
+                Ok(json!({"ok":true,"output":"ok","sessionId":"live"}))
+            })
+            .unwrap();
+            assert_eq!(disjoint["isolation"]["tier"], 1);
+            second["workingDirectory"] = json!(repo.join("src"));
+            second.as_object_mut().unwrap().remove("scope");
+            let overlay = summon_with(store, second.as_object().unwrap(), |p| {
+                assert!(p.get("sessionId").is_none());
+                assert!(p["text"].as_str().unwrap().contains("<lico-wake>"));
+                let work = Path::new(p["cwd"].as_str().unwrap());
+                assert!(
+                    work.starts_with(home.join("cow").canonicalize().unwrap())
+                        && work.ends_with("src"),
+                    "{work:?} {home:?}"
+                );
+                assert!(Path::new(p["cargoTargetDir"].as_str().unwrap()).is_dir());
+                for dir in ["target", "node_modules", "build", ".dart_tool"] {
+                    assert!(!work.parent().unwrap().join(dir).exists());
+                }
+                assert!(
+                    store
+                        .list_write_scopes(&room)
+                        .unwrap()
+                        .iter()
+                        .any(|c| c.scope == ["."])
+                );
+                fs::write(work.join("seed"), "overlay").unwrap();
+                fs::write(repo.join("src/seed"), "live").unwrap();
+                fs::write(work.join("added"), "added").unwrap();
+                fs::remove_file(work.join("old/seed")).unwrap();
+                fs::write(work.parent().unwrap().join("forbidden"), "outside").unwrap();
+                Ok(json!({"ok":true,"output":"done","sessionId":"isolated"}))
+            })
+            .unwrap();
+            let receipt = &overlay["isolation"];
+            assert_eq!(receipt["tier"], 2);
+            assert_eq!(
+                receipt["conflicts"].as_array().unwrap().len(),
+                2,
+                "{receipt}"
+            );
+            let conflict = &receipt["conflicts"][1];
+            assert_eq!(conflict["relPath"], "src/seed");
+            for key in ["base", "live", "overlay"] {
+                assert_eq!(conflict[key].as_str().unwrap().len(), 64);
+            }
+            let blob = store
+                .get_artifact_blob(receipt["blob"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&blob).unwrap()["commitId"],
+                receipt["commitId"]
+            );
+            assert_eq!(fs::read_to_string(repo.join("src/seed")).unwrap(), "live");
+            assert_eq!(fs::read_to_string(repo.join("src/added")).unwrap(), "added");
+            assert!(!repo.join("forbidden").exists() && !repo.join("src/old").exists());
+            assert_eq!(fs::read_dir(home.join("cow")).unwrap().count(), 0);
+            Ok(json!({"ok":true,"output":"done","sessionId":"primary"}))
+        })
+        .unwrap();
+        let id = result["isolation"]["baseCommitId"].as_str().unwrap();
+        assert!(
+            orditela_sdk::layerfs::LayerStore::open(&home)
+                .unwrap()
+                .get_commit(id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(store.list_write_scopes(&room).unwrap().is_empty());
+        let failed = summon_with(store, primary.as_object().unwrap(), |p| {
+            assert_eq!(p["sessionId"], "primary");
+            assert!(!p["text"].as_str().unwrap().contains("<lico-wake>"));
+            Err(crate::platform::runtime_adapters::RuntimeAdapterError::ConversationDispatchFailed)
+        })
+        .unwrap();
+        assert_eq!(failed["ok"], false);
+        assert!(store.list_write_scopes(&room).unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancel_and_recovery_release_handoff_and_default_workcard_scopes() {
+        let (service, room, _) = fixture();
+        let service = service.with_prism_runtime(Arc::new(Park(Mutex::new(Vec::new()))));
+        let mut request = json!({"action":"conversation.room.summon","room":room,"agent":"pi","prompt":"edit","mode":"async","scope":["src"]});
+        let first = service.execute(request.clone()).unwrap();
+        request.as_object_mut().unwrap().remove("scope");
+        let second = service.execute(request).unwrap();
+        let store = service.store();
+        assert_eq!(store.list_write_scopes(&room).unwrap().len(), 2);
+        service
+            .execute(
+                json!({"action":"conversation.room.run.cancel","room":room,"runId":first["runId"]}),
+            )
+            .unwrap();
+        let remaining = store.list_write_scopes(&room).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].task_id, second["runId"]);
+        assert_eq!(store.recover_prism_runs().unwrap(), 1);
+        assert!(store.list_write_scopes(&room).unwrap().is_empty());
     }
 
     struct TestHost {
@@ -2511,7 +2813,7 @@ mod tests {
             "scope":["lib"],"sourceEventIds":[receipt["eventId"]],"mode":"async"}),
             )
             .unwrap();
-        assert_eq!(store.list_write_scopes(room).unwrap().len(), 2);
+        assert_eq!(store.list_write_scopes(room).unwrap().len(), 3);
         let status = service
             .execute(json!({"action":"conversation.room.run.status","runId":receipt["runId"]}))
             .unwrap();
@@ -2597,8 +2899,7 @@ mod tests {
                 .contains(result["eventId"].as_str().unwrap())
         );
         let claims = service.store().list_write_scopes(&room).unwrap();
-        assert_eq!(claims.len(), 1);
-        assert_eq!(claims[0].owner, "codex");
+        assert!(claims.is_empty());
         let receipt: lico_conversation::room_verbs::SayResult =
             serde_json::from_value(result).unwrap();
         assert!(receipt.to_plain_text().contains(&format!(
@@ -3020,7 +3321,7 @@ mod tests {
     }
 
     #[test]
-    fn p0_default_summon_is_unbounded_persists_session_early_and_preserves_partial_output() {
+    fn default_summon_is_activity_bounded_persists_session_early_and_preserves_partial_output() {
         let (service, room, _) = fixture();
         let store = service.store().clone();
         let hub = Arc::new(super::super::events::PrismEventHub::new());
@@ -3040,7 +3341,7 @@ mod tests {
         .unwrap()
         .clone();
 
-        let outcome = summon(&store, &args, &PrismActor::Owner, Some(&rt), move |params| {
+        let outcome = summon(&store, &args, &PrismActor::Owner, Some(&rt), None, move |params| {
             *seen_timeout_cb.lock().unwrap() = Some((
                 params["timeoutMs"].as_u64().unwrap_or(999),
                 params["timeoutUnbounded"].as_bool().unwrap_or(false),
@@ -3073,7 +3374,7 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(*seen_timeout.lock().unwrap(), Some((0, true)));
+        assert_eq!(*seen_timeout.lock().unwrap(), Some((900_000, false)));
         assert_eq!(outcome["ok"], false);
         assert_eq!(outcome["sessionId"], "codex-live-sess-99");
         assert!(
@@ -3111,7 +3412,7 @@ mod tests {
         .as_object()
         .unwrap()
         .clone();
-        let res = summon(&store, &args, &PrismActor::Owner, Some(&rt), |_| {
+        let res = summon(&store, &args, &PrismActor::Owner, Some(&rt), None, |_| {
             unreachable!("dry run does not invoke send")
         })
         .unwrap();

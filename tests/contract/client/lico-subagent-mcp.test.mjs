@@ -13,23 +13,17 @@ const TOOLS = [
   "lico_subagents_list",
   "lico_subagent_probe",
   "lico_board",
+  "lico_peer_recall",
   "lico_prism_roster",
   "lico_prism_summon",
   "lico_prism_run_status",
-  "lico_prism_sandbox_prepare",
-  "lico_prism_sandbox_inspect",
-  "lico_prism_sandbox_verify",
-  "lico_prism_sandbox_promote",
-  "lico_prism_sandbox_discard",
-  "lico_prism_context_search",
-  "lico_prism_context_slice",
   "lico_prism_runs_list",
   "lico_prism_wait",
   "lico_prism_run_cancel",
   "lico_prism_run_approve",
 ];
 
-test("independent MCP freezes its protocol, identity, and seventeen public operations", () => {
+test("independent MCP freezes its protocol, identity, and eleven public operations", () => {
   assert.equal(schema.properties.protocolRevision.const, "2025-06-18");
   assert.equal(schema.properties.server.properties.version.const, "0.14.0");
   assert.equal(schema.properties.tools.minItems, TOOLS.length);

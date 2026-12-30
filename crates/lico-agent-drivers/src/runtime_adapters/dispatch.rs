@@ -350,11 +350,12 @@ fn send_virtual_agent_message(
 }
 
 fn guarded<T>(
+    params: &Value,
     cwd: Option<&Path>,
     prompt: &str,
     run: impl FnOnce() -> T,
 ) -> Result<T, RuntimeAdapterError> {
-    use lico_agent_runtime::orditela::extension_defense::{Profile, with_turn};
+    use lico_agent_runtime::orditela::extension_defense::{Profile, Workspace, with_workspace};
     use lico_foundation::platform::{paths, process_supervisor::launch_context};
     // The host executor already admitted inbound work under the strict profile.
     if launch_context::current_guard().is_some() {
@@ -363,8 +364,37 @@ fn guarded<T>(
     let workspace = cwd.ok_or(RuntimeAdapterError::ConversationDispatchFailed)?;
     let home =
         paths::portable_data_dir().map_err(|_| RuntimeAdapterError::ConversationDispatchFailed)?;
-    with_turn(Profile::LocalInteractive, &home, workspace, prompt, run)
-        .map_err(|_| RuntimeAdapterError::ConversationDispatchFailed)
+    let access = if params["readOnly"] == true {
+        Some(Workspace::ReadOnly)
+    } else if params["prismRunId"].is_string() || params["layerWorkspace"] == true {
+        let root = params["prismWorkspaceRoot"]
+            .as_str()
+            .map(Path::new)
+            .unwrap_or(workspace);
+        let cache = params["cargoTargetDir"].as_str().map(PathBuf::from);
+        if !workspace.starts_with(root)
+            || cache
+                .as_ref()
+                .is_some_and(|dir| !dir.starts_with(home.join("client-state/orditela/build-cache")))
+        {
+            return Err(RuntimeAdapterError::ConversationDispatchFailed);
+        }
+        Some(Workspace::Writable {
+            root: root.to_owned(),
+            cache,
+        })
+    } else {
+        None
+    };
+    with_workspace(
+        Profile::LocalInteractive,
+        &home,
+        workspace,
+        prompt,
+        access,
+        run,
+    )
+    .map_err(|_| RuntimeAdapterError::ConversationDispatchFailed)
 }
 
 fn send_single_turn(
@@ -540,7 +570,7 @@ fn with_launch<T>(
     if runtime_connection.is_some() {
         Ok(run())
     } else {
-        guarded(cwd.as_deref(), text, run)
+        guarded(params, cwd.as_deref(), text, run)
     }
 }
 
@@ -585,7 +615,7 @@ fn send_generic_cli(
         });
     };
     let executable = (lane.resolve_executable)(port, registration, params)?;
-    let execution = guarded(cwd.as_deref(), text, || {
+    let execution = guarded(params, cwd.as_deref(), text, || {
         (lane.execute)(
             registration,
             &executable,

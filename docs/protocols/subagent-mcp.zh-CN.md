@@ -37,9 +37,12 @@ MCP 传输凭据继续由独立的 `private_state` 模块负责，不是 Foundat
 | `lico_subagent_probe` | 读取目标就绪及能力投影 |
 | `lico_board` | 读取黑板，使用 `set` 或 `clear` 更新全文，使用 `section` 配合 `content` 或 `remove` 编辑分区 |
 | `lico_prism_summon` | 用 `agent` 和 `prompt` 发起工作，可传 `room`、`cwd` 和 `scope` |
-| `lico_prism_run_cancel` | 用 `conversationId` 和 `runId` 取消运行 |
+| `lico_prism_run_cancel` | 用 `runId` 取消运行，可选 `room` |
+| `lico_peer_recall` | 用 `sourceConversationId` 读取约定和黑板决策。用 `eventId` 读取公开正文，用 `query` 检索，或用 `runId` 搜索和分段读取脱敏记录。 |
 
-完整的 17 项远程工具顺序见[公共模式](../../schemas/subagent_mcp/subagent_mcp.schema.json)。
+把实际仓库目录传给 `cwd`。写范围重叠时系统自动隔离，返回冲突路径和回执。名册、审批和取消均可省略房间或传入 `room`、`conversationId` 之一。
+
+完整的 11 项远程工具顺序见[公共模式](../../schemas/subagent_mcp/subagent_mcp.schema.json)。
 本地 stdio 另有 `lico_say`，仅发布发言、交接和决策卡，提及成员不会启动进程。
 输入模式全部封闭。连接器通过 `--caller` 或
 `LICOUP_MCP_CALLER_PROVIDER` 声明 Provider；准入调用方集合来自原生适配器注册表，

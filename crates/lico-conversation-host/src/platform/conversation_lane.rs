@@ -371,9 +371,32 @@ pub fn open_or_resume(params: &Value) -> Result<Value> {
         "events": []
     });
     if let Some(enabled) = standby {
+        let mut launch = params.clone();
+        if enabled {
+            if let Some(cwd) = params["workingDirectory"]
+                .as_str()
+                .or_else(|| params["cwd"].as_str())
+                && std::path::Path::new(cwd)
+                    .ancestors()
+                    .any(|p| p.join(".git").exists())
+            {
+                launch["layerWorkspace"] = json!(true);
+            }
+            if adapter == RuntimeAdapter::ClaudeCode {
+                let root = lico_foundation::platform::paths::portable_data_dir_read_only()?;
+                if crate::domain::assistant_continuity::rotation::prepare_standby(
+                    &root,
+                    &mut launch,
+                )
+                .is_err()
+                {
+                    log::debug!("Standby has no saved continuity snapshot");
+                }
+            }
+        }
         crate::ports::vendor_lane_control()
             .ok_or_else(|| anyhow!("standby unavailable"))?
-            .standby(adapter, params, enabled)?;
+            .standby(adapter, &launch, enabled)?;
         opened["standby"] = json!(enabled);
     }
     if let Some(win) = crate::domain::provider_quota::depleted_window_for_agent(adapter.id()) {
