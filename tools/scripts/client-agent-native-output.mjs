@@ -8,10 +8,11 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
 // Surfaces that dispatch, admit, translate or settle a native Agent turn.
 const guardedSurfaces = [
-  "crates/licoup/src/domain/assistant_continuity",
-  "crates/licoup/src/domain/client_conversation",
-  "crates/licoup/src/platform",
-  "crates/licoup-conversation/src/continuity",
+  "crates/lico-conversation-host/src/domain/assistant_continuity",
+  "crates/lico-conversation-host/src/domain/client_conversation",
+  "crates/lico-conversation-host/src/platform",
+  "crates/lico/src/platform",
+  "crates/lico-conversation/src/continuity",
 ];
 
 const scanExtensions = [".rs", ".mjs", ".ts"];

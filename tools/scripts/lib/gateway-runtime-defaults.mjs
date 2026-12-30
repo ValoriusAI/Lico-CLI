@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const runtimeDefaultsPath = fileURLToPath(
-  new URL("../../../crates/licoup-foundation/resources/gateway-runtime.json", import.meta.url),
+  new URL("../../../crates/lico-foundation/resources/gateway-runtime.json", import.meta.url),
 );
 
 function hasOnlyKeys(value, keys) {
