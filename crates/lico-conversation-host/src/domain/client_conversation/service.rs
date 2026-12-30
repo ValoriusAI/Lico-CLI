@@ -3609,6 +3609,9 @@ mod tests {
         use crate::platform::runtime_adapters::{RuntimeAdapterError, send_message};
 
         let fixture = ImageFixture::new();
+        // Hook bundles bind to the launching binary. Never share a previous
+        // test executable's default workspace with this adapter process.
+        let workspace = fixture.directory.clone();
         type Recorded = (
             String,
             Value,
@@ -3626,6 +3629,7 @@ mod tests {
             // dispatch tests do.
             let mut admitted = params.clone();
             admitted["binaryPath"] = json!("/bin/sh");
+            admitted["cwd"] = json!(workspace);
             let result = send_message(&crate::target_port::agent_target_port(), &admitted);
             recorded
                 .lock()

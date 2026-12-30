@@ -380,6 +380,41 @@ impl VendorWorkContextPort for HostVendorWorkContext {
 struct HostVendorLaneControl;
 
 impl VendorLaneControlPort for HostVendorLaneControl {
+    fn standby(
+        &self,
+        adapter: lico_agent_drivers::runtime_adapters::RuntimeAdapter,
+        params: &Value,
+        enabled: bool,
+    ) -> Result<()> {
+        use crate::platform::vendor_runtime::{claude_code, codex};
+        use lico_agent_drivers::runtime_adapters::{RuntimeAdapter, dispatch::prepare_standby};
+        if !enabled {
+            match adapter {
+                RuntimeAdapter::ClaudeCode => claude_code::close_standby(),
+                RuntimeAdapter::Codex => codex::close_standby(),
+                _ => anyhow::bail!("standby unavailable"),
+            }
+            return Ok(());
+        }
+        let idle = std::time::Duration::from_secs(60);
+        prepare_standby(
+            &crate::target_port::agent_target_port(),
+            adapter,
+            params,
+            |run| match adapter {
+                RuntimeAdapter::ClaudeCode => claude_code::warmup(run, idle)
+                    .map_err(|error| anyhow::anyhow!("{}", error.code)),
+                RuntimeAdapter::Codex => codex::warmup(
+                    run,
+                    Some(crate::platform::codex_app_server_environment()),
+                    idle,
+                )
+                .map_err(|error| anyhow::anyhow!("{}", error.code)),
+                _ => Err(anyhow::anyhow!("standby unavailable")),
+            },
+        )
+        .map_err(|_| anyhow::anyhow!("standby launch unavailable"))?
+    }
     fn cancel_turn(&self, adapter_id: &str, session_id: &str) -> u8 {
         match adapter_id {
             "codex" => match crate::platform::vendor_runtime::codex::active_control::interrupt(

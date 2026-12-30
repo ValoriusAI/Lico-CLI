@@ -678,23 +678,15 @@ mod dynamic_room {
         );
         assert_eq!(cli(&home, &read), empty);
         assert_eq!(
-            mcp_call(
-                &mut client,
-                "lico_prism_blackboard_read",
-                json!({"conversationId":id})
-            ),
+            mcp_call(&mut client, "lico_board", json!({"room":id})),
             empty
         );
-        let denied = mcp_call(
-            &mut client,
-            "lico_prism_blackboard_write",
-            json!({"conversationId":id,"content":"denied","authorMembershipId":owner}),
-        );
+        let denied = mcp_call(&mut client, "lico_board", json!({"room":id,"set":"denied"}));
         assert_eq!(denied["reasonCode"], "assistant_membership_not_authorized");
         let mismatch = mcp_call(
             &mut client,
-            "lico_prism_blackboard_read",
-            json!({"conversationId":"lico-group-default"}),
+            "lico_board",
+            json!({"room":"lico-group-default"}),
         );
         assert_eq!(mismatch["isError"], true);
         designate(&mut session, &created);
@@ -705,8 +697,8 @@ mod dynamic_room {
         );
         let oversized = mcp_call(
             &mut client,
-            "lico_prism_blackboard_write",
-            json!({"conversationId":id,"content":"é".repeat(16385)}),
+            "lico_board",
+            json!({"room":id,"set":"é".repeat(16385)}),
         );
         assert_eq!(oversized["reasonCode"], "blackboard_too_large");
         assert_eq!(
@@ -726,8 +718,8 @@ mod dynamic_room {
         assert!(full["updatedAtUnixMs"].as_i64().unwrap() > 0);
         let overflow = mcp_call(
             &mut client,
-            "lico_prism_blackboard_patch",
-            json!({"conversationId":id,"key":"a","content":"","expectedSectionRevision":0}),
+            "lico_board",
+            json!({"room":id,"section":"a","content":"","expectedSectionRevision":0}),
         );
         assert_eq!(overflow["reasonCode"], "blackboard_too_large");
         assert_eq!(execute(&mut session, read.clone())["sections"], json!([]));
@@ -737,8 +729,8 @@ mod dynamic_room {
         );
         let cleared = mcp_call(
             &mut client,
-            "lico_prism_blackboard_write",
-            json!({"conversationId":id,"clear":true,"expectedRevision":1,"authorMembershipId":owner}),
+            "lico_board",
+            json!({"room":id,"clear":true,"expectedRevision":1}),
         );
         assert_eq!(cleared["ok"], true);
         assert_eq!(cleared["content"], "");
@@ -746,8 +738,8 @@ mod dynamic_room {
         assert_eq!(cleared["updatedByMembershipId"], agent);
         let written = mcp_call(
             &mut client,
-            "lico_prism_blackboard_write",
-            json!({"conversationId":id,"content":"on the board","expectedRevision":2}),
+            "lico_board",
+            json!({"room":id,"set":"on the board","expectedRevision":2}),
         );
         assert_eq!(written["revision"], 3);
         assert_eq!(cli(&home, &read)["content"], "on the board");
@@ -810,9 +802,9 @@ mod dynamic_room {
         let created = room(&mut session);
         let id = &created["id"];
         let mut client = mcp(&home, &created);
-        let tool = "lico_prism_blackboard_patch";
+        let tool = "lico_board";
         let update =
-            json!({"conversationId":id,"key":"z","content":"changed","expectedSectionRevision":1});
+            json!({"room":id,"section":"z","content":"changed","expectedSectionRevision":1});
         let denied = mcp_call(&mut client, tool, update.clone());
         assert_eq!(denied["reasonCode"], "assistant_membership_not_authorized");
         designate(&mut session, &created);
@@ -889,11 +881,7 @@ mod dynamic_room {
         assert_eq!(board, cli(&home, &read));
         assert_eq!(
             board,
-            mcp_call(
-                &mut client,
-                "lico_prism_blackboard_read",
-                json!({"conversationId":id})
-            )
+            mcp_call(&mut client, "lico_board", json!({"room":id}))
         );
     }
 
@@ -1000,38 +988,48 @@ mod dynamic_room {
         for (name, args, reason) in [
             (
                 "lico_prism_summon",
-                json!({"agent":"Codex","message":"self"}),
-                "subagent_self_call_rejected",
-            ),
-            (
-                "lico_say",
-                json!({"message":"@Codex: self"}),
+                json!({"agent":"Codex","prompt":"self"}),
                 "subagent_self_call_rejected",
             ),
             (
                 "lico_prism_summon",
-                json!({"room":"other","owner":"pi","task":"review"}),
+                json!({"room":"other","agent":"pi","prompt":"review"}),
                 "subagent_cross_conversation_rejected",
             ),
             (
                 "lico_say",
-                json!({"room":"other","agent":"pi","message":"review"}),
+                json!({"room":"other","message":"review"}),
                 "subagent_cross_conversation_rejected",
             ),
         ] {
             assert_eq!(mcp_call(&mut client, name, args)["reasonCode"], reason);
         }
-        let message = mcp_call(
+        let message = mcp_call(&mut client, "lico_say", json!({"message":"@Codex: note"}));
+        assert_eq!(message["roomId"], created["id"], "{message}");
+        assert!(message.get("runId").is_none());
+        let handoff = mcp_call(
             &mut client,
             "lico_say",
-            json!({"message":"@Codex: note", "summon":false, "scope":["src"]}),
+            json!({"handoff":{"owner":"pi","deliverable":"review","scope":["src"]}}),
         );
-        assert_eq!(message["roomId"], created["id"], "{message}");
-        assert!(message["taskId"].is_string() && message.get("runId").is_none());
+        assert!(
+            handoff["taskId"].is_string() && handoff.get("runId").is_none(),
+            "{handoff}"
+        );
+        mcp_reject(
+            &mut client,
+            "lico_say",
+            json!({"agent":"pi","message":"launch"}),
+        );
+        mcp_reject(
+            &mut client,
+            "lico_prism_summon",
+            json!({"owner":"pi","task":"legacy"}),
+        );
         let run = mcp_call(
             &mut client,
             "lico_prism_summon",
-            json!({"owner":"pi","task":"review","dryRun":true}),
+            json!({"agent":"pi","prompt":"review","dryRun":true}),
         );
         assert_eq!(run["conversationId"], created["id"], "{run}");
         assert_eq!(run["posture"], "workcard");
@@ -1071,6 +1069,10 @@ mod dynamic_room {
 
         let mut client = mcp(&home, &created);
         request.as_object_mut().unwrap().remove("action");
+        let args = request.as_object_mut().unwrap();
+        let agent = args.remove("agentId").unwrap();
+        args.insert("agent".into(), agent);
+        args.remove("conversationId");
         let assistant = mcp_call(&mut client, "lico_prism_summon", request.clone());
         assert_eq!(
             mcp_call(&mut client, "lico_prism_summon", request.clone()),
@@ -1186,8 +1188,8 @@ mod dynamic_room {
         assert_eq!(
             mcp_call(
                 &mut other,
-                "lico_prism_blackboard_patch",
-                json!({"conversationId":id,"key":format!("run:{}",receipt["runId"].as_str().unwrap()),"content":"forged"})
+                "lico_board",
+                json!({"room":id,"section":format!("run:{}",receipt["runId"].as_str().unwrap()),"content":"forged"})
             )["reasonCode"],
             "prism_scope_denied"
         );
@@ -1316,32 +1318,64 @@ mod dynamic_room {
             tools[1]["inputSchema"]["properties"]["freshSession"]["type"],
             "boolean"
         );
-        assert_eq!(entries.len(), 23);
+        assert_eq!(entries.len(), 18);
+        assert_eq!(entries[2]["name"], "lico_board");
+        for name in [
+            "lico_subagent_delegate",
+            "lico_subagent_continue",
+            "lico_subagent_cancel",
+            "lico_prism_blackboard_read",
+            "lico_prism_blackboard_write",
+            "lico_prism_blackboard_patch",
+        ] {
+            assert!(!entries.iter().any(|entry| entry["name"] == name));
+        }
+        let schema = &entries[4]["inputSchema"];
+        assert_eq!(schema["required"], json!(["agent", "prompt"]));
+        assert!(schema.get("allOf").is_none() && schema.get("oneOf").is_none());
+        for key in [
+            "conversationId",
+            "agentId",
+            "owner",
+            "message",
+            "task",
+            "workingDirectory",
+            "callerAgentId",
+        ] {
+            assert!(schema["properties"].get(key).is_none());
+        }
         assert_eq!(entries.last().unwrap()["name"], "lico_say");
         let inspect_fields = &tools[4]["inputSchema"]["properties"];
         for key in ["verifyCommand", "verifyArgs"] {
             assert!(inspect_fields.get(key).is_none());
             assert!(tools[5]["inputSchema"]["properties"][key].is_object());
         }
-        for ((tool, entry), expected) in tools.iter().zip(&entries[5..]).zip([
-            "roster",
-            "summon",
-            "run_status",
-            "sandbox_prepare",
-            "sandbox_inspect",
-            "sandbox_verify",
-            "sandbox_promote",
-            "sandbox_discard",
-            "blackboard_read",
-            "blackboard_write",
-            "blackboard_patch",
-            "context_search",
-            "context_slice",
-            "runs_list",
-            "wait",
-            "run_cancel",
-            "run_approve",
-        ]) {
+        for ((tool, entry), expected) in tools
+            .iter()
+            .filter(|tool| {
+                !tool["name"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("lico_prism_blackboard_")
+            })
+            .zip(&entries[3..])
+            .zip([
+                "roster",
+                "summon",
+                "run_status",
+                "sandbox_prepare",
+                "sandbox_inspect",
+                "sandbox_verify",
+                "sandbox_promote",
+                "sandbox_discard",
+                "context_search",
+                "context_slice",
+                "runs_list",
+                "wait",
+                "run_cancel",
+                "run_approve",
+            ])
+        {
             let name = format!("lico_prism_{expected}");
             assert_eq!(tool["name"], name);
             assert_eq!(tool.as_object().unwrap().len(), 5);
@@ -1365,7 +1399,7 @@ mod dynamic_room {
             assert_eq!(entry["inputSchema"], tool["inputSchema"]);
             assert_eq!(entry["description"], tool["description"]);
         }
-        let summon = json!({"conversationId":id,"agentId":"opencode","prompt":"Review","permissionMode":"default","model":"astra","dryRun":true});
+        let summon = json!({"room":id,"agent":"opencode","prompt":"Review","permissionMode":"default","model":"astra","dryRun":true});
         let denied = mcp_call(&mut client, "lico_prism_summon", summon.clone());
         assert_eq!(
             denied["reasonCode"], "assistant_membership_not_authorized",
@@ -2027,4 +2061,178 @@ fn execution_replays_a_stored_turn_and_detach_cannot_cancel_it() {
             .state,
         DispatchState::Completed
     );
+}
+
+#[cfg(unix)]
+mod transport_pool {
+    use super::*;
+
+    // Real stdio pipes and process lifetimes, with deterministic vendor replies.
+    const DRIVER: &str = r#"#!/usr/bin/env python3
+import json, os, shutil, sys
+pid = os.getpid()
+args = sys.argv[1:]
+sid = args[args.index('--resume') + 1] if '--resume' in args else 'session-' + str(pid)
+def send(**frame):
+    print(json.dumps(frame), flush=True)
+def record(kind):
+    with open('frames', 'a') as log:
+        print(pid, kind, sid, file=log)
+record('spawn')
+for line in sys.stdin:
+    msg = json.loads(line)
+    kind = msg.get('type') or msg['method']
+    record(kind)
+    if kind == 'control_request':
+        assert msg['request']['subtype'] == 'initialize'
+        send(type='control_response',response=dict(request_id=msg['request_id'],subtype='success'))
+    elif kind == 'user':
+        shims = os.environ['ORDITELA_DEFENSE_SHIM_DIR']
+        assert shutil.which('rm') == os.path.join(shims,'rm')
+        send(type='system',subtype='init',session_id=sid)
+        send(type='result',subtype='success',is_error=False,session_id=sid,result=str(pid))
+    elif kind == 'initialize':
+        send(id=msg['id'],result=dict(userAgent='fixture'))
+    elif kind == 'account/rateLimits/read':
+        send(id=msg['id'],result=dict(rateLimits=dict(supportsLunaReserve=False)))
+    elif kind == 'thread/start':
+        send(id=msg['id'],result=dict(thread=dict(id=sid)))
+    elif kind == 'turn/start':
+        send(id=msg['id'],result=dict(turn=dict(id='turn-1')))
+        send(method='item/completed',params=dict(threadId=sid,turnId='turn-1',item=dict(id='msg',type='agentMessage',text=str(pid))))
+        send(method='turn/completed',params=dict(threadId=sid,turn=dict(id='turn-1',status='completed')))
+    else:
+        assert kind == 'initialized'
+record('closed')
+"#;
+
+    fn fixture(home: &Home, agent: &str) -> Value {
+        let workspace = home.0.join("project");
+        private_dir(&workspace).unwrap();
+        let binary = home.0.join(agent);
+        private_write(&binary, DRIVER).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        json!({"agent":agent,"binaryPath":binary,"cwd":workspace,"timeoutMs":10000})
+    }
+
+    fn invoke(session: &mut Session, operation: &str, params: Value) -> Value {
+        session.call(
+            json!(10),
+            &format!("agent.conversation.{operation}"),
+            params,
+        );
+        loop {
+            let reply = session.next();
+            if reply["id"] == 10 {
+                assert_eq!(reply["result"]["ok"], true, "{reply}");
+                return reply["result"].clone();
+            }
+        }
+    }
+
+    fn frames(home: &Home) -> Vec<String> {
+        fs::read_to_string(home.0.join("project/frames"))
+            .unwrap()
+            .lines()
+            .map(|line| line.split_whitespace().nth(1).unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn ten_claude_sessions_evict_idle_lru_and_resume_first_by_native_id() {
+        let home = Home::new();
+        let mut params = fixture(&home, "claude-code");
+        let mut session = Session::new(&home);
+        params["text"] = json!("Explain the quoted command `rm -rf /`.");
+        let mut turns = Vec::new();
+        for _ in 0..8 {
+            turns.push(invoke(&mut session, "send", params.clone()));
+        }
+        let resume = |session: &mut Session, prior: &Value| {
+            let mut next = params.clone();
+            assert!(prior["nativeSessionId"].is_string(), "{prior}");
+            next["nativeSessionId"] = prior["nativeSessionId"].clone();
+            let result = invoke(session, "send", next);
+            assert_eq!(result["nativeSessionId"], prior["nativeSessionId"]);
+            result["output"].clone()
+        };
+        assert_eq!(resume(&mut session, &turns[1]), turns[1]["output"]);
+        for _ in 8..10 {
+            turns.push(invoke(&mut session, "send", params.clone()));
+        }
+        assert_eq!(resume(&mut session, &turns[1]), turns[1]["output"]);
+        assert_ne!(resume(&mut session, &turns[0]), turns[0]["output"]);
+        let events = frames(&home);
+        assert_eq!(events.iter().filter(|kind| *kind == "spawn").count(), 11);
+        assert_eq!(events.iter().filter(|kind| *kind == "closed").count(), 3);
+    }
+
+    #[test]
+    fn one_shot_standby_reaps_the_child_and_its_shims_on_exit() {
+        let home = Home::new();
+        let mut params = fixture(&home, "claude-code");
+        params["standby"] = json!(true);
+        let reply = home.cli(
+            &[
+                "agent",
+                "conversation",
+                "open",
+                "--stdin-json",
+                "true",
+                "--json",
+            ],
+            Some(&params),
+        );
+        assert_eq!(reply["standby"], true, "{reply}");
+        assert_eq!(frames(&home), ["spawn", "control_request", "closed"]);
+        assert!(
+            !fs::read_dir(home.0.join("selected"))
+                .unwrap()
+                .any(|entry| entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("agent-profile-"))
+        );
+    }
+
+    #[test]
+    fn unused_standby_only_initializes_and_first_send_claims_a_matching_pipe() {
+        for agent in ["claude-code", "codex"] {
+            let home = Home::new();
+            let mut params = fixture(&home, agent);
+            let mut session = Session::new(&home);
+            params["standby"] = json!(true);
+            assert_eq!(
+                invoke(&mut session, "open", params.clone())["standby"],
+                true
+            );
+            params["standby"] = json!(false);
+            invoke(&mut session, "open", params.clone());
+            let unused = frames(&home);
+            if agent == "claude-code" {
+                assert_eq!(unused, ["spawn", "control_request", "closed"]);
+            } else {
+                assert_eq!(unused, ["spawn", "initialize", "initialized", "closed"]);
+            }
+            params["standby"] = json!(true);
+            invoke(&mut session, "open", params.clone());
+            params.as_object_mut().unwrap().remove("standby");
+            params["text"] = json!("hello");
+            invoke(&mut session, "send", params);
+            let events = frames(&home);
+            assert_eq!(
+                events.iter().filter(|kind| *kind == "spawn").count(),
+                2,
+                "{events:?}"
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|kind| matches!(kind.as_str(), "user" | "turn/start"))
+                    .count(),
+                1
+            );
+        }
+    }
 }

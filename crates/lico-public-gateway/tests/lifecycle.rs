@@ -62,7 +62,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
       }, 10);
       return;
     }
-    if (call.name === 'lico_subagent_cancel') fs.writeFileSync(path.join(root,'cancelled'),'yes');
+    if (call.name === 'lico_prism_run_cancel') fs.writeFileSync(path.join(root,'cancelled'),'yes');
   }
   respond(result);
 });
@@ -178,18 +178,22 @@ fn service_requires_an_explicit_cli_path() {
     assert!(!fixture.root.join("synthetic-kernel-state").exists());
 }
 
-#[test]
-fn gateway_registers_and_routes_the_complete_room_catalog() {
-    let fixture = Fixture::new();
-    let tools = lico_application::room::CAPABILITIES
-        .iter()
-        .map(|entry| entry.tool())
+fn write_room_tools(fixture: &Fixture) -> Vec<Value> {
+    let tools = std::iter::once(lico_application::room::board_tool())
+        .chain(lico_application::room::mcp_capabilities().map(|entry| entry.tool()))
         .collect::<Vec<_>>();
     fs::write(
         fixture.root.join("room.json"),
         serde_json::to_vec(&tools).unwrap(),
     )
     .unwrap();
+    tools
+}
+
+#[test]
+fn gateway_registers_and_routes_the_complete_room_catalog() {
+    let fixture = Fixture::new();
+    let tools = write_room_tools(&fixture);
     assert_eq!(fixture.lifecycle("start")["state"], "running");
     let mut connector = fixture
         .connector_command()
@@ -211,8 +215,8 @@ fn gateway_registers_and_routes_the_complete_room_catalog() {
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
     );
     let published = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 17);
-    assert_eq!(published.len(), 5 + tools.len());
+    assert_eq!(tools.len(), 15);
+    assert_eq!(published.len(), 2 + tools.len());
     for tool in tools {
         assert!(
             published
@@ -224,7 +228,7 @@ fn gateway_registers_and_routes_the_complete_room_catalog() {
         &mut input,
         &mut output,
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
-            "name":"lico_prism_summon","arguments":{"conversationId":"room:1","agentId":"pi","prompt":"Review","sourceEventIds":["event:1"],"dryRun":true}
+            "name":"lico_prism_summon","arguments":{"room":"room:1","agent":"pi","prompt":"Review","sourceEventIds":["event:1"],"dryRun":true}
         }}),
     );
     assert_eq!(
@@ -274,7 +278,7 @@ fn reload_renews_existing_connector_and_preserves_native_turn_state() {
         &mut output,
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
     );
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 2);
     let rejected = exchange(
         &mut input,
         &mut output,
@@ -285,7 +289,7 @@ fn reload_renews_existing_connector_and_preserves_native_turn_state() {
     let unavailable = exchange(
         &mut input,
         &mut output,
-        json!({"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"lico_subagent_delegate","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"lico_subagents_list","arguments":{}}}),
     );
     assert_eq!(unavailable["id"], 30);
     assert_eq!(
@@ -319,6 +323,7 @@ fn reload_renews_existing_connector_and_preserves_native_turn_state() {
 #[test]
 fn cancellation_has_a_reserved_session_while_inventory_is_held() {
     let fixture = Fixture::new();
+    write_room_tools(&fixture);
     fixture.lifecycle("start");
     let mut connector = fixture.connector();
     let mut input = connector.stdin.take().unwrap();
@@ -339,7 +344,7 @@ fn cancellation_has_a_reserved_session_while_inventory_is_held() {
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    writeln!(input, "{}", json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lico_subagent_cancel","arguments":{}}})).unwrap();
+    writeln!(input, "{}", json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lico_prism_run_cancel","arguments":{"conversationId":"room:1","runId":"run:1"}}})).unwrap();
     input.flush().unwrap();
     let (send, receive) = std::sync::mpsc::channel();
     std::thread::spawn(move || {

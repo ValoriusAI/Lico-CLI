@@ -411,6 +411,10 @@ fn generic_c14_licopkg_end_to_end_round_trip() {
     fs::write(
         &codex_bin,
         r#"#!/bin/sh
+test -d "$ORDITELA_DEFENSE_SHIM_DIR" || exit 41
+test "$(command -v rm)" = "$ORDITELA_DEFENSE_SHIM_DIR/rm" || exit 42
+test "$LICO_COMMAND_DEFENSE_POLICY" = '{}' || exit 43
+printf '%s' "$PPID" > agent-parent
 while IFS= read -r line; do
   case "$line" in
     *"\"method\":\"initialize\""*)
@@ -449,6 +453,11 @@ done
 
 fn run_round_trip() {
     let env = TempWorkspace::new("roundtrip");
+    fs::write(
+        env.data_home.join("config.json"),
+        r#"{"commandDefensePolicy":{"requireTrashForDeletes":false}}"#,
+    )
+    .unwrap();
     let data_root_str = env.data_home.display().to_string();
     let (expected_head, expected_tree) = init_git_repo(&env.workspace);
 
@@ -572,7 +581,7 @@ fn run_round_trip() {
 
     // 4c. `extension-host ui-action` triggers `host.agent.execute`, `host.collaboration.upsert`,
     //     `host.notify.post`, and `host.ui.publish`!
-    let result = Command::new(env!("CARGO_BIN_EXE_lico"))
+    let host = Command::new(env!("CARGO_BIN_EXE_lico"))
         .arg("--data-home")
         .arg(&env.data_home)
         .args([
@@ -588,8 +597,12 @@ fn run_round_trip() {
             r#"{"values":{"autoRun":true}}"#,
             "--json",
         ])
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .unwrap();
+    let host_pid = host.id();
+    let result = host.wait_with_output().unwrap();
     assert!(
         result.status.success(),
         "{}",
@@ -601,6 +614,10 @@ fn run_round_trip() {
     assert_eq!(action["page"]["generation"], 2);
     assert_eq!(action["page"]["badgeCount"], 5);
     assert_eq!(action["actionResult"]["agent"]["exitCode"], 0);
+    assert_eq!(
+        fs::read_to_string(env.workspace.join("agent-parent")).unwrap(),
+        host_pid.to_string()
+    );
     assert_eq!(action["actionResult"]["agent"]["headSha"], expected_head);
     assert_eq!(action["actionResult"]["agent"]["treeSha"], expected_tree);
     assert_eq!(

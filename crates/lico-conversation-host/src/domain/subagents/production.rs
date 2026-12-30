@@ -208,19 +208,10 @@ impl ConversationHostPort for NativeConversationHost {
             payload.insert("authorMembershipId".to_owned(), json!(member_id));
         }
         if verb == "say" {
-            let params = serde_json::from_value(Value::Object(payload.clone()))
-                .map_err(|_| permanent("invalid_request", "schema/validate"))?;
             let caller = room_caller(caller);
-            let member = caller.effect_scope(room)?;
-            if let Some(target) = crate::domain::client_conversation::say_target(&params) {
-                reject_self_call(&caller, target)?;
-                self.verified_assistant(&caller, room, None)?;
-                payload.insert("caller".into(), json!({
-                    "providerId": caller.provider_id.as_str(), "membershipId":member, "conversationId":room
-                }));
-            } else {
-                self.verified_caller(&caller, room)?;
-            }
+            caller.effect_scope(room)?;
+            self.verified_caller(&caller, room)?;
+            payload.insert("summon".into(), json!(false));
         }
         self.execute(Value::Object(payload))
     }

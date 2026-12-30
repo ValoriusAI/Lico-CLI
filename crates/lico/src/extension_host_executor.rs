@@ -105,11 +105,16 @@ impl HostAgentExecutor for CoreHostAgentExecutor {
             drop_slots: Vec::new(),
         });
 
-        let turn_result = lico_agent_runtime::orditela::extension_defense::send(
+        use lico_agent_runtime::orditela::extension_defense::{Profile, with_turn};
+        let turn_result = with_turn(
+            Profile::InboundCloud,
             data_home,
             workspace,
-            &dispatch_params,
-        );
+            &request.prompt,
+            || crate::send_agent_turn(&dispatch_params),
+        )
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result.map_err(anyhow::Error::from));
 
         match turn_result {
             Ok(response) => {

@@ -139,10 +139,11 @@ object on stdin to `lico conversation execute --stdin-json true --json`.
   default group. `room` is an alias. A bound MCP caller cannot switch rooms.
   Only use one spelling of a field per request.
 - `lico say '@codex Review the change' --scope src --json` posts a message,
-  claims the path and starts an asynchronous workcard in one call. The local
-  MCP equivalent is `lico_say` with
-  `{"message":"@codex Review the change","scope":["src"]}`.
-  The host selects the explicit `agent`, a recognized handoff owner, or a
+  claims the path and starts an asynchronous workcard in one call. Local MCP
+  `lico_say` posts speech, handoffs or decisions only, including messages
+  with leading mentions. To dispatch through MCP, use `lico_prism_summon`
+  with `{"agent":"codex","prompt":"Review the change","scope":["src"]}`.
+  For CLI posts the host selects the explicit `agent`, a recognized handoff owner, or a
   leading mention, in that order. Use `--no-summon` (`summon: false`) to
   post only. Decision requests and resolutions never launch specialists.
   `--await` selects `mode: "await"`. Options `--cwd`, `--model`, `--effort`
@@ -151,6 +152,9 @@ object on stdin to `lico conversation execute --stdin-json true --json`.
   `sessionId`. Local MCP callers include Factory (`--caller factory`).
   The CLI starts the host for dispatch. Ordinary `say`, `tail` and `board`
   operations use the running host when available.
+- MCP `lico_board` reads the bound room by default. Pass `set` or `clear:true`
+  to replace notes, or `section` with `content` or `remove:true` for a patch.
+  Both revision checks use the same fields and authorization as the native operations.
 - `conversation.room.blackboard.read` returns
   `conversationId`, `content`, `revision`, `updatedByMembershipId`,
   `updatedAtUnixMs` and `sections`. An unwritten board has empty text,
@@ -189,7 +193,7 @@ object on stdin to `lico conversation execute --stdin-json true --json`.
   Changing directory invalidates the old native session.
 - `conversation.room.summon` takes `agentId` (`agent` or `owner`) and `prompt`
   (`message` or `task`). A minimal `lico_prism_summon` call is
-  `{"agent":"codex","message":"Review the change"}`.
+  `{"agent":"codex","prompt":"Review the change"}`.
   `cwd` is an alias for `workingDirectory`. A nonempty `scope` path array
   without `sourceEventIds` creates a handoff and uses its event as context.
   Its receipt includes the handoff's `eventId`, `taskId` and any `collisions`.
@@ -343,6 +347,25 @@ execution result for the original observer. That result contains `turnHandle`,
 `observationAvailable`, and on detach, `detached:true`. Detach does not stop the
 turn. For an explicit stop, use `agent.conversation.cancel` with the turn scope,
 or `rpc.cancel` with the in-flight `send` ID on its originating connection.
+
+### Local session standby and launch policy
+
+Use `agent.conversation.open` or `lico agent conversation open --stdin-json true --json`
+with `{"agent":"claude-code","standby":true}` or `{"agent":"codex","standby":true}`.
+The host opens pipes and completes the local initialization handshake. It sends
+no user, thread, quota or turn request until a matching new-session send.
+The standby belongs to this host process. Reuse the same stdio host and launch
+settings for the first send. An unused pipe expires after 60 seconds or closes
+on an open request with `standby:false`. A one-shot CLI process cannot share
+its pipe with a later process. Claude Code and ACP each retain at most eight
+transports and evict the least recently completed idle turn on demand.
+Resume by supplying the saved native session identifier.
+
+Local and Prism launches read `commandDefensePolicy` from `config.json` in the
+selected data home. For example, `{"commandDefensePolicy":{"requireTrashForDeletes":false}}`
+relaxes the low-risk delete preference. Runtime high-risk rules stay active.
+The runner installs workspace hooks and prepends protected shims to child PATH.
+Extension wakeups use strict inbound screening and reject full access.
 
 ## CLI and exclusive operations
 

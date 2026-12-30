@@ -197,30 +197,3 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
-
-
-# Temporary until the coordinated releases are published.
-[patch.crates-io]
-ahe = { path = "../../Silverboom/Hook-Engine/crates/ahe" }
-aor = { path = "../../Silverboom/AgentOps-Runtime" }
-aor-close = { path = "../../Silverboom/AgentOps-Runtime/crates/aor-close" }
-aor-decision = { path = "../../Silverboom/AgentOps-Runtime/crates/aor-decision" }
-aor-defense = { path = "../../Silverboom/AgentOps-Runtime/crates/aor-defense" }
-aor-defense-core = { path = "../../Silverboom/AgentOps-Runtime/crates/aor-defense-core" }
-aor-dispatch = { path = "../../Silverboom/AgentOps-Runtime/crates/aor-dispatch" }
-aor-handoff = { path = "../../Silverboom/AgentOps-Runtime/crates/aor-handoff" }
-aor-migrate = { path = "../../Silverboom/AgentOps-Runtime/crates/aor-migrate" }
-aor-payload = { path = "../../Silverboom/AgentOps-Runtime/crates/aor-payload" }
-aor-resource = { path = "../../Silverboom/AgentOps-Runtime/crates/aor-resource" }
-aor-runtime = { path = "../../Silverboom/AgentOps-Runtime/crates/aor-runtime" }
-aor-store = { path = "../../Silverboom/AgentOps-Runtime/crates/aor-store" }
-aor-verify = { path = "../../Silverboom/AgentOps-Runtime/crates/aor-verify" }
-aor-wait = { path = "../../Silverboom/AgentOps-Runtime/crates/aor-wait" }
-orditela-core = { path = "../../Orditela/crates/orditela-core" }
-orditela-defense = { path = "../../Orditela/crates/orditela-defense" }
-orditela-evolution = { path = "../../Orditela/crates/orditela-evolution" }
-orditela-policy-eval = { path = "../../Orditela/crates/orditela-policy-eval" }
-orditela-policy-ir = { path = "../../Orditela/crates/orditela-policy-ir" }
-orditela-sandbox = { path = "../../Orditela/crates/orditela-sandbox" }
-orditela-sdk = { path = "../../Orditela/crates/orditela-sdk" }
-orditela-shell = { path = "../../Orditela/crates/orditela-shell" }

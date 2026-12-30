@@ -1,18 +1,12 @@
 use anyhow::{Result, anyhow, ensure};
-use lico_application::room::{CAPABILITIES, RoomCapability};
+use lico_application::room::{MCP_ROOM_COUNT, RoomCapability, board_tool};
 use serde_json::Value;
 
-pub const SUBAGENT_NAMES: &[&str] = &[
-    "lico_subagents_list",
-    "lico_subagent_probe",
-    "lico_subagent_delegate",
-    "lico_subagent_continue",
-    "lico_subagent_cancel",
-];
+pub const SUBAGENT_NAMES: &[&str] = &["lico_subagents_list", "lico_subagent_probe"];
 
-pub const REMOTE_TOOL_NAMES: &[&str] = &lico_application::room::with_room_names::<
-    { SUBAGENT_NAMES.len() + CAPABILITIES.len() },
->(SUBAGENT_NAMES);
+const ROOM_BASE: &[&str] = &["lico_subagents_list", "lico_subagent_probe", "lico_board"];
+pub const REMOTE_TOOL_NAMES: &[&str] =
+    &lico_application::room::with_room_names::<{ ROOM_BASE.len() + MCP_ROOM_COUNT }>(ROOM_BASE);
 
 pub fn admitted_catalog(value: &Value) -> Result<Vec<Value>> {
     let tools = value["tools"]
@@ -26,7 +20,7 @@ pub fn admitted_catalog(value: &Value) -> Result<Vec<Value>> {
         .filter(|name| name.starts_with("lico_prism_"))
         .count();
     let expected = if room_count > 0 {
-        ensure!(room_count == CAPABILITIES.len(), "mcp_cli_catalog_invalid");
+        ensure!(room_count == MCP_ROOM_COUNT, "mcp_cli_catalog_invalid");
         REMOTE_TOOL_NAMES
     } else {
         SUBAGENT_NAMES
@@ -47,6 +41,12 @@ pub fn admitted_catalog(value: &Value) -> Result<Vec<Value>> {
                     && schema["properties"].is_object(),
                 "mcp_cli_catalog_invalid"
             );
+            if name == "lico_board" {
+                ensure!(
+                    board_tool()["inputSchema"] == *schema,
+                    "mcp_cli_catalog_invalid"
+                );
+            }
             if let Some(descriptor) = RoomCapability::by_name(name) {
                 ensure!(
                     descriptor.tool()["inputSchema"] == *schema

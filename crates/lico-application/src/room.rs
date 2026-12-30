@@ -142,7 +142,7 @@ pub const CAPABILITIES: &[RoomCapability] = &[
         action: "conversation.room.summon",
         name: "lico_prism_summon",
         effect: true,
-        description: "Ask a specialist with agent and message. Room defaults to the current room. Optional scope claims paths and links a handoff. Choose backstage, workcard or speech, selected event IDs, native permission mode and an optional sandbox. Delegated callers default to mode='async' and readOnly=true and may not pass scope, sourceEventIds, verifyProfile, permissionMode, workingDirectory, sandboxId or notifyAssistant.",
+        description: "Ask a specialist with agent and prompt. Room defaults to the current room. Optional scope claims paths and links a handoff. Choose backstage, workcard or speech, selected event IDs, native permission mode and an optional sandbox. Delegated callers default to mode='async' and readOnly=true and may not pass scope, sourceEventIds, verifyProfile, permissionMode, cwd, sandboxId or notifyAssistant.",
         fields: &[
             ("room", Text),
             ("conversationId", Text),
@@ -411,19 +411,82 @@ impl RoomOperation {
     }
 }
 
-/// Preserve the public constant name slices without a second room inventory.
+pub const MCP_ROOM_COUNT: usize = CAPABILITIES.len() - 3;
+
+pub fn mcp_capabilities() -> impl Iterator<Item = &'static RoomCapability> {
+    CAPABILITIES
+        .iter()
+        .filter(|descriptor| descriptor.exposed())
+}
+
+const BOARD_FIELDS: &[(&str, Field)] = &[
+    ("room", Text),
+    ("set", BoardText),
+    ("clear", Flag),
+    ("section", SectionKey),
+    ("content", BoardText),
+    ("remove", Flag),
+    ("expectedRevision", Timeout),
+    ("expectedSectionRevision", Timeout),
+];
+
+pub fn board_tool() -> Value {
+    let properties: Map<_, _> = BOARD_FIELDS
+        .iter()
+        .map(|(name, kind)| (name.to_string(), kind.schema()))
+        .collect();
+    json!({"name":"lico_board","description":"Read shared notes. Replace with set or clear:true. Patch a section with content or remove:true. Pass expectedRevision or expectedSectionRevision to guard edits.",
+        "inputSchema":{"type":"object","additionalProperties":false,"properties":properties,"required":[]}})
+}
+
+/// Reuse the native scoped operations, including membership, lineage and CAS checks.
+pub fn board_request(
+    arguments: &Map<String, Value>,
+) -> Option<(RoomOperation, Map<String, Value>)> {
+    if !arguments.iter().all(|(key, value)| {
+        BOARD_FIELDS
+            .iter()
+            .any(|(name, kind)| key == name && kind.accepts(value))
+    }) {
+        return None;
+    }
+    let mut args = arguments.clone();
+    let operation = if let Some(section) = args.remove("section") {
+        args.insert("key".into(), section);
+        BlackboardPatch
+    } else if args.contains_key("set") || args.contains_key("clear") {
+        if args.contains_key("content") {
+            return None;
+        }
+        if let Some(value) = args.remove("set") {
+            args.insert("content".into(), value);
+        }
+        BlackboardWrite
+    } else {
+        BlackboardRead
+    };
+    operation
+        .capability()
+        .accepts(&args, false)
+        .then_some((operation, args))
+}
+
 pub const fn with_room_names<const N: usize>(base: &[&'static str]) -> [&'static str; N] {
-    assert!(N == base.len() + CAPABILITIES.len());
     let mut names = [""; N];
     let mut i = 0;
-    while i < N {
-        names[i] = if i < base.len() {
-            base[i]
-        } else {
-            CAPABILITIES[i - base.len()].name
-        };
+    while i < base.len() {
+        names[i] = base[i];
         i += 1;
     }
+    let mut j = 0;
+    while j < CAPABILITIES.len() {
+        if CAPABILITIES[j].exposed() {
+            names[i] = CAPABILITIES[j].name;
+            i += 1;
+        }
+        j += 1;
+    }
+    assert!(i == N);
     names
 }
 
@@ -531,15 +594,46 @@ impl RoomCapability {
         }
     }
 
+    pub const fn exposed(&self) -> bool {
+        !matches!(
+            self.operation,
+            BlackboardRead | BlackboardWrite | BlackboardPatch
+        )
+    }
+
+    fn summon_field(name: &str) -> bool {
+        !matches!(
+            name,
+            "conversationId"
+                | "agentId"
+                | "owner"
+                | "task"
+                | "message"
+                | "workingDirectory"
+                | "callerAgentId"
+                | "callerSessionId"
+                | "callerConversationId"
+        )
+    }
+
+    pub fn accepts_mcp(&self, args: &Map<String, Value>) -> bool {
+        self.exposed()
+            && (self.operation != Summon || args.keys().all(|key| Self::summon_field(key)))
+            && self.accepts(args, false)
+    }
+
     pub fn tool(&self) -> Value {
         let properties: Map<_, _> = self
             .fields
             .iter()
             .chain(CALLER_FIELDS.iter())
+            .filter(|(name, _)| self.operation != Summon || Self::summon_field(name))
             .map(|(name, kind)| ((*name).to_owned(), kind.schema()))
             .collect();
         let mut schema = json!({"type":"object","additionalProperties":false,"properties":properties,"required":self.required});
-        if !self.aliases().is_empty() {
+        if self.operation == Summon {
+            schema["required"] = json!(["agent", "prompt"]);
+        } else if !self.aliases().is_empty() {
             let mut required = self.required.to_vec();
             let mut constraints = Vec::new();
             for &(key, aliases) in self.aliases() {

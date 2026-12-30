@@ -185,8 +185,12 @@ impl McpApplication for SubagentMcpApplication {
         self.catalog.iter().any(|tool| tool["name"] == name)
     }
     fn validate_tool_arguments(&self, name: &str, arguments: &Map<String, Value>) -> bool {
+        if name == "lico_board" {
+            return self.has_tool(name)
+                && lico_application::room::board_request(arguments).is_some();
+        }
         if let Some(descriptor) = lico_application::room::RoomCapability::by_name(name) {
-            return self.has_tool(name) && descriptor.accepts(arguments, false);
+            return self.has_tool(name) && descriptor.accepts_mcp(arguments);
         }
         self.catalog
             .iter()
@@ -227,7 +231,7 @@ impl SubagentMcpApplication {
             ));
         }
         if let Some(descriptor) = lico_application::room::RoomCapability::by_name(name)
-            && !descriptor.accepts(arguments, false)
+            && !descriptor.accepts_mcp(arguments)
         {
             return Err(McpApplicationError::permanent(
                 "invalid_request",
@@ -238,7 +242,7 @@ impl SubagentMcpApplication {
         // A slow inventory/admission call cannot occupy the cancellation
         // session. HTTP admission bounds the normal pool to eight sessions and
         // reserves one separate control slot. No domain scheduling lives here.
-        let pool = if name == "lico_subagent_cancel" {
+        let pool = if name == "lico_prism_run_cancel" {
             &self.control
         } else {
             &self.clients
@@ -463,15 +467,13 @@ mod tests {
     fn closed_catalogs_require_the_complete_advertised_room_family() {
         let mut tools:Vec<Value>=crate::tool_catalog::SUBAGENT_NAMES.iter().chain(["lico_assistant_profiles","conversation.execute"].iter())
             .map(|name|json!({"name":name,"inputSchema":{"type":"object","properties":{},"additionalProperties":false}})).collect();
-        assert_eq!(admitted_catalog(&json!({"tools":tools})).unwrap().len(), 5);
+        assert_eq!(admitted_catalog(&json!({"tools":tools})).unwrap().len(), 2);
         let mut partial = tools.clone();
         partial.push(lico_application::room::CAPABILITIES[0].tool());
         assert!(admitted_catalog(&json!({"tools":partial})).is_err());
-        tools.extend(
-            lico_application::room::CAPABILITIES
-                .iter()
-                .map(|descriptor| descriptor.tool()),
-        );
+        tools.push(lico_application::room::board_tool());
+        tools
+            .extend(lico_application::room::mcp_capabilities().map(|descriptor| descriptor.tool()));
         let catalog = admitted_catalog(&json!({"tools":tools})).unwrap();
         let rooms = catalog
             .iter()
@@ -479,8 +481,8 @@ mod tests {
                 lico_application::room::RoomCapability::by_name(entry["name"].as_str()?)
             })
             .collect::<Vec<_>>();
-        assert_eq!(rooms.len(), 17);
-        assert_eq!(rooms.iter().filter(|room| !room.effect).count(), 8);
+        assert_eq!(rooms.len(), 14);
+        assert_eq!(rooms.iter().filter(|room| !room.effect).count(), 7);
         assert_eq!(
             catalog
                 .iter()

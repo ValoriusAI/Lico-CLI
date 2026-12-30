@@ -14,9 +14,15 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Instant;
 
-static TRANSPORT_POOL: OnceLock<Mutex<HashMap<TransportKey, Arc<ManagedTransport>>>> =
-    OnceLock::new();
+#[derive(Default)]
+struct TransportPool {
+    live: HashMap<TransportKey, Arc<ManagedTransport>>,
+    starting: usize,
+}
+
+static TRANSPORT_POOL: OnceLock<Mutex<TransportPool>> = OnceLock::new();
 static SESSION_TRANSPORTS: OnceLock<Mutex<HashMap<SessionKey, Weak<ManagedTransport>>>> =
     OnceLock::new();
 
@@ -88,6 +94,7 @@ pub enum ControlRequest {
 #[derive(Debug)]
 pub struct ManagedTransport {
     pub key: TransportKey,
+    last_completed: Mutex<Instant>,
     pub transport: Mutex<PersistentTransport>,
     pub control_sender: SyncSender<ControlRequest>,
     pub active_session: Mutex<Option<String>>,
@@ -114,26 +121,39 @@ pub fn acquire_transport(
     }
     let key = TransportKey::for_runtime(driver, executable, cwd, runtime_connection)
         .with_scope(scope, turn_id);
-    if let Some(existing) = transport_pool()
-        .lock()
-        .map_err(|_| supervisor_failure())?
-        .get(&key)
-        .cloned()
-    {
-        return Ok(existing);
+    let mut pool = transport_pool().lock().map_err(|_| supervisor_failure())?;
+    if let Some(existing) = pool.live.get(&key) {
+        return Ok(Arc::clone(existing));
     }
-    if transport_pool()
-        .lock()
-        .map_err(|_| supervisor_failure())?
-        .len()
-        >= MAX_POOLED_TRANSPORTS
-    {
-        return Err(ProtocolFailure::new(
-            "hermes_acp_transport_capacity",
-            "Hermes ACP reached the bounded persistent transport capacity.",
-            "process/supervisor",
-        ));
-    }
+    // The pool owns the only strong reference to an idle transport.
+    // Acquirers clone under this same lock, before waiting on transport I/O.
+    let retired = if pool.live.len() + pool.starting >= MAX_POOLED_TRANSPORTS {
+        let oldest = pool
+            .live
+            .values()
+            .filter(|entry| Arc::strong_count(entry) == 1)
+            .min_by_key(|entry| {
+                *entry
+                    .last_completed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+            })
+            .map(|entry| entry.key.clone())
+            .ok_or_else(|| {
+                ProtocolFailure::new(
+                    "hermes_acp_transport_capacity",
+                    "All persistent ACP transports are in use.",
+                    "process/supervisor",
+                )
+            })?;
+        pool.live.remove(&oldest)
+    } else {
+        None
+    };
+    // Account for pending handshakes without holding the pool during I/O.
+    pool.starting += 1;
+    drop(pool);
+    drop(retired);
     let (control_sender, control_receiver) = mpsc::sync_channel(CONTROL_QUEUE_CAPACITY);
     let mut launch = LaunchSpec::new(driver, executable, cwd)
         .with_runtime_connection(runtime_connection.cloned());
@@ -144,34 +164,45 @@ pub fn acquire_transport(
         timeout_ms,
         max_stdout,
         max_stderr,
-    )?;
+    );
+    let mut pool = transport_pool().lock().map_err(|_| supervisor_failure())?;
+    pool.starting -= 1;
+    let transport = transport?;
+    if let Some(existing) = pool.live.get(&key).cloned() {
+        drop(pool);
+        return Ok(existing);
+    }
     let candidate = Arc::new(ManagedTransport {
         key: key.clone(),
+        last_completed: Mutex::new(Instant::now()),
         transport: Mutex::new(transport),
         control_sender,
         active_session: Mutex::new(None),
     });
-    let mut pool = transport_pool().lock().map_err(|_| supervisor_failure())?;
-    if let Some(existing) = pool.get(&key).cloned() {
-        return Ok(existing);
-    }
-    if pool.len() >= MAX_POOLED_TRANSPORTS {
-        return Err(ProtocolFailure::new(
-            "hermes_acp_transport_capacity",
-            "Hermes ACP reached the bounded persistent transport capacity.",
-            "process/supervisor",
-        ));
-    }
-    pool.insert(key, Arc::clone(&candidate));
+    pool.live.insert(key, Arc::clone(&candidate));
     Ok(candidate)
 }
 
-fn transport_pool() -> &'static Mutex<HashMap<TransportKey, Arc<ManagedTransport>>> {
-    TRANSPORT_POOL.get_or_init(|| Mutex::new(HashMap::new()))
+fn transport_pool() -> &'static Mutex<TransportPool> {
+    TRANSPORT_POOL.get_or_init(Default::default)
 }
 
 fn session_transports() -> &'static Mutex<HashMap<SessionKey, Weak<ManagedTransport>>> {
     SESSION_TRANSPORTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Reap idle children on host shutdown. Session lookups hold only weak references.
+pub fn close_idle() {
+    let Some(pool) = TRANSPORT_POOL.get() else {
+        return;
+    };
+    let idle = pool
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .live
+        .extract_if(|_, entry| Arc::strong_count(entry) == 1)
+        .collect::<Vec<_>>();
+    drop(idle);
 }
 
 pub fn register_session(session_id: &str, managed: &Arc<ManagedTransport>) {
@@ -195,6 +226,12 @@ pub fn register_session(session_id: &str, managed: &Arc<ManagedTransport>) {
 }
 
 pub fn set_active_session(managed: &ManagedTransport, session_id: Option<String>) {
+    if session_id.is_none() {
+        *managed
+            .last_completed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
     if let Ok(mut active) = managed.active_session.lock() {
         *active = session_id;
     }
@@ -203,10 +240,11 @@ pub fn set_active_session(managed: &ManagedTransport, session_id: Option<String>
 pub fn remove_transport(managed: &Arc<ManagedTransport>, cleanup: bool) {
     if let Ok(mut pool) = transport_pool().lock()
         && pool
+            .live
             .get(&managed.key)
             .is_some_and(|current| Arc::ptr_eq(current, managed))
     {
-        pool.remove(&managed.key);
+        pool.live.remove(&managed.key);
     }
     if let Ok(mut sessions) = session_transports().lock() {
         sessions.retain(|_, weak| {

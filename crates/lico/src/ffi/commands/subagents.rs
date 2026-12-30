@@ -154,6 +154,8 @@ impl McpApplication for LocalMcpApplication {
 
     fn validate_tool_arguments(&self, name: &str, arguments: &Map<String, Value>) -> bool {
         self.catalog.iter().any(|tool| tool["name"] == name)
+            && lico_application::room::RoomCapability::by_name(name)
+                .is_none_or(|descriptor| descriptor.accepts_mcp(arguments))
             && validate_tool_arguments(name, arguments)
     }
 
@@ -893,7 +895,7 @@ mod tests {
     /// them.
     fn arguments_for(name: &str) -> Value {
         match name {
-            "lico_prism_summon" => return json!({"agent":"codex", "message":"review"}),
+            "lico_prism_summon" => return json!({"agent":"codex", "prompt":"review"}),
             "lico_prism_run_approve" => {
                 return json!({"conversationId":"fixture","runId":"fixture","approvalId":"fixture","decision":"deny","reason":"fixture"});
             }
@@ -1008,8 +1010,8 @@ mod tests {
                 "id": 3,
                 "method": "tools/call",
                 "params": {
-                    "name": "lico_subagent_delegate",
-                    "arguments": {"prompt": "work", "membershipId": "membership:worker"}
+                    "name": "lico_prism_run_cancel",
+                    "arguments": {"conversationId":"room:1","runId":"run:1"}
                 }
             }),
         ]

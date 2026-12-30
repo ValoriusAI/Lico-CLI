@@ -12,9 +12,7 @@ const schema = JSON.parse(read("schemas/subagent_mcp/subagent_mcp.schema.json"))
 const TOOLS = [
   "lico_subagents_list",
   "lico_subagent_probe",
-  "lico_subagent_delegate",
-  "lico_subagent_continue",
-  "lico_subagent_cancel",
+  "lico_board",
   "lico_prism_roster",
   "lico_prism_summon",
   "lico_prism_run_status",
@@ -23,9 +21,6 @@ const TOOLS = [
   "lico_prism_sandbox_verify",
   "lico_prism_sandbox_promote",
   "lico_prism_sandbox_discard",
-  "lico_prism_blackboard_read",
-  "lico_prism_blackboard_write",
-  "lico_prism_blackboard_patch",
   "lico_prism_context_search",
   "lico_prism_context_slice",
   "lico_prism_runs_list",
@@ -34,7 +29,7 @@ const TOOLS = [
   "lico_prism_run_approve",
 ];
 
-test("independent MCP freezes its protocol, identity, and twenty-two public operations", () => {
+test("independent MCP freezes its protocol, identity, and seventeen public operations", () => {
   assert.equal(schema.properties.protocolRevision.const, "2025-06-18");
   assert.equal(schema.properties.server.properties.version.const, "0.14.0");
   assert.equal(schema.properties.tools.minItems, TOOLS.length);
@@ -69,7 +64,7 @@ function workspaceEdges() {
 
 test("no kernel crate reaches the optional MCP payload, and the neutral engine stands alone", () => {
   const { workspace, edges } = workspaceEdges();
-  const payload = "licoup-public-gateway";
+  const payload = "lico-public-gateway";
   assert.ok(edges.has(payload), `${payload} is a workspace member`);
 
   // The crate is also the neutral library the kernel links for channel custody,
@@ -86,8 +81,8 @@ test("no kernel crate reaches the optional MCP payload, and the neutral engine s
   }
 
   // Room tools share the neutral application contract, never the kernel.
-  assert.deepEqual([...edges.get(payload)].sort(), ["licoup-application", "licoup-foundation"]);
-  assert.deepEqual([...edges.get("licoup-application")], []);
+  assert.deepEqual([...edges.get(payload)].sort(), ["lico-application", "lico-foundation"]);
+  assert.deepEqual([...edges.get("lico-application")], []);
 
   const owner = workspace.find((member) => member.name === payload);
   assert.deepEqual(owner.features.default, ["service"]);
@@ -95,7 +90,7 @@ test("no kernel crate reaches the optional MCP payload, and the neutral engine s
 });
 
 test("the service is a package, and the package declares when it may run", () => {
-  const manifest = JSON.parse(read("crates/licoup-public-gateway/package/manifest.json"));
+  const manifest = JSON.parse(read("crates/lico-public-gateway/package/manifest.json"));
   assert.equal(manifest.id, "org.licoland.feature.mcp");
   assert.equal(manifest.runtime.mode, "process");
   assert.equal(manifest.runtime.entry, "bin/lico-subagent-mcp");

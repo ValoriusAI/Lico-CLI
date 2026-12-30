@@ -2,8 +2,40 @@
 //! host, not the process environment, authenticates a run reference.
 
 use serde_json::Value;
-use std::fmt;
-use std::process::Command;
+use std::{
+    cell::RefCell,
+    fmt,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+};
+
+/// Owned by the running child, including while it is parked between turns.
+pub trait AgentLaunchGuard: Send + Sync + fmt::Debug {
+    fn identity(&self) -> &Path;
+    fn configure(&self, command: &mut Command);
+    fn permission_blocked(&self, frame: &Value) -> bool;
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Arc<dyn AgentLaunchGuard>>> = const { RefCell::new(None) };
+}
+
+pub fn current_guard() -> Option<Arc<dyn AgentLaunchGuard>> {
+    CURRENT.with_borrow(Clone::clone)
+}
+
+/// Bind only the synchronous dispatch thread. No process-wide environment changes.
+pub fn with_guard<T>(guard: Arc<dyn AgentLaunchGuard>, dispatch: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<dyn AgentLaunchGuard>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CURRENT.set(self.0.take());
+        }
+    }
+    let _restore = Restore(CURRENT.replace(Some(guard)));
+    dispatch()
+}
 
 const CONTEXT: [(&str, &str); 5] = [
     ("agentId", "LICO_MCP_CALLER_PROVIDER"),
@@ -17,6 +49,7 @@ const CONTEXT: [(&str, &str); 5] = [
 pub struct McpLaunchScope {
     bindings: [Option<String>; CONTEXT.len()],
     isolated: bool,
+    launch_identity: Option<PathBuf>,
 }
 
 impl fmt::Debug for McpLaunchScope {
@@ -57,6 +90,7 @@ impl McpLaunchScope {
         }
         Self {
             bindings,
+            launch_identity: current_guard().map(|guard| guard.identity().to_owned()),
             isolated: lineage || params.get("prismGoverned").and_then(Value::as_bool) == Some(true),
         }
     }

@@ -349,6 +349,24 @@ fn send_virtual_agent_message(
     Err(RuntimeAdapterError::ConversationDispatchFailed)
 }
 
+fn guarded<T>(
+    cwd: Option<&Path>,
+    prompt: &str,
+    run: impl FnOnce() -> T,
+) -> Result<T, RuntimeAdapterError> {
+    use lico_agent_runtime::orditela::extension_defense::{Profile, with_turn};
+    use lico_foundation::platform::{paths, process_supervisor::launch_context};
+    // The host executor already admitted inbound work under the strict profile.
+    if launch_context::current_guard().is_some() {
+        return Ok(run());
+    }
+    let workspace = cwd.ok_or(RuntimeAdapterError::ConversationDispatchFailed)?;
+    let home =
+        paths::portable_data_dir().map_err(|_| RuntimeAdapterError::ConversationDispatchFailed)?;
+    with_turn(Profile::LocalInteractive, &home, workspace, prompt, run)
+        .map_err(|_| RuntimeAdapterError::ConversationDispatchFailed)
+}
+
 fn send_single_turn(
     port: &lico_agent_targets::port::AgentTargetPort,
     params: &Value,
@@ -389,6 +407,55 @@ fn send_single_turn(
         admit_attachments(&attachments, &adapter, runtime_connection.is_some())?;
     }
     let session_id = text_param(params, &["sessionId", "nativeSessionId"]).unwrap_or_default();
+    let execution = with_launch(
+        port,
+        adapter,
+        params,
+        &text,
+        &session_id,
+        runtime_connection.as_ref(),
+        registration.run,
+    )?;
+    // The lane was engaged and returned a verdict: a real turn is itself the
+    // verification a lane can carry, so the outcome is recorded as evidence.
+    super::operational::record_turn_verdict(&agent_id, execution.ok);
+    Ok(execution_response(adapter, execution))
+}
+
+/// Prepare a local new-session launch with the same executable, workspace,
+/// limits and defense profile as an actual turn.
+pub fn prepare_standby<T>(
+    port: &lico_agent_targets::port::AgentTargetPort,
+    adapter: RuntimeAdapter,
+    params: &Value,
+    prepare: impl FnOnce(&super::port::AgentRun<'_>) -> T,
+) -> Result<T, RuntimeAdapterError> {
+    if !matches!(adapter, RuntimeAdapter::ClaudeCode | RuntimeAdapter::Codex)
+        || params.get("command").is_some()
+        || params.get("args").is_some()
+        || SshRuntimeConnection::from_params(params, adapter.id())
+            .map_err(|_| RuntimeAdapterError::ConversationDispatchFailed)?
+            .is_some()
+        || text_param(
+            params,
+            &["sessionId", "nativeSessionId", "sourcePath", "sessionPath"],
+        )
+        .is_some_and(|v| !v.is_empty())
+    {
+        return Err(RuntimeAdapterError::InvalidRuntimeSetting { field: "standby" });
+    }
+    with_launch(port, adapter, params, "", "", None, prepare)
+}
+
+fn with_launch<T>(
+    port: &lico_agent_targets::port::AgentTargetPort,
+    adapter: RuntimeAdapter,
+    params: &Value,
+    text: &str,
+    session_id: &str,
+    runtime_connection: Option<&SshRuntimeConnection>,
+    execute: impl FnOnce(&super::port::AgentRun<'_>) -> T,
+) -> Result<T, RuntimeAdapterError> {
     let requested_cwd = text_param(params, &["cwd", "workingDirectory"])
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
@@ -402,7 +469,7 @@ fn send_single_turn(
     // A local agent indexes the directory it runs in, so the client resolves
     // one bounded workspace here and every driver reads it from the same place.
     // A guest working directory belongs to the remote host and stays untouched.
-    let cwd = match runtime_connection.as_ref() {
+    let cwd = match runtime_connection {
         Some(connection) => {
             requested_cwd.or_else(|| Some(PathBuf::from(connection.working_directory())))
         }
@@ -457,26 +524,24 @@ fn send_single_turn(
         .unwrap_or(resolved)
     };
 
-    // Which Agent's driver runs a turn is that Agent's own fact, so it arrives
-    // through the registration the composition supplies. The host resolves
-    // every argument and reports the result in its own vocabulary; it never
-    // names the engine that produced it.
-    let execution = (registration.run)(&super::port::AgentRun {
-        executable: &executable,
-        params,
-        prompt: &text,
-        session_id: &session_id,
-        cwd: cwd.as_deref(),
-        timeout_ms,
-        max_stdout,
-        max_stderr,
-        runtime_connection: runtime_connection.as_ref(),
-    });
-
-    // The lane was engaged and returned a verdict: a real turn is itself the
-    // verification a lane can carry, so the outcome is recorded as evidence.
-    super::operational::record_turn_verdict(&agent_id, execution.ok);
-    Ok(execution_response(adapter, execution))
+    let run = || {
+        execute(&super::port::AgentRun {
+            executable: &executable,
+            params,
+            prompt: text,
+            session_id,
+            cwd: cwd.as_deref(),
+            timeout_ms,
+            max_stdout,
+            max_stderr,
+            runtime_connection,
+        })
+    };
+    if runtime_connection.is_some() {
+        Ok(run())
+    } else {
+        guarded(cwd.as_deref(), text, run)
+    }
 }
 
 fn send_generic_cli(
@@ -520,15 +585,17 @@ fn send_generic_cli(
         });
     };
     let executable = (lane.resolve_executable)(port, registration, params)?;
-    let execution = (lane.execute)(
-        registration,
-        &executable,
-        params,
-        text,
-        cwd.as_deref(),
-        timeout_ms,
-        max_stdout,
-    )?;
+    let execution = guarded(cwd.as_deref(), text, || {
+        (lane.execute)(
+            registration,
+            &executable,
+            params,
+            text,
+            cwd.as_deref(),
+            timeout_ms,
+            max_stdout,
+        )
+    })??;
     super::operational::record_turn_verdict(agent_id, execution.ok);
     Ok(execution_response_named(
         agent_id,

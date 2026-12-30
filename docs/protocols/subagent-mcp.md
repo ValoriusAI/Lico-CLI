@@ -1,6 +1,6 @@
 # LicoUp Subagent MCP
 
-Updated: 2026-09-30
+Updated: 2026-12-31
 
 | Reference | Document |
 | --- | --- |
@@ -11,7 +11,7 @@ Updated: 2026-09-30
 
 ## Module boundary
 
-`crates/licoup-public-gateway` owns the optional public MCP service and stdio connector.
+`crates/lico-public-gateway` owns the optional public MCP service and stdio connector.
 It is independently buildable using published Rust dependencies and the neutral
 `licoup-foundation` crate for shared data-root resolution and process access leases.
 It has no native, Flutter, or domain-crate dependency. Runtime operations reach
@@ -42,18 +42,20 @@ flowchart LR
 ## Remote interface
 
 The server is `lico-up-subagents` version `0.14.0`. It negotiates revision
-`2025-06-18` or `2025-11-25`. Its complete ordered tool allowlist is:
+`2025-06-18` or `2025-11-25`. Common operations include the following.
 
 | Tool | Operation |
 | --- | --- |
 | `lico_subagents_list` | Read admitted target inventory |
 | `lico_subagent_probe` | Read one target's readiness and capability projection |
-| `lico_subagent_delegate` | Admit a new Membership-scoped turn |
-| `lico_subagent_continue` | Continue through the private native runtime binding |
-| `lico_subagent_cancel` | Request cancellation of the exact active claim |
+| `lico_board` | Read notes, replace with `set` or `clear`, or patch a `section` using `content` or `remove` |
+| `lico_prism_summon` | Start work with `agent` and `prompt`, optionally supplying `room`, `cwd` and `scope` |
+| `lico_prism_run_cancel` | Cancel by `conversationId` and `runId` |
 
-Tool schemas come from `lico subagents catalog`; the independent adapter
-selects exactly these five names and rejects every other operation. All input
+The [public schema](../../schemas/subagent_mcp/subagent_mcp.schema.json) lists
+all 17 remote operations in order. Local stdio additionally exposes `lico_say`
+for speech, handoffs and decisions. Mentions never start a process.
+All input
 schemas are closed. The connector declares its provider with `--caller` or
 `LICOUP_MCP_CALLER_PROVIDER`. The native adapter registry supplies the admitted
 caller set; neither the MCP process nor its connector maintains a provider list.
@@ -77,7 +79,7 @@ They ensure the native host is available without requiring Flutter.
 For independent module development:
 
 ```sh
-cargo build -p licoup-public-gateway
+cargo build -p lico-public-gateway
 lico mcp reload --binary <built-lico-subagent-mcp>
 ```
 
@@ -132,7 +134,7 @@ Discovery writes are private and atomic; shutdown removes only its own generatio
 Connection, session, and admitted-request counts are bounded. HTTP input framing
 and health checks may bound transport I/O; accepted native work has no adapter
 execution deadline. Protocol cancellation ends observation only; the explicit
-`lico_subagent_cancel` operation is required to interrupt an Agent.
+`lico_prism_run_cancel` operation is required to interrupt an Agent.
 
 Provider registration still requires its existing digest-bound, single-use
 approval. Namespaced entries, foreign-content checks, platform authentication,
@@ -149,4 +151,4 @@ their existing authority.
 | Public transport and tool expectations | [Interop manifest](../../tests/product-e2e/cli/subagent-mcp/interop-manifest.yaml) |
 | Caller-side protocol acceptance | [Upstream interop](../../tests/product-e2e/cli/subagent-mcp/upstream.mjs) |
 | Native target execution and control | [Downstream interop](../../tests/product-e2e/cli/subagent-mcp/downstream.mjs) |
-| Independent process lifecycle, recovery and cancellation isolation | [Module lifecycle tests](../../crates/licoup-public-gateway/tests/lifecycle.rs) |
+| Independent process lifecycle, recovery and cancellation isolation | [Module lifecycle tests](../../crates/lico-public-gateway/tests/lifecycle.rs) |
