@@ -1288,6 +1288,87 @@ mod dynamic_room {
     }
 
     #[test]
+    fn continuity_receipts_and_local_peer_recall_use_the_selected_home() {
+        use lico_conversation::{ConversationStore, DispatchState, continuity::*};
+        let home = Home::new();
+        let mut session = Session::new(&home);
+        let caller = room_for_cli_reopen(&mut session);
+        let source = room(&mut session);
+        let id = source["id"].as_str().unwrap();
+        let receipt = json!({"action":"conversation.continuity.receipt","conversationId":id});
+        let answer = execute(&mut session, receipt.clone());
+        assert_eq!(answer, cli(&home, &receipt));
+        assert_eq!(answer["sessions"], json!([]));
+        let store = ConversationStore::open(&home.0.join("selected")).unwrap();
+        let scope = store
+            .prepare_runtime_dispatch(
+                "codex",
+                "",
+                "test",
+                Some(id),
+                member(&source, "agent").as_str(),
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .finish_runtime_dispatch(
+                &scope,
+                &json!({"output":"Keep the existing API"}),
+                DispatchState::Completed,
+                None,
+            )
+            .unwrap();
+        commit::put_agreement(
+            &store,
+            id,
+            &ContinuityAgreement {
+                id: "agreement:synthetic".into(),
+                scope: ContinuityAgreementScope::Conversation,
+                statement_ref: ContinuitySourceRef {
+                    owner_kind: ContinuitySourceOwnerKind::Event,
+                    opaque_id: scope.event_id.clone(),
+                    part_id: None,
+                    span: None,
+                    source_revision: 2,
+                    digest: "synthetic".into(),
+                    visibility_scope: ContinuityVisibilityScope::Conversation,
+                    validity: ContinuitySourceValidity::Current,
+                },
+                origin: ContinuityAgreementOrigin::UserExplicit,
+                effective_revision: 1,
+                supersedes: None,
+                valid_from: 1,
+                valid_until: None,
+                revocation_generation: 0,
+            },
+        )
+        .unwrap();
+        let mut client = mcp(&home, &caller);
+        let args = json!({"sourceConversationId":id});
+        let result = mcp_call(&mut client, "lico_peer_recall", args.clone());
+        assert_eq!(result["status"], "Current", "{result}");
+        assert_eq!(result["agreements"][0]["text"], "Keep the existing API");
+        mcp_reject(
+            &mut client,
+            "lico_peer_recall",
+            json!({"sourceConversationId":id,"owner":"forged"}),
+        );
+        commit::revoke_source(&store, id, &scope.event_id, false).unwrap();
+        assert_eq!(
+            mcp_call(&mut client, "lico_peer_recall", args.clone()),
+            json!({"status":"SourceRevoked"})
+        );
+        store
+            .upsert_blind_room_binding(id, "https://example.invalid", "ab", 0, "cd", 0)
+            .unwrap();
+        assert_eq!(
+            mcp_call(&mut client, "lico_peer_recall", args),
+            json!({"status":"ScopeDenied"})
+        );
+    }
+
+    #[test]
     fn prism_catalog_and_scoped_assistant_tools_match_cli_and_rpc() {
         let home = Home::new();
         let mut rpc_session = Session::new(&home);
@@ -1316,7 +1397,9 @@ mod dynamic_room {
             tools[1]["inputSchema"]["properties"]["freshSession"]["type"],
             "boolean"
         );
-        assert_eq!(entries.len(), 23);
+        assert_eq!(entries.len(), 24);
+        assert_eq!(entries[22]["name"], "lico_peer_recall");
+        assert_eq!(entries[22]["annotations"]["readOnlyHint"], true);
         assert_eq!(entries.last().unwrap()["name"], "lico_say");
         let inspect_fields = &tools[4]["inputSchema"]["properties"];
         for key in ["verifyCommand", "verifyArgs"] {

@@ -1663,6 +1663,8 @@ fn data_home_rpc_error_code(error: &anyhow::Error) -> &'static str {
         .unwrap_or("data_home_operation_failed")
 }
 
+#[path = "server/prism_idle.rs"]
+mod prism_idle;
 struct PrismHost {
     runtime: PersistentConversationRuntime,
     root: PathBuf,
@@ -1705,52 +1707,7 @@ impl crate::domain::client_conversation::PrismRuntime for PrismHost {
         Some(&self.hub)
     }
     fn send(&self, params: &Value) -> std::result::Result<Value, RuntimeAdapterError> {
-        let mut effective_params = params.clone();
-        effective_params["streamEvents"] = json!(true);
-        let conversation_id = params
-            .get("conversationId")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let run_id = params
-            .get("prismRunId")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let agent_id = params
-            .get("agentId")
-            .or_else(|| params.get("agent"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let model = params
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let hub = Arc::clone(&self.hub);
-        let persist_root = self.root.clone();
-        crate::platform::install_stream_sink(Box::new(move |frame| {
-            if !conversation_id.is_empty()
-                && !run_id.is_empty()
-                && let Some((captured_sid, captured_tid)) = hub.record_stream_frame(
-                    &conversation_id,
-                    &run_id,
-                    &agent_id,
-                    model.as_deref(),
-                    &frame,
-                )
-                && let Ok(store) =
-                    crate::domain::client_conversation::ConversationStore::open(&persist_root)
-            {
-                let _ = store.update_prism_run_native_identity(
-                    &run_id,
-                    captured_sid.as_deref(),
-                    captured_tid.as_deref(),
-                );
-            }
-        }));
-        let _guard = crate::platform::StreamSinkGuard;
-        crate::send_agent_turn(&effective_params)
+        prism_idle::send(self, params)
     }
 }
 

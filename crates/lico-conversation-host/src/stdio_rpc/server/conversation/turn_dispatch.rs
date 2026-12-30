@@ -20,7 +20,31 @@ impl PersistentConversationRuntime {
         {
             object.insert("sessionId".to_owned(), Value::String(session_id));
         }
-        self.resolve_dispatch_params(&resolved)
+        let mut params = self.resolve_dispatch_params(&resolved);
+        if let Some(plan) = rotation::prepare(
+            &turn.store,
+            &turn.scope.conversation_id,
+            &turn.scope.membership_id,
+            &turn.agent_id,
+            &mut params,
+        ) {
+            if plan.rotates() {
+                turn.session_id
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clear();
+            } else if let Some(active) = &plan.resume_id {
+                turn.session_id
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone_from(active);
+            }
+            turn.state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .delivery = Some(plan);
+        }
+        params
     }
 
     fn member_admission(&self, member: &str) -> Arc<Mutex<()>> {
@@ -836,6 +860,11 @@ impl PersistentConversationRuntime {
             }
             turn.last_activity_unix_ms
                 .store(unix_now_ms(), Ordering::Release);
+            if direction
+                == lico_foundation::platform::raw_execution::RawExecutionDirection::Received
+            {
+                rotation::observe_raw(&mut state.usage, text);
+            }
             turn.store.append_runtime_local_raw_frame(
                 &turn.scope,
                 &format!("protocol.{source}.{}", direction.as_str()),

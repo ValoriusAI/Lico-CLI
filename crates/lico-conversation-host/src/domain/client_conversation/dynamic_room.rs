@@ -780,7 +780,7 @@ fn part(kind: EventPartKind, content: String) -> NewEventPart {
         content,
     }
 }
-const SUMMON_TIMEOUT_MS: u64 = 0;
+const SUMMON_TIMEOUT_MS: u64 = 900_000;
 const READ_ONLY_BOUNDARY: &str = "[READ-ONLY SPECIALIST TURN: Inspect and report only. Do not create, modify, or delete any files or run mutating commands.]";
 
 fn apply_turn_policy(
@@ -792,11 +792,10 @@ fn apply_turn_policy(
     let timeout = object
         .get("timeoutMs")
         .and_then(Value::as_u64)
+        .filter(|ms| *ms > 0)
         .unwrap_or(SUMMON_TIMEOUT_MS);
     params["timeoutMs"] = json!(timeout);
-    if timeout == 0 {
-        params["timeoutUnbounded"] = json!(true);
-    }
+    params["idleTimeoutMs"] = json!(timeout);
     let permission = optional_str(object, "permissionMode");
     let interactive = matches!(permission, Some("ask" | "normal" | "plan"));
     if !interactive {
@@ -1291,7 +1290,7 @@ pub(super) fn execute_room_telos(
 mod tests {
     use super::*;
     #[test]
-    fn specialist_policy_keeps_interactive_requests_explicit_and_zero_unbounded() {
+    fn specialist_policy_keeps_interactive_requests_explicit_and_zero_uses_idle_default() {
         let policy = |agent: &str, object: Value| {
             let mut params = json!({});
             apply_turn_policy(&mut params, agent, object.as_object().unwrap(), false);
@@ -1299,7 +1298,7 @@ mod tests {
         };
         assert_eq!(
             policy("codex", json!({})),
-            json!({"allowAll":true,"approvalScope":"turn","approvalPolicy":"never","sandbox":"workspace-write","timeoutMs":0,"timeoutUnbounded":true})
+            json!({"allowAll":true,"approvalScope":"turn","approvalPolicy":"never","sandbox":"workspace-write","timeoutMs":900000,"idleTimeoutMs":900000})
         );
         assert_eq!(
             policy("codex", json!({"timeoutMs": 30_000}))["timeoutMs"],
@@ -1309,7 +1308,7 @@ mod tests {
             let request = policy("devin", json!({"permissionMode":mode,"timeoutMs":0}));
             assert_eq!(
                 request,
-                json!({"permissionMode":"normal","timeoutMs":0,"timeoutUnbounded":true})
+                json!({"permissionMode":"normal","timeoutMs":900000,"idleTimeoutMs":900000})
             );
         }
         for mode in ["auto", "autonomous", "bypass", "workspace-write"] {

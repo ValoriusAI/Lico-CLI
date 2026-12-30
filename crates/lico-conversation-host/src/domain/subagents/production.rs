@@ -182,6 +182,30 @@ impl ConversationHostPort for NativeConversationHost {
         verb: &str,
         arguments: &Map<String, Value>,
     ) -> Result<Value, SubagentError> {
+        if verb == "peer-recall" {
+            let (Some(room), Some(member), Some(source)) = (
+                caller.conversation_id.as_deref(),
+                caller.membership_id.as_deref(),
+                arguments
+                    .get("sourceConversationId")
+                    .and_then(Value::as_str),
+            ) else {
+                return Ok(json!({"status":"ScopeDenied"}));
+            };
+            let unavailable = || retryable("conversation_state_unavailable", "conversation/read");
+            let root = lico_foundation::platform::paths::portable_data_dir_read_only()
+                .map_err(|_| unavailable())?;
+            let result = lico_conversation::store::rotation::peer_recall(
+                &root,
+                room,
+                member,
+                caller.provider_id.as_str(),
+                source,
+                arguments.get("eventId").and_then(Value::as_str),
+            )
+            .map_err(|_| unavailable())?;
+            return serde_json::to_value(result).map_err(|_| unavailable());
+        }
         let mut payload = arguments.clone();
         payload.remove("caller");
         payload.insert("action".to_owned(), json!(format!("room.{verb}")));

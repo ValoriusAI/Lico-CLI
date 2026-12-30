@@ -1455,6 +1455,9 @@ fn drive(
         .governance()
         .ok()
         .and_then(|g| g.get_triad(conversation_id).ok().flatten());
+    use crate::domain::assistant_continuity::rotation;
+    let mut delivery = None;
+    let mut usage = lico_conversation::store::rotation::Usage::default();
     let mut native_turn = None;
     let mut escalation = None;
     let (ok, output_text, returned_session_id, failure) = if dry_run {
@@ -1526,6 +1529,13 @@ fn drive(
                         | "dangerous"
                 )
         });
+        delivery = rotation::prepare(
+            &store,
+            conversation_id,
+            membership_id,
+            agent_id,
+            &mut params,
+        );
         let response = if governed {
             approval::with_run(
                 summon_id,
@@ -1541,6 +1551,8 @@ fn drive(
         };
         match response {
             Ok(response) => {
+                rotation::observe(&mut usage, &response);
+                rotation::observe(&mut usage, &response["continuityUsage"]);
                 native_turn = response["turnId"].as_str().map(str::to_owned);
                 escalation = specialist_escalation(agent_id, &response);
                 let turn_ok = response.get("ok").and_then(Value::as_bool).unwrap_or(false);
@@ -1731,6 +1743,8 @@ fn drive(
             .and_then(|s| s.native_session_id.clone())
             .filter(|s| !s.trim().is_empty())
     });
+    let prior_session_id =
+        prior_session_id.filter(|_| !delivery.as_ref().is_some_and(|d| d.rotates()));
     let settled_session = returned_session_id
         .as_deref()
         .or(prior_session_id.as_deref());
@@ -1886,6 +1900,9 @@ fn drive(
             state,
             summary,
         );
+    }
+    if ok && let (Some(plan), Some(native)) = (delivery, settled_session) {
+        rotation::settle(&store, &plan, native, &event_id, &usage);
     }
     Ok(json!({
         "ok": ok,
@@ -3020,7 +3037,7 @@ mod tests {
     }
 
     #[test]
-    fn p0_default_summon_is_unbounded_persists_session_early_and_preserves_partial_output() {
+    fn default_summon_is_activity_bounded_persists_session_early_and_preserves_partial_output() {
         let (service, room, _) = fixture();
         let store = service.store().clone();
         let hub = Arc::new(super::super::events::PrismEventHub::new());
@@ -3073,7 +3090,7 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(*seen_timeout.lock().unwrap(), Some((0, true)));
+        assert_eq!(*seen_timeout.lock().unwrap(), Some((900_000, false)));
         assert_eq!(outcome["ok"], false);
         assert_eq!(outcome["sessionId"], "codex-live-sess-99");
         assert!(

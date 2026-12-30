@@ -146,6 +146,7 @@ const NATIVE_NAMES: &[&str] = &[
     "lico_subagent_delegate",
     "lico_subagent_continue",
     "lico_subagent_cancel",
+    "lico_peer_recall",
     "lico_tail",
     "lico_say",
     "lico_board",
@@ -756,6 +757,14 @@ impl SubagentApplication {
                 .conversation
                 .room(context.caller, descriptor.operation, arguments);
         }
+        if name == "lico_peer_recall" {
+            if !validate_tool_arguments(name, arguments) {
+                return Err(permanent("invalid_request", "schema/validate"));
+            }
+            return self
+                .conversation
+                .room_verb(context.caller, "peer-recall", arguments);
+        }
         // Legacy delegation cannot account for a Prism run's remaining allowance.
         if context.caller.prism_run_lineage.is_some() {
             return Err(permanent("prism_scope_denied", "conversation/authorize"));
@@ -1059,6 +1068,21 @@ pub fn tool_catalog() -> Vec<Value> {
             &[],
             &[&["membershipId"], &["agent"]],
         ),
+        {
+            let mut recall = tool(
+                "lico_peer_recall",
+                &[
+                    ("sourceConversationId", bounded_string(MAX_ID_BYTES)),
+                    ("eventId", bounded_string(MAX_ID_BYTES)),
+                ],
+                &["sourceConversationId"],
+            );
+            recall["description"] = json!(
+                "Read current agreements from a same-owner conversation, or supply an archived eventId for its public turn text."
+            );
+            recall["annotations"] = json!({"readOnlyHint":true,"openWorldHint":false});
+            recall
+        },
         tool(
             "lico_tail",
             &[

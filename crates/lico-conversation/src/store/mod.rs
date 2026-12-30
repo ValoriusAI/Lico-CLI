@@ -39,6 +39,7 @@ mod prism;
 mod prism_wakes;
 pub use prism::*;
 mod recovery;
+pub mod rotation;
 mod schema;
 mod specialists;
 mod telostate_bridge;

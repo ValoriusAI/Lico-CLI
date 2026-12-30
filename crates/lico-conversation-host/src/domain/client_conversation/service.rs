@@ -801,6 +801,10 @@ impl ConversationService {
                     lico_conversation::room_verbs::room_board(&self.store, &params)?,
                 )?)
             }
+            "conversation.continuity.receipt" => {
+                let room = required_string(object, "conversationId")?;
+                Ok(json!({"conversationId":room,"sessions":self.store.rotation_receipts(room)?}))
+            }
             "conversation.get" => {
                 let conversation_id = required_string(object, "conversationId")?;
                 let _ = self.store.ensure_prism_assistant_inherited(conversation_id);
@@ -2129,6 +2133,7 @@ impl ConversationService {
             }
             guidance.push_str(&role.instructions);
         }
+        let stable_len = guidance.len();
         if let Some(host) = self.continuity.as_ref()
             && context.is_assistant
             && let Ok(extra) = host.compose_ingress_guidance(
@@ -2168,9 +2173,18 @@ impl ConversationService {
             }
             guidance.push_str(&board);
         }
+        // Live room and ingress facts belong to this request only. Never
+        // make them part of a pooled process launch identity.
+        let mut wire_text = context.source_content.clone();
+        if matches!(context.agent_id.as_str(), "claude-code" | "codex")
+            && guidance.len() > stable_len
+        {
+            let live = guidance.split_off(stable_len);
+            wire_text = format!("{}\n\n{wire_text}", live.trim());
+        }
         let delivery = crate::platform::runtime_adapters::compose_generated_instruction_delivery(
             &context.agent_id,
-            &context.source_content,
+            &wire_text,
             (!guidance.is_empty()).then_some(guidance.as_str()),
         )
         .map_err(anyhow::Error::msg)?;
@@ -2595,6 +2609,7 @@ fn ensure_allowed_fields(action: &str, object: &serde_json::Map<String, Value>) 
             "telosId",
             "releaseScopeTaskId",
         ],
+        "conversation.continuity.receipt" => &["action", "conversationId"],
         "conversation.get" => &["action", "conversationId", "includeNativeSessionReferences"],
         "conversation.events.page" => &[
             "action",

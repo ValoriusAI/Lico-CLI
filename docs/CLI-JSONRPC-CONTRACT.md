@@ -104,6 +104,45 @@ Shortened method names in a row reuse the full prefix of its first name.
 The adapter, conversation and strategy action documents remain owned by their
 respective application ports. Do not pass a client-selected data root per call.
 
+### Session continuity
+
+Use `client.conversation.execute` with
+`{"action":"conversation.continuity.receipt","conversationId":"…"}` or send
+that object to `lico conversation execute --stdin-json true --json`.
+The read-only result contains the most recent settlement for each membership.
+It reports the rotation reason, thresholds, context tokens, state-card revision,
+brief and delta byte counts, pre-compaction status and cumulative modified file
+count. It excludes prompts, paths and native identifiers.
+
+New sessions receive a frozen operator profile, same-directory agreements and
+up to five recent sessions. The optional settings field `operatorProfile` is
+plain text. Claude Code and Codex use native instruction channels. Other
+adapters receive a first-turn preamble. Subsequent changes use at most 120
+UTF-8 bytes at the end of the request. The local MCP tool `lico_peer_recall`
+takes `sourceConversationId` and optional `eventId`. It returns `Current`
+agreements or public `Archived` turn text. It requires an active caller and
+the same human owner. A blind binding on either side yields `ScopeDenied`.
+Revoked sources yield `SourceRevoked`.
+
+| Live five-hour quota used | Cold threshold | Warm threshold | Handoff byte ceiling |
+| --- | ---: | ---: | ---: |
+| Below 50% or unavailable | 32,000 | 128,000 | 6,000 |
+| 50% through 80% without available Luna Reserve | 24,000 | 96,000 | 3,000 |
+| Above 80% | 16,000 | 64,000 | 1,500 |
+
+Available Luna Reserve keeps the middle band at normal thresholds. Local cache
+expiry estimates are ten minutes for Codex and five minutes for other agents.
+A cold swap requires both expiry and the cold threshold. Reaching the warm
+threshold also triggers a swap. The previous session is archived only after
+successful replacement. The canonical conversation stays open.
+
+At 32,000 tokens below the warm threshold the host stores a deterministic
+brief. With a configured `continuityBypassModel` in settings or available
+Luna Reserve (`gpt-reserve`), the host can summarize that brief asynchronously
+through the authenticated local Lico gateway. Without gateway access the
+local brief remains available. Byte ceilings conservatively bound the added
+tokens for byte-fallback tokenizers.
+
 ### Dynamic Room
 
 Use `client.conversation.execute` with an `action` below, or pass the same
@@ -203,7 +242,10 @@ object on stdin to `lico conversation execute --stdin-json true --json`.
   profile ID), `allowBlocker` (only with `verifyProfile`) and `contextRefs`
   (up to 16 server-issued context references). Only text from referenced
   events in the same conversation is included, in request order. Worktrees
-  are optional for every model. The default `timeoutMs: 0` has no deadline.
+  are optional for every model. For specialists, omitted or zero `timeoutMs`
+  selects a 900,000 ms idle window. Incoming protocol frames and stream
+  events restart that window. A silent run returns `prism_idle_timeout` and
+  requests cancellation of its identified native turn.
   When `freshSession` is omitted, a busy seat or a change between two
   specified working directories starts an isolated session and preserves
   the original binding. Explicit `false` returns `prism_session_busy` on
