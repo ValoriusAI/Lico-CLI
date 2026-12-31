@@ -201,7 +201,8 @@ fn run_say(args: &[String], json_output: bool) -> Result<()> {
         });
     }
 
-    let result = dispatch("room.say", &params, say_target(&params).is_some(), room_say)?;
+    let start_host = say_target(&params).is_some() || params.resolve_task_id.is_some();
+    let result = dispatch("room.say", &params, start_host, room_say)?;
     if json_output {
         print_json(&serde_json::to_value(&result)?);
     } else {

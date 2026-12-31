@@ -422,6 +422,15 @@ impl ConversationService {
             summon = Some(request);
         }
         let mut result = room_say(&self.store, &params)?;
+        if let (Some(task), Some(choice)) = (&params.resolve_task_id, &params.resolve_choice) {
+            super::dynamic_room::runs::resolve_review(
+                &self.store,
+                &result.room_id,
+                task.trim(),
+                choice.trim(),
+                runtime,
+            )?;
+        }
         if let Some(hub) = runtime.and_then(|rt| rt.event_hub()) {
             hub.notify_durable_event(&result.room_id);
         }

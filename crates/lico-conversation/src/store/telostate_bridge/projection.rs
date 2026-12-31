@@ -4,6 +4,17 @@ use super::*;
 
 pub(in crate::store) fn install(db: &Connection) -> StoreResult<()> {
     let fresh = !table_exists(db, "conversation_projections")?;
+    if !fresh && !outbox_is_usable(db)? {
+        // Keep incompatible jobs for diagnostics. The enclosing schema
+        // transaction also recreates the queue and seeds it from source facts.
+        let quarantine = format!("projection_quarantine_{}", uuid::Uuid::new_v4().simple());
+        db.execute_batch(&format!(
+            "CREATE TABLE {quarantine} AS SELECT * FROM conversation_projections;
+            DROP TABLE conversation_projections;"
+        ))?;
+        log::warn!("Incompatible conversation projection queue isolated in {quarantine}");
+    }
+    let rebuild = !table_exists(db, "conversation_projections")?;
     db.execute_batch("
         CREATE TABLE IF NOT EXISTS conversation_projections(
             kind TEXT NOT NULL, subject TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
@@ -97,7 +108,7 @@ pub(in crate::store) fn install(db: &Connection) -> StoreResult<()> {
             ))?;
         }
     }
-    if fresh {
+    if rebuild {
         db.execute_batch("
             INSERT INTO conversation_projections(kind,subject) SELECT 'roster',id FROM conversations;
             INSERT INTO conversation_projections(kind,subject) SELECT 'board',conversation_id FROM room_blackboards;
@@ -116,10 +127,58 @@ pub(in crate::store) fn install(db: &Connection) -> StoreResult<()> {
                 AND e.sequence>(SELECT sequence FROM events WHERE id=d.request_event)
                 AND CASE WHEN json_valid(p.content) THEN json_extract(p.content,'$.kind')='decision_response' END
               ORDER BY e.sequence LIMIT 1);")?;
-        if table_exists(db, "telostate_documents")? {
-            db.execute_batch("INSERT INTO room_scope_claims(conversation_id,task_id,claim)
-                SELECT d.dialogue_id,json_extract(c.value,'$.taskId'),c.value
-                FROM telostate_documents d,json_each(d.snapshot_json) c WHERE d.doc_id='write_scopes';")?;
+        if fresh && table_exists(db, "telostate_documents")? {
+            import_legacy_scopes(db)?;
+        }
+    }
+    Ok(())
+}
+
+fn outbox_is_usable(db: &Connection) -> StoreResult<bool> {
+    let layout: bool = db.query_row(
+        "SELECT count(*)=3 FROM pragma_table_info('conversation_projections')
+          WHERE (name='kind' AND pk=1) OR (name='subject' AND pk=2)
+             OR (name='revision' AND dflt_value IS NOT NULL)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !layout {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM conversation_projections
+        WHERE typeof(kind)!='text' OR typeof(subject)!='text' OR typeof(revision)!='integer')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+fn import_legacy_scopes(db: &Connection) -> StoreResult<()> {
+    let mut query = db.prepare(
+        "SELECT dialogue_id,snapshot_json FROM telostate_documents WHERE doc_id='write_scopes'",
+    )?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let room: String = row.get(0)?;
+        let snapshot = row.get_ref(1)?;
+        let Ok(claims) = snapshot
+            .as_str()
+            .map_err(anyhow::Error::from)
+            .and_then(|text| serde_json::from_str::<Vec<Value>>(text).map_err(Into::into))
+        else {
+            log::warn!("Invalid legacy write scope projection retained, skipping import");
+            continue;
+        };
+        for claim in claims {
+            let Some(task) = claim["taskId"].as_str() else {
+                log::warn!("Missing task in legacy write scope projection, skipping claim");
+                continue;
+            };
+            db.execute(
+                "INSERT INTO room_scope_claims(conversation_id,task_id,claim) VALUES(?1,?2,?3)
+                ON CONFLICT(conversation_id,task_id) DO NOTHING",
+                params![room, task, claim.to_string()],
+            )?;
         }
     }
     Ok(())
@@ -127,7 +186,9 @@ pub(in crate::store) fn install(db: &Connection) -> StoreResult<()> {
 
 impl ConversationStore {
     pub(in crate::store) fn flush_projections(&self) {
-        if let Err(error) = self.repair_projections() {
+        if self.telostate.is_some()
+            && let Err(error) = self.repair_projections()
+        {
             log::warn!("Conversation projection pending: {error}");
         }
     }

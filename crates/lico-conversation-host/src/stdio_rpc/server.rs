@@ -279,8 +279,13 @@ where
                 | StdioRpcMethod::DataHomeRecover { .. }
                 | StdioRpcMethod::DataHomeCleanup { .. }
         );
-        let data_home_status = matches!(&request.method, StdioRpcMethod::DataHomeStatus);
-        if (data_home_rpc_enabled && (!data_home_mutation || data_home_status))
+        let uninstall = matches!(&request.method, StdioRpcMethod::SystemUninstall { .. });
+        let data_home_mutation = data_home_mutation
+            || matches!(
+                &request.method,
+                StdioRpcMethod::SystemUninstall { apply: true, .. }
+            );
+        if (data_home_rpc_enabled && !data_home_mutation && !uninstall)
             || (!data_home_rpc_enabled && data_home_mutation)
         {
             write_stdio_rpc_error_shared(
@@ -477,6 +482,17 @@ where
                         &json_id,
                         json!({"cancelled": cancelled}),
                     )?;
+                }
+                StdioRpcMethod::SystemUninstall { args, .. } => {
+                    match crate::ports::cli_bridge().and_then(|bridge| bridge.execute_cli(args)) {
+                        Ok(crate::ports::HostCliOutcome::Json(value)) => {
+                            write_json_success(&writer, request.lane, &json_id, value)?
+                        }
+                        _ => {
+                            write_json_failure(&writer, request.lane, &json_id, "uninstall_failed")?
+                        }
+                    }
+                    return Ok(data_home_rpc_enabled);
                 }
                 StdioRpcMethod::UpdateCommand { args } => {
                     dispatch_admitted_cli(

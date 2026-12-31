@@ -96,6 +96,30 @@ pub fn parse_stdio_rpc_request(
                 portable_data_dir: None,
             }
         }
+        "system.uninstall" => {
+            let invalid = || err_with_id(&id, INVALID_PARAMS, "Invalid params");
+            let mut args = vec!["system".to_owned(), "uninstall".to_owned()];
+            for (key, value) in params.as_object().ok_or_else(invalid)? {
+                let name = match key.as_str() {
+                    "preview" | "apply" => key.as_str(),
+                    "confirmUninstall" => "confirm-uninstall",
+                    "includePersonalData" => "include-personal-data",
+                    "includeCredentials" => "include-credentials",
+                    _ => return Err(invalid()),
+                };
+                if value.as_bool().ok_or_else(invalid)? {
+                    args.push(format!("--{name}"));
+                }
+            }
+            let apply = params["apply"] == true;
+            if id.is_none()
+                || apply != (params["confirmUninstall"] == true)
+                || (apply && params["preview"] == true)
+            {
+                return Err(invalid());
+            }
+            StdioRpcMethod::SystemUninstall { args, apply }
+        }
         "rpc.ping" | "system.ping" => StdioRpcMethod::RpcPing,
         "rpc.cancel" | "$/cancelRequest" => StdioRpcMethod::RpcCancel { params },
         "shutdown" => StdioRpcMethod::Shutdown { params },

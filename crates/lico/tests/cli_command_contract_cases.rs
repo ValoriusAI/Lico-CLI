@@ -26,7 +26,7 @@ const MAX_CLI_ARGUMENT_BYTES: usize = 2 * 1024 * 1024;
 // re-derived from `build_command_table` whenever a route lands. The
 // cross-device entry's five routes and the project family's routes are part of
 // the registry and were missing from this authority before them.
-const AUTHORITATIVE_ROUTE_COUNT: usize = 241;
+const AUTHORITATIVE_ROUTE_COUNT: usize = 242;
 /// The  catalog also carries the three process-mode lanes the binary
 /// serves before command admission (, ,
 /// ).
@@ -2422,6 +2422,13 @@ fn route_authorities() -> Vec<RouteAuthority> {
     );
     add_authority_routes(
         &mut routes,
+        "uninstall.rs",
+        "handle_uninstall",
+        &["system uninstall"],
+        Options,
+    );
+    add_authority_routes(
+        &mut routes,
         "client_update.rs",
         "handle_self_update",
         &["self-update"],
@@ -3715,6 +3722,13 @@ fn options_for_route(path: &str) -> Vec<OptionAuthority> {
                 required: false,
             },
             boolean_option("json"),
+        ],
+        "system uninstall" => &[
+            boolean_option("preview"),
+            boolean_option("apply"),
+            boolean_option("confirm-uninstall"),
+            boolean_option("include-personal-data"),
+            boolean_option("include-credentials"),
         ],
         "self-update" => &[
             boolean_option("check"),

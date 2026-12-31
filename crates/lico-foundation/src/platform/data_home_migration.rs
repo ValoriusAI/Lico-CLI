@@ -139,12 +139,17 @@ pub fn migrate_data_dir_once(
     if target.exists() || fs::symlink_metadata(target).is_ok() {
         return Ok(MigrationOutcome::AlreadyPresent);
     }
-    if !legacy.exists() || !legacy.is_dir() {
+    if !legacy.try_exists()? {
         return Ok(MigrationOutcome::NoLegacySource);
     }
+    anyhow::ensure!(
+        fs::symlink_metadata(legacy)?.is_dir(),
+        "invalid legacy directory"
+    );
     if legacy_root_has_active_lock(legacy, legacy_locator_dir) {
         return Ok(MigrationOutcome::SkippedActiveLock);
     }
+    validate_legacy_store(legacy)?;
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -156,6 +161,29 @@ pub fn migrate_data_dir_once(
         }
         Err(err) => Err(err.into()),
     }
+}
+
+// Inspect the inactive database without opening or creating WAL sidecars.
+// A failed check leaves the original namespace available for offline repair.
+fn validate_legacy_store(root: &Path) -> Result<()> {
+    let database = root.join("stores/telostate/telostate.sqlite3");
+    if database.try_exists()? {
+        use rusqlite::{Connection, OpenFlags};
+        anyhow::ensure!(
+            fs::symlink_metadata(&database)?.is_file(),
+            "invalid legacy database"
+        );
+        let mut uri = url::Url::from_file_path(&database)
+            .map_err(|_| anyhow!("invalid legacy database path"))?;
+        uri.set_query(Some("immutable=1"));
+        let db = Connection::open_with_flags(
+            uri.as_str(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        let result: String = db.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+        anyhow::ensure!(result == "ok", "legacy SQLite validation failed");
+    }
+    Ok(())
 }
 
 /// Migrate a legacy boot locator file (`LicoUp/data-home`) to `new_locator`
@@ -171,21 +199,29 @@ pub fn migrate_locator_file_once(
     if new_locator.exists() || fs::symlink_metadata(new_locator).is_ok() {
         return Ok(MigrationOutcome::AlreadyPresent);
     }
-    if !legacy_locator.is_file() {
+    if !legacy_locator.try_exists()? {
         return Ok(MigrationOutcome::NoLegacySource);
     }
     if legacy_root_has_active_lock(legacy_default_dir, legacy_locator.parent()) {
         return Ok(MigrationOutcome::SkippedActiveLock);
     }
+    let meta = fs::symlink_metadata(legacy_locator)?;
+    anyhow::ensure!(
+        meta.is_file() && meta.len() <= 32 * 1024,
+        "invalid legacy locator"
+    );
     let raw = fs::read_to_string(legacy_locator)?;
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(MigrationOutcome::NoLegacySource);
-    }
+    anyhow::ensure!(Path::new(trimmed).is_absolute(), "invalid legacy locator");
     let saved_path = PathBuf::from(trimmed);
     let updated_path = if saved_path == legacy_default_dir {
+        if !new_default_dir.try_exists()? {
+            validate_legacy_store(legacy_default_dir)?;
+        }
         new_default_dir.to_path_buf()
     } else {
+        anyhow::ensure!(saved_path.is_dir(), "legacy location unavailable");
+        validate_legacy_store(&saved_path)?;
         saved_path
     };
     if let Some(parent) = new_locator.parent() {
@@ -197,7 +233,9 @@ pub fn migrate_locator_file_once(
         &payload,
         32 * 1024,
     )?;
-    let _ = fs::remove_file(legacy_locator);
+    if let Err(error) = fs::remove_file(legacy_locator) {
+        eprintln!("Lico warning: legacy locator retained: {error}");
+    }
     if let Some(old_parent) = legacy_locator.parent() {
         // Best-effort cleanup of empty legacy locator dir (no-op if non-empty).
         let _ = fs::remove_dir(old_parent);

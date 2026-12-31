@@ -94,6 +94,7 @@ the command schemas in `commands`.
 | `targets.scan` | `{targetIds?:string[],modelCatalogTargetIds?:string[]}` | Native accessible-environment scan. |
 | `targets.add` | `{target,label?,kind?,location?,runtimeConnection?}` | Added target result. |
 | `gateway.credentials.create`, `.update` | Create `{provider,label,apiKey,leaseDays?}`; update `{credentialId,label?,extendDays?}` | Credential inventory, never the key. Use private pipes. |
+| `system.uninstall` | `{preview?,apply?,confirmUninstall?,includePersonalData?,includeCredentials?}` (booleans) | `{ok,mode,scope,entries}` |
 | `data.home.status` | `{}` | `{status:"available",previousRootAvailable:boolean,previousRootPath:string|null}`. |
 | `data.home.relocate` | `{destinationParent,confirmed:true}` | `{status:"relocated",previousDataHome,dataHome}` |
 | `data.home.recover` | `{dataHome,confirmed:true}` | `{status:"recovered"}` |
@@ -450,6 +451,37 @@ or `backup import`, use a **separate** child with `argv = ["serve","--stdio",
 exclusive access. Send one request and close stdin. Use the normal child for
 `data.home.status`. An environment-managed root cannot be relocated by changing
 the saved locator.
+
+## Uninstall inventory and receipt
+
+Run `lico system uninstall --preview --json` to inspect the installation.
+Omitting both mode flags also previews. Each entry shows the existing path,
+logical file bytes, category, `defaultSelected`, `selected` and status.
+Symlinks count as links. A mixed legacy directory contributes zero additional
+bytes and is removed only when empty. Treat paths in this local report as private.
+
+| Category | Default | Scope |
+| --- | --- | --- |
+| `application` | selected | System and per-user macOS bundles and local CLI launchers |
+| `legacy_residue` | selected | LicoUp bundles, old caches, runtime files and launch agents |
+| `caches_and_runtime` | selected | Logs, host endpoints, pidfiles and build scratch |
+| `personal_conversations` | preserved | History, Telostate, rooms, workspaces and saved location |
+| `credentials_and_custody` | preserved | Vault files, MCP tokens and inventoried gateway credentials |
+
+Use `lico system uninstall --apply --confirm-uninstall --json` for the default
+selection. Add `--include-personal-data` or `--include-credentials` independently.
+The default or saved data home selects machine scope. An explicit data-home
+argument or environment override confines removal to that root. Only machine
+scope requests OS credential removal through the gateway vault. Authorization
+may be required. Uninventoried OS secrets and unrecognized files are left alone.
+
+For a read-only RPC client, start `lico serve --stdio --exclusive-data-home`
+and send one `system.uninstall` request with an ID and empty params. A running
+host can also answer previews. Apply requires the separate exclusive process
+with both `apply` and `confirmUninstall` set to true. Close other clients first.
+The process stops the authenticated host, verifies ownership has been released,
+and rescans before removal. It accepts no caller-supplied paths. Check `ok`
+and each entry's status for partial failures or nonempty legacy directories.
 
 ## Retained usage reports
 

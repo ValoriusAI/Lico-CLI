@@ -38,6 +38,7 @@ mod state;
 mod strategy;
 mod subagents;
 mod targets;
+mod uninstall;
 
 const MAX_CLI_ARGUMENT_COUNT: usize = 4_096;
 const MAX_CLI_ARGUMENT_BYTES: usize = 2 * 1024 * 1024;
@@ -3670,6 +3671,17 @@ fn build_command_table() -> CommandTable {
         cardinality: CommandCardinality::Options,
         handler: resource_usage::handle_resource_usage_scan,
         help: "Short alias: `resource scan`",
+    });
+    table.register_command(CommandSpec {
+        source_module: "uninstall.rs",
+        handler_name: "handle_uninstall",
+        path: &["system", "uninstall"],
+        required_positionals: &[],
+        options: uninstall::OPTIONS,
+        constraints: &[],
+        cardinality: CommandCardinality::Options,
+        handler: uninstall::handle_uninstall,
+        help: "Preview uninstall (default) or --apply --confirm-uninstall with optional personal data and credentials",
     });
     table.register_command(CommandSpec {
         source_module: "client_update.rs",

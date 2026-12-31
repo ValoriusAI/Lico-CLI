@@ -108,7 +108,13 @@ impl ColdRecoverableConversationStore for ConversationStore {
                 Ok(q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
             })?;
             for (room,id) in pending {self.release_direct_writer(&room,&id)?;}
-            let boot = self.recover_telostate_tasks_on_boot()?;
+            let boot = match self.recover_telostate_tasks_on_boot() {
+                Ok(boot) => boot,
+                Err(error) => {
+                    log::warn!("Telostate task recovery deferred, conversation store remains available: {error}");
+                    return Ok(report);
+                }
+            };
             report.telostate_resumed = boot.resumable.len();
             report.telostate_in_doubt = boot.in_doubt.len();
             report.telostate_exhausted = boot.exhausted.len();

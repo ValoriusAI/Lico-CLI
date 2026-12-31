@@ -258,12 +258,19 @@ pub fn connect_existing_generation(generation: &str) -> io::Result<Stream> {
 /// prefers the current executable generation and falls back to the recorded
 /// generation in `host-generation` across binary upgrades.
 pub fn connect_any_existing() -> io::Result<Stream> {
-    if let Ok(stream) = connect_existing() {
-        return Ok(stream);
-    }
     let root = lico_foundation::platform::paths::portable_data_dir_read_only()
         .map_err(io::Error::other)?;
-    let recorded = recorded_host_generation_for_root(&root)
+    connect_any_existing_for_root(&root)
+}
+
+pub(super) fn connect_any_existing_for_root(root: &Path) -> io::Result<Stream> {
+    let name = existing_endpoint_name_for_root(root).map_err(io::Error::other)?;
+    if let Ok(stream) = Stream::connect(name) {
+        #[cfg(unix)]
+        authenticate_peer(&stream)?;
+        return Ok(stream);
+    }
+    let recorded = recorded_host_generation_for_root(root)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no recorded host generation"))?;
     if executable_generation().is_ok_and(|current| current == recorded) {
         return Err(io::Error::new(
@@ -271,7 +278,7 @@ pub fn connect_any_existing() -> io::Result<Stream> {
             "current generation host unreachable",
         ));
     }
-    let name = existing_endpoint_name_for_root_and_generation(&root, &recorded)
+    let name = existing_endpoint_name_for_root_and_generation(root, &recorded)
         .map_err(io::Error::other)?;
     let stream = Stream::connect(name)?;
     #[cfg(unix)]

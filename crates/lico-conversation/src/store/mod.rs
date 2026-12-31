@@ -109,7 +109,7 @@ pub struct ConversationStore {
     data_root: Option<PathBuf>,
     structure_provider: Option<Arc<dyn lico_project::WorkspaceStructureProvider>>,
     pool: Arc<ConversationPool>,
-    telostate: Arc<Mutex<telostate::store::Store>>,
+    telostate: Option<Arc<Mutex<telostate::store::Store>>>,
     governance: Arc<OnceLock<Arc<crate::governance::GovernanceHub>>>,
     // Drop the private fixture only after both SQLite handles have closed.
     _fixture: Option<Arc<tempfile::TempDir>>,
@@ -603,14 +603,22 @@ impl ConversationStore {
         )?;
         lock.lock()?;
         preflight_database_path(&db_path)?;
-        let mut telostate_store = telostate::store::Store::open_root(&store_root)
-            .map_err(|error| anyhow!("telostate_open_root_failed: {error}"))?;
-        telostate_bridge::register_schemas(&mut telostate_store)?;
+        // Projection failures must not replace the SQLite authority or
+        // acknowledge jobs in a throwaway store. Reopen retries the outbox.
+        let telostate = match telostate_bridge::open_projections(&store_root) {
+            Ok(store) => Some(Arc::new(Mutex::new(store))),
+            Err(error) => {
+                eprintln!(
+                    "Lico warning: Telostate projections deferred, preserving queued jobs: {error}"
+                );
+                None
+            }
+        };
         let store = Self {
             data_root: Some(portable_root.to_path_buf()),
             structure_provider: None,
             pool: ConversationPool::new(db_path),
-            telostate: Arc::new(Mutex::new(telostate_store)),
+            telostate,
             governance: Arc::new(OnceLock::new()),
             _fixture: None,
         };
@@ -635,7 +643,7 @@ impl ConversationStore {
             data_root: None,
             structure_provider: None,
             pool: ConversationPool::new(db_path.to_path_buf()),
-            telostate: Arc::new(Mutex::new(telostate_store)),
+            telostate: Some(Arc::new(Mutex::new(telostate_store))),
             governance: Arc::new(OnceLock::new()),
             _fixture: None,
         };
@@ -665,7 +673,7 @@ impl ConversationStore {
             data_root: None,
             structure_provider: None,
             pool: ConversationPool::new(path),
-            telostate: Arc::new(Mutex::new(telostate_store)),
+            telostate: Some(Arc::new(Mutex::new(telostate_store))),
             governance: Arc::new(OnceLock::new()),
             _fixture: Some(Arc::new(fixture)),
         };

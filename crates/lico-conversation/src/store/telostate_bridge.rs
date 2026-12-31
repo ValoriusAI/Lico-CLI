@@ -417,6 +417,27 @@ fn make_concise_preview(text: &str, max_chars: usize) -> String {
     out
 }
 
+pub(super) fn open_projections(root: &Path) -> StoreResult<telostate::Store> {
+    use telostate::TelostateError;
+    let mirror = root.join("schemas.json");
+    let mut store = match telostate::Store::open_root(root) {
+        Ok(store) => store,
+        Err(TelostateError::Serialization(_) | TelostateError::InvalidArgument(_))
+            if mirror.is_file() =>
+        {
+            // A cold import may bootstrap from a legacy, unversioned mirror.
+            // Preserve it alongside the new registry for offline recovery.
+            let backup = root.join(format!("schemas-{}.quarantine", uuid::Uuid::new_v4()));
+            std::fs::rename(mirror, backup)?;
+            eprintln!("Lico warning: isolated invalid Telostate schema mirror");
+            telostate::Store::open_root(root)?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    register_schemas(&mut store)?;
+    Ok(store)
+}
+
 // Agreements reference source events in continuity_agreements. Handoffs and
 // run receipts share the message envelope, including compacted CAS parts.
 pub(super) fn register_schemas(custodian: &mut telostate::Store) -> StoreResult<()> {
@@ -514,6 +535,7 @@ pub(super) fn register_schemas(custodian: &mut telostate::Store) -> StoreResult<
 impl ConversationStore {
     pub fn telostate_blobs_dir(&self) -> Option<PathBuf> {
         self.telostate
+            .as_ref()?
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .blobs_dir()
@@ -531,6 +553,8 @@ impl ConversationStore {
     ) -> StoreResult<T> {
         let mut guard = self
             .telostate
+            .as_ref()
+            .ok_or_else(|| anyhow!("telostate_projections_unavailable"))?
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         f(&mut guard)

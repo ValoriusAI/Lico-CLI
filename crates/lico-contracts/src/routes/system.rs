@@ -21,6 +21,12 @@ const fn route(
 
 pub const ROUTES: &[RouteSpec] = &[
     route(
+        &["system", "uninstall"],
+        &["system", "uninstall"],
+        LockPolicy::ExclusiveDataHome,
+        "Preview machine uninstall or apply with explicit confirmation",
+    ),
+    route(
         &["system", "state", "get"],
         &["state", "get"],
         LockPolicy::None,

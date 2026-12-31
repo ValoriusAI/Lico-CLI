@@ -15,6 +15,11 @@ fn lico_bin() -> &'static str {
 
 fn run_lico(home: &Path, args: &[&str]) -> std::process::Output {
     Command::new(lico_bin())
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("LICOUP_HOME", home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("APPDATA", home.join("config"))
         .arg("--data-home")
         .arg(home)
         .args(args)
@@ -168,4 +173,9 @@ fn top_level_say_tail_board_work_over_telostate_store() {
     assert!(board_text.contains("All rooms converged on Telostate."));
     assert!(board_text.contains("crates/lico-mcp"));
     assert!(board_text.contains("hitl-task-42"));
+    assert!(
+        run_lico(home, &["rpc", "conversation-host", "--stop"])
+            .status
+            .success()
+    );
 }

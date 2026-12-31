@@ -94,6 +94,35 @@ pub fn stop_existing_and_wait() -> Result<()> {
     }
 }
 
+/// Drain only the authenticated endpoint published in this root. Never signal
+/// a PID from residue. Keep the owner file locked until cleanup is complete.
+pub fn drain_for_uninstall(root: &std::path::Path) -> Result<Option<std::fs::File>> {
+    let path = root.join("client-state/conversation-runtime/host-owner.lock");
+    let file = match std::fs::File::options().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    match file.try_lock() {
+        Ok(()) => return Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => {}
+        Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
+    execute_with_closure("shutdown", &json!({"host":true}), || {
+        conversation_host_transport::connect_any_existing_for_root(root)
+    })?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(25))
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 fn execute_with_connector(
     method: &str,
     params: &Value,

@@ -231,26 +231,34 @@ fn resolve_default_home(clean_home: &Path, migrate: bool) -> Result<DataHomeSele
     use super::data_home_migration::{
         MigrationOutcome, migrate_data_dir_once, migrate_locator_file_once,
     };
-    let require_idle = |outcome| {
-        anyhow::ensure!(
-            outcome != MigrationOutcome::SkippedActiveLock,
-            "legacy data home is still in use"
-        );
-        Ok::<(), anyhow::Error>(())
+    // The current locator stays authoritative. Never let a failed legacy
+    // import redirect startup to a partially migrated or busy store.
+    let isolated = |step, result: Result<MigrationOutcome>| match result {
+        Ok(MigrationOutcome::SkippedActiveLock) => {
+            eprintln!("Lico warning: legacy {step} is in use, skipping migration");
+            true
+        }
+        Err(error) => {
+            eprintln!("Lico warning: legacy {step} migration isolated: {error}");
+            true
+        }
+        Ok(_) => false,
     };
-    require_idle(migrate_locator_file_once(
-        &legacy_locator,
-        &new_locator,
-        &legacy_default,
-        &new_default,
-    )?)?;
+    if isolated(
+        "locator",
+        migrate_locator_file_once(&legacy_locator, &new_locator, &legacy_default, &new_default),
+    ) {
+        return Ok(select_saved_data_home(None, new_default));
+    }
     let saved = read_saved_data_home_at(&new_locator)?;
     if saved.is_none() || saved.as_deref() == Some(new_default.as_path()) {
-        require_idle(migrate_data_dir_once(
-            &legacy_default,
-            &new_default,
-            legacy_locator.parent(),
-        )?)?;
+        isolated(
+            "data home",
+            migrate_data_dir_once(&legacy_default, &new_default, legacy_locator.parent()),
+        );
+        // A migrated locator referencing the default can precede the
+        // directory. Allow preparation even if the move was deferred.
+        return Ok(select_saved_data_home(None, new_default));
     }
     Ok(select_saved_data_home(saved, new_default))
 }
@@ -635,7 +643,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn inspection_does_not_move_legacy_data_and_owned_access_reports_contention() {
+    fn legacy_contention_is_isolated_and_read_only_inspection_never_migrates() {
         let home = std::env::temp_dir().join(format!("lico-legacy-{}", uuid::Uuid::new_v4()));
         let legacy = home.join(".lico-up");
         let target = home.join(".lico");
@@ -643,7 +651,7 @@ mod tests {
         let lock = std::fs::File::create(legacy.join("client.instance.lock")).unwrap();
         lock.lock().unwrap();
         assert_eq!(resolve_default_home(&home, false).unwrap().path, target);
-        assert!(resolve_default_home(&home, true).is_err());
+        assert_eq!(resolve_default_home(&home, true).unwrap().path, target);
         assert!(legacy.is_dir() && !target.exists());
         // Parallel process tests may still have a duplicate descriptor between fork and exec.
         lock.unlock().unwrap();
@@ -653,6 +661,35 @@ mod tests {
         assert_eq!(resolve_default_home(&home, true).unwrap().path, target);
         assert!(target.is_dir() && !legacy.exists());
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn invalid_locator_or_corrupt_legacy_sqlite_keeps_originals_and_prepares_a_new_home() {
+        for bad_locator in [true, false] {
+            let home =
+                std::env::temp_dir().join(format!("lico-isolation-{}", uuid::Uuid::new_v4()));
+            let legacy = home.join(".lico-up");
+            let file = legacy.join("stores/telostate/telostate.sqlite3");
+            let locator = home.join("Library/Application Support/LicoUp/data-home");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(locator.parent().unwrap()).unwrap();
+            let original = if bad_locator {
+                "relative"
+            } else {
+                legacy.to_str().unwrap()
+            };
+            std::fs::write(&locator, original).unwrap();
+            std::fs::write(&file, b"damaged history").unwrap();
+            let selected = resolve_default_home(&home, true).unwrap();
+            let root = prepare_current_root(selected.path).unwrap();
+            assert_eq!(root, home.join(".lico"));
+            assert!(root.is_dir());
+            assert_eq!(std::fs::read(&file).unwrap(), b"damaged history");
+            assert_eq!(std::fs::read_to_string(&locator).unwrap(), original);
+            assert_eq!(resolve_default_home(&home, true).unwrap().path, root);
+            std::fs::remove_dir_all(home).unwrap();
+        }
     }
 
     #[test]
