@@ -25,6 +25,14 @@ fn query(root: &Path) -> StructuralIndexQuery<'_> {
     }
 }
 
+fn timing_budget(release_ms: u64, debug_or_ci_ms: u64) -> Duration {
+    if cfg!(debug_assertions) || std::env::var_os("CI").is_some() {
+        Duration::from_millis(debug_or_ci_ms)
+    } else {
+        Duration::from_millis(release_ms)
+    }
+}
+
 fn measure(root: &Path) -> String {
     let indexer = ObjectiveWorkspaceIndexer::default();
     let query = query(root);
@@ -32,7 +40,7 @@ fn measure(root: &Path) -> String {
     let block = indexer.render_state_card_block(&query);
     let elapsed = start.elapsed();
     eprintln!("cold structural index: {elapsed:?}");
-    assert!(elapsed < Duration::from_millis(150));
+    assert!(elapsed < timing_budget(150, 2500));
     let block = block.unwrap();
     assert!(block.starts_with("[Workspace structure]\n"));
     assert!(block.len() <= 3200 && render::estimated_tokens(&block) <= 900);
@@ -54,7 +62,7 @@ fn repository_budget() {
     fingerprint(root);
     let elapsed = start.elapsed();
     eprintln!("workspace fingerprint: {elapsed:?}");
-    assert!(elapsed < Duration::from_millis(5));
+    assert!(elapsed < timing_budget(5, 250));
     let block = measure(root);
     assert!(block.contains("Packages:") && block.contains("Interfaces:"));
 }
