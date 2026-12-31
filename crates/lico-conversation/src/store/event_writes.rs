@@ -18,9 +18,6 @@ impl ConversationStore {
             Ok(id)
         })?;
         let membership = self.membership(conversation_id, &membership_id)?;
-        if let Ok(conversation) = self.get(conversation_id) {
-            self.sync_telostate_conversation(&conversation);
-        }
         Ok(membership)
     }
 
@@ -312,7 +309,6 @@ impl ConversationStore {
             transaction.commit()?;
             Ok(event)
         })?;
-        self.sync_telostate_event(&event, None);
         Ok(event)
     }
 
@@ -446,9 +442,6 @@ impl ConversationStore {
             )?;
             transaction.commit()?;
             Ok((event, turns))
-        })
-        .inspect(|(event, _)| {
-            self.sync_telostate_event(event, None);
         })
     }
 

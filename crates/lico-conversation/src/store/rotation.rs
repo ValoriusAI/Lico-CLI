@@ -618,8 +618,8 @@ fn confirm_session(
         )?;
         tx.execute("UPDATE rotation_sessions SET replaced_by=?1 WHERE member=?2 AND (native=?3 OR replaced_by=?3)",
                     params![native,plan.member,plan.native])?;
-        tx.execute("INSERT INTO archived_native_sessions(agent_id,native_session_id,conversation_id,archived_at)
-                    VALUES(?,?,?,?) ON CONFLICT DO NOTHING",params![plan.agent,plan.native,plan.room,now])?;
+        tx.execute("INSERT INTO archived_native_sessions(agent_id,native_session_id,conversation_id,archived_at,reason)
+                    VALUES(?,?,?,?,'rotation') ON CONFLICT(agent_id,native_session_id) DO UPDATE SET reason='rotation' ",params![plan.agent,plan.native,plan.room,now])?;
     }
     let tokens = usage.tokens.max(plan.previous_tokens);
     let receipt = serde_json::to_string(
@@ -677,7 +677,8 @@ fn confirm_session(
 
 fn refresh_latest(db: &mut CountedConnection<'_>, room: &str) -> StoreResult<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut q=tx.prepare("SELECT id,directory,profile,prefix FROM rotation_sessions WHERE conversation_id=? ORDER BY settled DESC LIMIT 1")?;
+    let mut q=tx.prepare("SELECT id,directory,profile,prefix FROM rotation_sessions s WHERE conversation_id=?1
+        AND s.id=(SELECT id FROM rotation_sessions WHERE member=s.member ORDER BY settled DESC,id DESC LIMIT 1)")?;
     for record in q.query_map([room], |r| {
         Ok((
             r.get::<_, i64>(0)?,

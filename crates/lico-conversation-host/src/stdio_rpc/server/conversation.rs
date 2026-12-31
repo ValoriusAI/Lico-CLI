@@ -49,7 +49,7 @@ struct PersistentConversationRuntimeInner {
     turns: Mutex<HashMap<String, Arc<PersistentTurn>>>,
     member_admissions: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     prism_root: std::sync::OnceLock<PathBuf>,
-    execution_observers: Mutex<HashMap<(String, String), Arc<execution::ExecutionObservation>>>,
+    execution_observers: Mutex<HashMap<RequestKey, Arc<execution::ExecutionObservation>>>,
     turns_changed: Condvar,
     clients: AtomicUsize,
     store: ConversationStore,

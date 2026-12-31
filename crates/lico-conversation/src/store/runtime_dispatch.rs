@@ -158,8 +158,8 @@ impl ConversationStore {
             transaction.execute(
                 "INSERT INTO conversation_dispatches(
                    id, conversation_id, membership_id, operation, state, session_mode,
-                   runtime_conversation_path, error_code, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, 'send', ?4, ?5, NULL, NULL, ?6, ?6)",
+                   runtime_conversation_path, error_code, created_at, updated_at, external_session_id
+                 ) VALUES (?1, ?2, ?3, 'send', ?4, ?5, NULL, NULL, ?6, ?6, NULLIF(?7,''))",
                 params![
                     dispatch_id,
                     conversation_id,
@@ -167,6 +167,7 @@ impl ConversationStore {
                     lifecycle::initial_dispatch().as_str(),
                     if session_id.trim().is_empty() { "new" } else { "resume" },
                     now,
+                    session_id.trim(),
                 ],
             )?;
             let turn_causation_id = if append_user {
@@ -222,22 +223,6 @@ impl ConversationStore {
                 membership_id,
                 event_id,
             })
-        })
-        .inspect(|scope| {
-            self.sync_telostate_begin_task(
-                scope,
-                agent_id,
-                "runtime_dispatch",
-                telostate::dialogue::ReplayPolicy::NonReplayable,
-                serde_json::json!({
-                    "agentId": agent_id,
-                    "membershipId": scope.membership_id,
-                    "eventId": scope.event_id,
-                }),
-            );
-            if !session_id.trim().is_empty() {
-                self.sync_telostate_bind_task_session(&scope.dispatch_id, session_id);
-            }
         })
     }
 
@@ -827,17 +812,6 @@ impl ConversationStore {
             bump_revision(&transaction, &scope.conversation_id, now)?;
             transaction.commit()?;
             Ok(persisted_state)
-        })
-        .inspect(|persisted_state| {
-            self.sync_telostate_finish_task(
-                &scope.dispatch_id,
-                *persisted_state,
-                terminal,
-                error_code,
-            );
-            if let Ok(event) = self.with_connection(|conn| event_by_id(conn, &scope.event_id)) {
-                self.sync_telostate_event(&event, None);
-            }
         })
         .and_then(|state| {
             self.release_direct_writer(&scope.conversation_id, &scope.dispatch_id)?;

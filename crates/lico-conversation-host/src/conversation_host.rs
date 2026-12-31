@@ -117,10 +117,12 @@ fn retire_superseded_generation_host() -> Result<()> {
         return Ok(());
     }
     let current_gen = executable_generation().context("conversation host unavailable")?;
-    let Some((recorded_gen, recorded_pid, _)) = read_host_generation_record() else {
+    let Some((recorded_gen, recorded_pid, recorded_client)) = read_host_generation_record() else {
         return Ok(());
     };
-    if recorded_gen == current_gen {
+    if recorded_gen == current_gen
+        || recorded_client.is_some_and(|pid| process_liveness(pid) != ProcessLiveness::Dead)
+    {
         return Ok(());
     }
     let params = serde_json::json!({ "host": true });
@@ -131,6 +133,9 @@ fn retire_superseded_generation_host() -> Result<()> {
     )
     .is_ok();
     if rpc_ok && wait_for_owner_lock_release(Duration::from_secs(5)).is_ok() {
+        return Ok(());
+    }
+    if read_host_generation_record() != Some((recorded_gen, recorded_pid, recorded_client)) {
         return Ok(());
     }
     if let Some(host_pid) = recorded_pid
@@ -1033,6 +1038,15 @@ fn serve_listener(
                 if stream.set_nonblocking(false).is_err() {
                     continue;
                 }
+                #[cfg(unix)]
+                let reader = {
+                    use std::os::fd::AsFd;
+                    let Stream::UdSocket(uds) = &stream;
+                    match uds.as_fd().try_clone_to_owned() {
+                        Ok(fd) => std::os::unix::net::UnixStream::from(fd),
+                        Err(error) => break Err(error.into()),
+                    }
+                };
                 let session = Arc::clone(&host);
                 match thread::Builder::new()
                     .name("conversation-rpc".into())
@@ -1045,7 +1059,11 @@ fn serve_listener(
                             session,
                         );
                     }) {
-                    Ok(session) => sessions.push(session),
+                    Ok(worker) => sessions.push(HostSession {
+                        worker,
+                        #[cfg(unix)]
+                        reader,
+                    }),
                     Err(_) => {
                         break Err(anyhow!("conversation host session worker failed"));
                     }
@@ -1098,6 +1116,11 @@ fn serve_listener(
     // to finish before checkpointing and releasing host ownership. No elapsed
     // time or endpoint probe is used as evidence that writers are quiescent.
     host.request_stop();
+    // Wake idle read_line calls without closing the write side of admitted replies.
+    #[cfg(unix)]
+    for session in &sessions {
+        let _ = session.reader.shutdown(std::net::Shutdown::Read);
+    }
     let conversation = host
         .bound
         .lock()
@@ -1109,6 +1132,7 @@ fn serve_listener(
     }
     let session_result = sessions.into_iter().try_for_each(|session| {
         session
+            .worker
             .join()
             .map_err(|_| anyhow!("conversation host session worker failed"))
     });
@@ -1127,12 +1151,19 @@ fn serve_listener(
     Ok(())
 }
 
-fn reap_finished_conversation_sessions(sessions: &mut Vec<thread::JoinHandle<()>>) -> Result<()> {
+struct HostSession {
+    worker: thread::JoinHandle<()>,
+    #[cfg(unix)]
+    reader: std::os::unix::net::UnixStream,
+}
+
+fn reap_finished_conversation_sessions(sessions: &mut Vec<HostSession>) -> Result<()> {
     let mut index = 0;
     while index < sessions.len() {
-        if sessions[index].is_finished() {
+        if sessions[index].worker.is_finished() {
             let session = sessions.swap_remove(index);
             session
+                .worker
                 .join()
                 .map_err(|_| anyhow!("conversation host session worker failed"))?;
         } else {
@@ -2503,6 +2534,19 @@ mod tests {
         );
         assert_eq!(host_ownership(), HostOwnership::Absent);
 
+        fs::write(
+            &generation_path,
+            format!("{stale_generation}\n999999\n{}\n", std::process::id()),
+        )
+        .unwrap();
+        retire_superseded_generation_host().unwrap();
+        assert!(!stale_host_thread.is_finished());
+        assert!(HostOwnerLock::acquire().unwrap().is_none());
+        let _idle = crate::platform::conversation_host_transport::connect_existing_generation(
+            stale_generation,
+        )
+        .unwrap();
+        fs::write(&generation_path, format!("{stale_generation}\n999999\n")).unwrap();
         retire_superseded_generation_host().expect("superseded host retires cleanly");
 
         stale_host_thread

@@ -9,7 +9,7 @@ pub(super) struct ExecutionObservation {
 
 struct ObservationRegistration {
     runtime: Weak<PersistentConversationRuntimeInner>,
-    key: (String, String),
+    key: RequestKey,
 }
 
 impl Drop for ObservationRegistration {
@@ -36,19 +36,11 @@ impl PersistentConversationRuntime {
                 .filter(|value| valid_turn_handle(value))
                 .ok_or_else(|| stdio_rpc_client_error("invalid_execution_scope"))
         };
-        // JSON-RPC 2.0 carries no workflow id: the observer key is the
-        // request id string in both positions (legacy key shape). The id is
-        // matched by JSON value equality — strings verbatim, numbers in their
-        // stringified form — never by turn-handle validation, because it is
-        // the observer's own request id, not a conversation handle.
-        let (type_tag, request_key) = match params.get("requestId") {
-            Some(Value::String(text)) if !text.is_empty() && text.len() <= 160 => {
-                ("s", text.clone())
-            }
-            Some(Value::Number(number)) => ("n", number.to_string()),
-            _ => return Err(stdio_rpc_client_error("invalid_execution_scope")),
-        };
-        let key = (type_tag.to_string(), request_key);
+        let key = params
+            .get("requestId")
+            .and_then(RequestKey::from_json)
+            .filter(|id| !matches!(id,RequestKey::Text(s) if s.is_empty() || s.len()>160))
+            .ok_or_else(|| stdio_rpc_client_error("invalid_execution_scope"))?;
         let handle = required("turnHandle")?;
         let conversation_id = required("conversationId")?;
         let membership_id = required("membershipId")?;
@@ -130,7 +122,7 @@ where
         turn: turn.as_ref().map(Arc::downgrade),
         detached: AtomicBool::new(false),
     });
-    let key = (workflow_id.clone(), request_id.clone());
+    let key = RequestKey::from_worker(&request_id, &workflow_id);
     {
         let mut observers = runtime
             .inner

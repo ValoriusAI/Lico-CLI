@@ -30,7 +30,7 @@ impl CancellationEntry {
     }
 }
 
-type CancelRegistry = Arc<Mutex<HashMap<String, Arc<CancellationEntry>>>>;
+type CancelRegistry = Arc<Mutex<HashMap<RequestKey, Arc<CancellationEntry>>>>;
 
 /// Process-wide catalog mutation generation. Every refresh/invalidate/purge/
 /// reconnect dispatched in this process bumps it, so catalog.observe
@@ -436,17 +436,16 @@ where
                     )?;
                 }
                 StdioRpcMethod::RpcCancel { params } => {
-                    let cancel_id = params.get("id").cloned().unwrap_or(Value::Null);
-                    let key = match &cancel_id {
-                        Value::String(text) => text.clone(),
-                        Value::Number(number) => number.to_string(),
-                        _ => String::new(),
-                    };
-                    let entry = cancellations
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner())
-                        .get(&key)
-                        .cloned();
+                    let entry = params
+                        .get("id")
+                        .and_then(RequestKey::from_json)
+                        .and_then(|key| {
+                            cancellations
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner())
+                                .get(&key)
+                                .cloned()
+                        });
                     let cancelled = if let Some(entry) = entry {
                         entry.flag.store(true, Ordering::Release);
                         {
@@ -641,7 +640,10 @@ where
                         cancellations
                             .lock()
                             .unwrap_or_else(|poison| poison.into_inner())
-                            .insert(request.id.clone(), Arc::clone(&entry));
+                            .insert(
+                                RequestKey::from_worker(&request.id, &request.workflow_id),
+                                Arc::clone(&entry),
+                            );
                         match conversation::spawn_send_cancellable(
                             Arc::clone(&writer),
                             request.id.clone(),
@@ -1060,7 +1062,10 @@ where
                     cancellations
                         .lock()
                         .unwrap_or_else(|poison| poison.into_inner())
-                        .insert(request.id.clone(), Arc::clone(&entry));
+                        .insert(
+                            RequestKey::from_worker(&request.id, &request.workflow_id),
+                            Arc::clone(&entry),
+                        );
                     match store_watch::spawn_conversation_store_observation(
                         Arc::clone(&writer),
                         request.id.clone(),
@@ -1094,7 +1099,10 @@ where
                         cancellations
                             .lock()
                             .unwrap_or_else(|poison| poison.into_inner())
-                            .insert(request.id.clone(), Arc::clone(&entry));
+                            .insert(
+                                RequestKey::from_worker(&request.id, &request.workflow_id),
+                                Arc::clone(&entry),
+                            );
                         match spawn_catalog_observation(
                             Arc::clone(&writer),
                             request.id.clone(),
@@ -1148,20 +1156,24 @@ where
                     args,
                     portable_data_dir,
                 } => {
-                    if lico_contracts::routes::conversation::is_isolated_non_conversation_cli_args(
-                        &args,
-                    )
-                    .is_some()
-                    {
-                        write_stdio_rpc_error_shared(
-                            writer.lane_target(request.lane),
-                            Some(&request.id),
-                            Some(&request.workflow_id),
-                            "domain_channel_isolated",
-                        )?;
-                        return Ok(false);
-                    }
-                    if rpc_args_dispatch_conversation(&args) {
+                    let operation = match lico_contracts::routes::admit_rpc_operation(args) {
+                        Ok(op) => op,
+                        Err(err) => {
+                            if err.code == "domain_channel_isolated" {
+                                write_json_failure(&writer, request.lane, &json_id, &err.code)?;
+                            } else {
+                                write_json_client_error(
+                                    &writer,
+                                    request.lane,
+                                    &json_id,
+                                    &stdio_rpc_client_error(&err.code),
+                                )?;
+                            }
+                            return Ok(false);
+                        }
+                    };
+                    let args = operation.args;
+                    if operation.id == lico_contracts::routes::CommandId::PersistentDispatch {
                         match crate::ports::cli_bridge().and_then(|b| b.admit_cli_path(args)) {
                             Ok(_) => write_json_success(
                                 &writer,
@@ -1300,7 +1312,7 @@ fn spawn_catalog_observation<W: Write + Send + 'static>(
                     cancellations
                         .lock()
                         .unwrap_or_else(|poison| poison.into_inner())
-                        .remove(&request_id);
+                        .remove(&RequestKey::from_worker(&request_id, &workflow_id));
                     return;
                 }
             }
@@ -1348,7 +1360,7 @@ fn spawn_catalog_observation<W: Write + Send + 'static>(
             cancellations
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
-                .remove(&request_id);
+                .remove(&RequestKey::from_worker(&request_id, &workflow_id));
         })?;
     Ok(worker)
 }
@@ -1534,23 +1546,6 @@ fn persistent_runtime_rejection() -> Value {
             "stage": "conversation/dispatch",
         }
     })
-}
-
-fn rpc_args_dispatch_conversation(args: &[String]) -> bool {
-    matches!(
-        args,
-        [domain, conversation, operation, ..]
-            if domain == "agent"
-                && conversation == "conversation"
-                && matches!(operation.as_str(), "send" | "stream" | "steer" | "cancel")
-    ) || matches!(
-        args,
-        [conversation, execute, ..]
-            if conversation == "conversation" && execute == "execute"
-    ) || matches!(
-        args,
-        [strategy, execute, ..] if strategy == "strategy" && execute == "execute"
-    )
 }
 
 pub fn strategy_requires_persistent_runtime(params: &Value) -> bool {

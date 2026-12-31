@@ -2999,7 +2999,7 @@ dependencies = [
 
 [[package]]
 name = "lico"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "a4aa",
  "a4aa-antigravity",
@@ -3123,7 +3123,7 @@ dependencies = [
 
 [[package]]
 name = "lico-a4aa-bridge"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "a4aa",
  "a4aa-dialects",
@@ -3140,7 +3140,7 @@ dependencies = [
 
 [[package]]
 name = "lico-agent-adapter-sdk"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "lico-state-machine-codegen",
  "serde",
@@ -3150,7 +3150,7 @@ dependencies = [
 
 [[package]]
 name = "lico-agent-drivers"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "fs2",
@@ -3174,7 +3174,7 @@ dependencies = [
 
 [[package]]
 name = "lico-agent-lico-agent"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "lico-agent-adapter-sdk",
  "lico-agent-lico-core",
@@ -3187,7 +3187,7 @@ dependencies = [
 
 [[package]]
 name = "lico-agent-lico-core"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "lico-foundation",
  "serde_json",
@@ -3196,7 +3196,7 @@ dependencies = [
 
 [[package]]
 name = "lico-agent-runtime"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "a4aa",
  "anyhow",
@@ -3212,7 +3212,7 @@ dependencies = [
 
 [[package]]
 name = "lico-agent-targets"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "a4aa",
  "a4aa-devin",
@@ -3233,7 +3233,7 @@ dependencies = [
 
 [[package]]
 name = "lico-application"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -3241,7 +3241,7 @@ dependencies = [
 
 [[package]]
 name = "lico-catalog-convergence"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -3253,7 +3253,7 @@ dependencies = [
 
 [[package]]
 name = "lico-client-state"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "collection-store 0.2.1",
@@ -3268,7 +3268,7 @@ dependencies = [
 
 [[package]]
 name = "lico-contracts"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -3277,7 +3277,7 @@ dependencies = [
 
 [[package]]
 name = "lico-conversation"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "aor 0.5.0",
@@ -3306,7 +3306,7 @@ dependencies = [
 
 [[package]]
 name = "lico-conversation-host"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "a4aa",
  "a4aa-antigravity",
@@ -3407,7 +3407,7 @@ dependencies = [
 
 [[package]]
 name = "lico-custody"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3447,7 +3447,7 @@ dependencies = [
 
 [[package]]
 name = "lico-extension-contracts"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "lico-application",
  "regex",
@@ -3460,7 +3460,7 @@ dependencies = [
 
 [[package]]
 name = "lico-extensions-host"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3490,7 +3490,7 @@ dependencies = [
 
 [[package]]
 name = "lico-foundation"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3512,7 +3512,7 @@ dependencies = [
 
 [[package]]
 name = "lico-llm-gateway"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "credential-lease",
@@ -3534,7 +3534,7 @@ dependencies = [
 
 [[package]]
 name = "lico-mcp"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "fs2",
@@ -3554,7 +3554,7 @@ dependencies = [
 
 [[package]]
 name = "lico-model-catalog"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "flate2",
@@ -3571,7 +3571,7 @@ dependencies = [
 
 [[package]]
 name = "lico-network"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3603,7 +3603,7 @@ dependencies = [
 
 [[package]]
 name = "lico-private-gateway"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "a4mp",
  "agent-statistics 0.5.0",
@@ -3631,7 +3631,7 @@ dependencies = [
 
 [[package]]
 name = "lico-project"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "lico-foundation",
@@ -3648,13 +3648,14 @@ dependencies = [
 
 [[package]]
 name = "lico-public-gateway"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "a4mc",
  "a4mc-telegram",
  "anyhow",
  "fairliny-registrar",
  "lico-application",
+ "lico-contracts",
  "lico-extension-contracts",
  "lico-foundation",
  "serde_json",
@@ -3665,7 +3666,7 @@ dependencies = [
 
 [[package]]
 name = "lico-public-gateway-entry"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "lico-foundation",
@@ -3675,7 +3676,7 @@ dependencies = [
 
 [[package]]
 name = "lico-runtime-adapters"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "a4aa",
  "a4aa-antigravity",
@@ -3727,7 +3728,7 @@ dependencies = [
 
 [[package]]
 name = "lico-sandbox"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "uuid",
@@ -3735,7 +3736,7 @@ dependencies = [
 
 [[package]]
 name = "lico-state-machine-codegen"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -3743,7 +3744,7 @@ dependencies = [
 
 [[package]]
 name = "lico-workflow"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "acativa 0.2.1",
  "anyhow",
@@ -3754,7 +3755,7 @@ dependencies = [
 
 [[package]]
 name = "lico-workflow-runtime"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "acativa 0.2.1",
  "anyhow",
@@ -3773,7 +3774,7 @@ dependencies = [
 
 [[package]]
 name = "lico-workflow-store"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "acativa 0.2.1",
  "anyhow",

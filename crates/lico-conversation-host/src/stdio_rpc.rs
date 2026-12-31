@@ -5,7 +5,6 @@
 //! changed and tested without coupling it to the CLI entry point.
 
 use anyhow::{Result, anyhow};
-use lico_contracts::domains::DomainId;
 use lico_contracts::rpc::{STDIO_RPC_MAX_REQUEST_BYTES, STDIO_RPC_MAX_RESPONSE_BYTES};
 use serde_json::{Value, json};
 use std::{
@@ -27,6 +26,30 @@ mod line;
 mod model;
 #[path = "stdio_rpc/request.rs"]
 mod request;
+
+/// A correlation key retains the JSON type even across legacy stream workers.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+enum RequestKey {
+    Number(String),
+    Text(String),
+    Notification,
+}
+impl RequestKey {
+    fn from_json(id: &Value) -> Option<Self> {
+        match id {
+            Value::Number(n) => Some(Self::Number(n.to_string())),
+            Value::String(s) => Some(Self::Text(s.clone())),
+            _ => None,
+        }
+    }
+    fn from_worker(id: &str, tag: &str) -> Self {
+        match tag {
+            "n" => Self::Number(id.to_owned()),
+            "" if id.is_empty() => Self::Notification,
+            _ => Self::Text(id.to_owned()),
+        }
+    }
+}
 #[path = "stdio_rpc/response.rs"]
 mod response;
 #[path = "stdio_rpc/selection.rs"]

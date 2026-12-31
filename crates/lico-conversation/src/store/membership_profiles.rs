@@ -18,6 +18,7 @@ impl ConversationStore {
         self.with_connection(|connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute("UPDATE conversation_dispatches SET external_session_id=?1 WHERE id=?2 AND conversation_id=?3 AND membership_id=?4",params![session_id,scope.dispatch_id,scope.conversation_id,scope.membership_id])?;
             native_sessions::record_native_session(&transaction, &scope.conversation_id, &scope.membership_id, session_id)?;
             transaction.execute(
                 "INSERT INTO source_links(id, conversation_id, source_kind, native_identity)
@@ -49,8 +50,6 @@ impl ConversationStore {
             transaction.commit()?;
             Ok(())
         })?;
-        self.sync_telostate_bind_task_session(&scope.dispatch_id, session_id);
-        self.sync_telostate_runtime_binding(&scope.conversation_id);
         Ok(())
     }
 
@@ -206,7 +205,6 @@ impl ConversationStore {
             Ok(())
         })?;
         let conversation = self.get(&id)?;
-        self.sync_telostate_conversation(&conversation);
         Ok(conversation)
     }
 
@@ -269,7 +267,6 @@ impl ConversationStore {
             Ok(())
         })?;
         let conversation = self.get(id)?;
-        self.sync_telostate_conversation(&conversation);
         Ok(conversation)
     }
 
@@ -286,9 +283,6 @@ impl ConversationStore {
             }
             Ok(())
         })?;
-        if let Ok(conversation) = self.get(id) {
-            self.sync_telostate_conversation(&conversation);
-        }
         Ok(())
     }
 

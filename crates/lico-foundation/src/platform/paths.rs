@@ -100,7 +100,7 @@ pub fn packaged_binary_directory(executable: &Path) -> Option<PathBuf> {
 
 /// Resolve the selected LicoUp data root and prepare it for owned writes.
 pub fn portable_data_dir() -> Result<PathBuf> {
-    let selection = selected_data_home()?;
+    let selection = resolve_data_home(true)?;
     if selection.source == DataHomeSource::Saved && !selection.path.is_dir() {
         return Err(anyhow!("saved LicoUp data root is unavailable"));
     }
@@ -164,6 +164,10 @@ pub fn virtual_agent_home() -> Result<PathBuf> {
 /// The locator is intentionally outside the selected root so it remains
 /// available when that root is on an unavailable removable volume.
 pub fn selected_data_home() -> Result<DataHomeSelection> {
+    resolve_data_home(false)
+}
+
+fn resolve_data_home(migrate: bool) -> Result<DataHomeSelection> {
     if let Some(path) = portable_data_dir_override() {
         return Ok(DataHomeSelection {
             path,
@@ -200,35 +204,53 @@ pub fn selected_data_home() -> Result<DataHomeSelection> {
     let home =
         user_home_from_env().ok_or_else(|| anyhow!("cannot resolve the Lico home directory"))?;
     let clean_home = strip_macos_data_volume(&home);
+    resolve_default_home(&clean_home, migrate)
+}
+
+fn resolve_default_home(clean_home: &Path, migrate: bool) -> Result<DataHomeSelection> {
     let legacy_default = clean_home.join(".lico-up");
     let new_default = clean_home.join(".lico");
     let new_locator = data_home_locator_path_for(
         DataHomePlatform::current(),
-        &clean_home,
+        clean_home,
         env::var_os("APPDATA"),
         env::var_os("XDG_CONFIG_HOME"),
     );
     let legacy_locator = legacy_data_home_locator_path_for(
         DataHomePlatform::current(),
-        &clean_home,
+        clean_home,
         env::var_os("APPDATA"),
         env::var_os("XDG_CONFIG_HOME"),
     );
-    // Automatic one-time migration from legacy ~/.lico-up / LicoUp/data-home
-    // when neither explicit override nor new destination exists.
-    let _ = super::data_home_migration::migrate_locator_file_once(
+    if !migrate {
+        return Ok(select_saved_data_home(
+            read_saved_data_home_at(&new_locator)?,
+            new_default,
+        ));
+    }
+    use super::data_home_migration::{
+        MigrationOutcome, migrate_data_dir_once, migrate_locator_file_once,
+    };
+    let require_idle = |outcome| {
+        anyhow::ensure!(
+            outcome != MigrationOutcome::SkippedActiveLock,
+            "legacy data home is still in use"
+        );
+        Ok::<(), anyhow::Error>(())
+    };
+    require_idle(migrate_locator_file_once(
         &legacy_locator,
         &new_locator,
         &legacy_default,
         &new_default,
-    );
+    )?)?;
     let saved = read_saved_data_home_at(&new_locator)?;
     if saved.is_none() || saved.as_deref() == Some(new_default.as_path()) {
-        let _ = super::data_home_migration::migrate_data_dir_once(
+        require_idle(migrate_data_dir_once(
             &legacy_default,
             &new_default,
             legacy_locator.parent(),
-        );
+        )?)?;
     }
     Ok(select_saved_data_home(saved, new_default))
 }
@@ -610,6 +632,28 @@ pub fn package_store_root(data_home: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn inspection_does_not_move_legacy_data_and_owned_access_reports_contention() {
+        let home = std::env::temp_dir().join(format!("lico-legacy-{}", uuid::Uuid::new_v4()));
+        let legacy = home.join(".lico-up");
+        let target = home.join(".lico");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let lock = std::fs::File::create(legacy.join("client.instance.lock")).unwrap();
+        lock.lock().unwrap();
+        assert_eq!(resolve_default_home(&home, false).unwrap().path, target);
+        assert!(resolve_default_home(&home, true).is_err());
+        assert!(legacy.is_dir() && !target.exists());
+        // Parallel process tests may still have a duplicate descriptor between fork and exec.
+        lock.unlock().unwrap();
+        drop(lock);
+        assert_eq!(resolve_default_home(&home, false).unwrap().path, target);
+        assert!(legacy.is_dir() && !target.exists());
+        assert_eq!(resolve_default_home(&home, true).unwrap().path, target);
+        assert!(target.is_dir() && !legacy.exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn custody_helper_resolves_outer_app_and_sidecars() {

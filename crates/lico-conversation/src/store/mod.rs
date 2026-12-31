@@ -111,6 +111,8 @@ pub struct ConversationStore {
     pool: Arc<ConversationPool>,
     telostate: Arc<Mutex<telostate::store::Store>>,
     governance: Arc<OnceLock<Arc<crate::governance::GovernanceHub>>>,
+    // Drop the private fixture only after both SQLite handles have closed.
+    _fixture: Option<Arc<tempfile::TempDir>>,
 }
 
 impl std::fmt::Debug for ConversationStore {
@@ -610,8 +612,9 @@ impl ConversationStore {
             pool: ConversationPool::new(db_path),
             telostate: Arc::new(Mutex::new(telostate_store)),
             governance: Arc::new(OnceLock::new()),
+            _fixture: None,
         };
-        store.with_connection(|connection| initialize_schema(connection))?;
+        store.initialize()?;
         if !live_conversation_host_active(portable_root) {
             store.cold_recover()?;
         }
@@ -634,17 +637,27 @@ impl ConversationStore {
             pool: ConversationPool::new(db_path.to_path_buf()),
             telostate: Arc::new(Mutex::new(telostate_store)),
             governance: Arc::new(OnceLock::new()),
+            _fixture: None,
         };
-        store.with_connection(|connection| initialize_schema(connection))?;
+        store.initialize()?;
         store.cold_recover()?;
         Ok(store)
     }
 
-    /// Open an isolated in-memory store for deterministic domain tests.
+    fn initialize(&self) -> StoreResult<()> {
+        initialize_schema(&mut *self.pool.acquire()?)?;
+        self.flush_projections();
+        Ok(())
+    }
+
+    /// Use a private temporary database so both stores see the same transactions.
     pub fn open_in_memory() -> StoreResult<Self> {
-        let dir = std::env::temp_dir().join(format!("lico-telostate-{}", Uuid::new_v4()));
+        let fixture = tempfile::Builder::new()
+            .prefix("lico-telostate-")
+            .tempdir()?;
+        let dir = fixture.path().to_owned();
         path_security::ensure_private_dir(&dir)?;
-        let mut telostate_store = telostate::store::Store::open_in_memory()
+        let mut telostate_store = telostate::store::Store::open_root(&dir)
             .map_err(|error| anyhow!("telostate_open_in_memory_failed: {error}"))?;
         let path = dir.join(DATABASE_FILE);
         telostate_bridge::register_schemas(&mut telostate_store)?;
@@ -654,8 +667,9 @@ impl ConversationStore {
             pool: ConversationPool::new(path),
             telostate: Arc::new(Mutex::new(telostate_store)),
             governance: Arc::new(OnceLock::new()),
+            _fixture: Some(Arc::new(fixture)),
         };
-        store.with_connection(|connection| initialize_schema(connection))?;
+        store.initialize()?;
         Ok(store)
     }
 
@@ -705,9 +719,7 @@ impl ConversationStore {
     /// instead of creating a second group or reopening the retired JSON store.
     #[doc(hidden)]
     pub fn ensure_default_local_group(&self) -> StoreResult<Conversation> {
-        let conversation = self.with_connection(ensure_default_local_group_inner)?;
-        self.sync_telostate_conversation(&conversation);
-        Ok(conversation)
+        self.with_connection(ensure_default_local_group_inner)
     }
 
     /// A room operation must never re-run startup consolidation. Another
@@ -734,12 +746,24 @@ impl ConversationStore {
         operation: impl FnOnce(&mut CountedConnection<'_>) -> StoreResult<T>,
     ) -> StoreResult<T> {
         let mut connection = self.pool.acquire()?;
+        let before = connection.total_changes();
         let mut counted = CountedConnection::new(
             &mut connection,
             #[cfg(any(test, feature = "test-counters"))]
             &self.pool.counters,
         );
-        operation(&mut counted)
+        let result = operation(&mut counted)?;
+        if connection.total_changes() != before
+            && connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM conversation_projections)",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            drop(connection);
+            self.flush_projections();
+        }
+        Ok(result)
     }
 
     /// Test-only view of the pool counters shared by every clone of this

@@ -213,7 +213,7 @@ pub(super) fn clear_native_sessions_archived(
     conversation_id: &str,
 ) -> StoreResult<()> {
     connection.execute(
-        "DELETE FROM archived_native_sessions WHERE conversation_id=?1",
+        "DELETE FROM archived_native_sessions WHERE conversation_id=?1 AND reason='user'",
         params![conversation_id],
     )?;
     Ok(())

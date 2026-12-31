@@ -17,6 +17,7 @@ a4mc-telegram.workspace = true
 anyhow = "1.0"
 fairliny-registrar.workspace = true
 lico-foundation.workspace = true
+lico-contracts.workspace = true
 lico-application.workspace = true
 serde_json = "1.0"
 sha2.workspace = true

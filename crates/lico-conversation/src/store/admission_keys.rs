@@ -149,8 +149,8 @@ impl ConversationStore {
             Ok(EventAppendOutcome::Appended(event))
         })
         .inspect(|outcome| {
-            if let EventAppendOutcome::Appended(event) = outcome {
-                self.sync_telostate_event(event, Some(admission_key));
+            if outcome.appended().is_none() {
+                self.flush_projections();
             }
         })
     }
