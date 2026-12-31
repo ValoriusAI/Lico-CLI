@@ -126,10 +126,9 @@ pub(super) fn collect(
     let mut tools = BTreeSet::new();
     let mut bytes = 0;
     for (input, path) in candidates(root, scope, deadline)? {
-        if Instant::now() >= deadline {
-            return None;
-        }
-        if bytes >= 1024 * 1024 {
+        // The state card is a bounded sample. Keep complete observations
+        // from earlier files when either extraction budget runs out.
+        if bytes >= 1024 * 1024 || Instant::now() >= deadline {
             break;
         }
         let Some(text) = optional(read_text(&root.join(&path), MAX_FILE)) else {
