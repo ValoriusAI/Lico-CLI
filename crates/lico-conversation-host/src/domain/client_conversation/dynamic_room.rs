@@ -8,9 +8,6 @@ mod approval;
 pub(super) mod events;
 use super::EventKind;
 pub(crate) mod layers;
-mod sandbox;
-pub(super) use sandbox::reconcile_sandboxes;
-
 use crate::domain::assistant_continuity::execution::event_source_ref;
 use anyhow::ensure;
 use lico_application::room::{RoomCapability, RoomOperation};
@@ -79,11 +76,6 @@ pub(super) fn execute_with_handoff(
         );
         actor
     } else {
-        if request["action"] == Inspect.capability().action
-            && (request.get("verifyCommand").is_some() || request.get("verifyArgs").is_some())
-        {
-            request["action"] = json!(Verify.capability().action);
-        }
         PrismActor::Owner
     };
     let object = request
@@ -109,10 +101,8 @@ pub(super) fn execute_with_handoff(
     let object = &*object;
     let operation = capability.operation;
     if matches!(actor, PrismActor::Owner)
-        && (matches!(
-            operation,
-            Summon | BlackboardWrite | BlackboardPatch | Promote
-        ) || object.contains_key("callerAgentId")
+        && (matches!(operation, Summon | BlackboardWrite | BlackboardPatch)
+            || object.contains_key("callerAgentId")
             || object.contains_key("callerSessionId")
             || object.contains_key("callerConversationId"))
     {
@@ -203,11 +193,6 @@ pub(super) fn execute_with_handoff(
         Wait => runs::wait_runs(store, object, &actor, runtime),
         RunCancel => runs::cancel_run(store, object, &actor, delegated.is_some(), runtime),
         RunApprove => runs::approve_run(store, object, &actor),
-        Prepare => sandbox::handle_sandbox_prepare(object),
-        Inspect => sandbox::inspect(&request),
-        Verify => sandbox::verify(&request),
-        Promote => sandbox::handle_sandbox_promote(store, object),
-        Discard => sandbox::handle_sandbox_discard(object),
         BlackboardRead => Ok(serde_json::to_value(
             store.room_blackboard(required_str(object, "conversationId")?)?,
         )?),
@@ -737,8 +722,7 @@ fn roster_models(agent_id: &str, catalog: Option<&Value>) -> Vec<Value> {
                 .or_else(|| entry["name"].as_str())
                 .or_else(|| entry["id"].as_str())
                 .filter(|id| !id.is_empty())?;
-            let mut model =
-                json!({"id":id,"tier":classify_model_tier(agent_id,id),"sandboxOptional":true});
+            let mut model = json!({"id":id,"tier":classify_model_tier(agent_id,id)});
             if let Some(efforts) = entry["reasoningEfforts"]
                 .as_array()
                 .filter(|items| !items.is_empty())
@@ -777,7 +761,6 @@ pub(super) fn handle_room_roster(object: &Map<String, Value>) -> Result<Value> {
                 "status": entry.status,
                 "configured": entry.configured,
                 "roleTier": default_tier,
-                "sandboxOptional": true,
                 "models": models,
                 "quotaSnapshot": quota.get(id),
             })
@@ -786,7 +769,7 @@ pub(super) fn handle_room_roster(object: &Map<String, Value>) -> Result<Value> {
     Ok(json!({
         "schemaVersion":"licoup.dynamic-room.roster.v1", "specialists":specialists,
         "quotaSnapshots":quota.values().collect::<Vec<_>>(),
-        "sandboxes":sandbox::list_sandboxes(optional_str(object,"conversationId")).unwrap_or_default()
+
     }))
 }
 
@@ -853,7 +836,7 @@ fn apply_turn_policy(
 fn summon_with(
     store: &ConversationStore,
     object: &Map<String, Value>,
-    send: impl FnOnce(&Value) -> Result<Value, crate::platform::runtime_adapters::RuntimeAdapterError>,
+    send: impl FnMut(&Value) -> Result<Value, crate::platform::runtime_adapters::RuntimeAdapterError>,
 ) -> Result<Value> {
     runs::summon(store, object, &PrismActor::Owner, None, None, send)
 }
@@ -982,20 +965,6 @@ fn specialist_escalation(agent: &str, response: &Value) -> Option<Value> {
     Some(json!({"kind":kind,"specialist":agent,"reason":reason,"requestedScope":scope}))
 }
 
-fn scope_escalation(agent: &str, inspection: Option<&Value>) -> Option<Value> {
-    let violations = inspection?["scopeViolations"].as_array()?;
-    if violations.is_empty() {
-        return None;
-    }
-    let paths: Vec<_> = violations
-        .iter()
-        .filter_map(Value::as_str)
-        .filter_map(|v| v.split_once(':').map(|(_, path)| path))
-        .collect();
-    Some(json!({"kind":"scope","specialist":agent,
-        "reason":"The workspace contains changes outside the permitted scope.","requestedScope":paths}))
-}
-
 pub(super) fn format_blackboard_context(
     store: &ConversationStore,
     conversation_id: &str,
@@ -1029,6 +998,18 @@ fn assemble_context_packet(
             .collect::<Vec<_>>()
             .join("\n");
         if excerpt.trim().is_empty() {
+            if event.parts.iter().any(|part| {
+                part.kind == EventPartKind::Metadata
+                    && serde_json::from_str::<Value>(&part.content).is_ok_and(|meta| {
+                        meta["kind"] == "dynamic-room.specialist-turn"
+                            && meta["posture"] == "backstage"
+                    })
+            }) {
+                packet.push_str(&format!(
+                    "--- Event {event_id} (backstage result private) ---\n"
+                ));
+                continue;
+            }
             return Err(anyhow!("conversation_event_not_found"));
         }
         packet.push_str(&format!("--- Event {event_id} ---\n{excerpt}\n"));
@@ -1565,8 +1546,8 @@ mod tests {
         assert_eq!(classify_model_tier("opencode", "flash"), "scout");
         assert_eq!(classify_model_tier("codex", "GPT-6.3-ASTRA"), "heavy");
         assert_eq!(
-            roster_models("codex", Some(&json!({"models":["astra"]})))[0]["sandboxOptional"],
-            true
+            roster_models("codex", Some(&json!({"models":["astra"]})))[0]["tier"],
+            "heavy"
         );
     }
 }

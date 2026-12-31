@@ -204,7 +204,8 @@ impl PersistentConversationRuntime {
         // Terminal settlement is one write: serialize persistence and the
         // in-memory projection so a later observer/transport closure cannot
         // race and replace the first exact native outcome.
-        let mut persistent_state = turn.state.lock().expect("turn state lock");
+        let settlement = turn.settlement.lock().unwrap_or_else(|p| p.into_inner());
+        let mut persistent_state = turn.state.lock().unwrap_or_else(|p| p.into_inner());
         if persistent_state.terminal.is_some() {
             return Ok(());
         }
@@ -220,14 +221,25 @@ impl PersistentConversationRuntime {
                 )?;
             }
         }
-        let response_ok = terminal
+        let mut response_ok = terminal
             .payload
             .get("ok")
             .and_then(Value::as_bool)
             .unwrap_or(terminal.ok);
         if let Some(layer) = persistent_state.layer.take() {
+            drop(persistent_state);
             let receipt = layer.finish(&turn.store, terminal.ok && response_ok)?;
+            persistent_state = turn.state.lock().unwrap_or_else(|p| p.into_inner());
+            if receipt["published"] == false {
+                terminal.ok = false;
+                response_ok = false;
+                terminal.payload["ok"] = json!(false);
+                terminal.payload["error"] = json!({"code":"workspace_publish_conflict"});
+            }
             if let Some(object) = terminal.payload.as_object_mut() {
+                if let Some(id) = receipt.get("opId") {
+                    object.insert("opId".into(), id.clone());
+                }
                 object.insert("isolation".into(), receipt);
             }
         }
@@ -384,6 +396,7 @@ impl PersistentConversationRuntime {
         let prism_wake = persistent_state.prism_wake;
         turn.changed.notify_all();
         drop(persistent_state);
+        drop(settlement);
         // The delegated PersistentTurn settled: deliver the single completion
         // signal to the caller membership. Turns without a durable subagent
         // claim — including every callback turn — never trigger a callback.
@@ -647,12 +660,14 @@ impl PersistentConversationRuntime {
     }
 
     pub(super) fn force_terminal(turn: &Arc<PersistentTurn>, terminal: PersistentTerminal) {
-        let mut state = turn.state.lock().expect("turn state lock");
+        let settlement = turn.settlement.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = turn.state.lock().unwrap_or_else(|p| p.into_inner());
         if state.terminal.is_none() {
             state.terminal = Some(terminal);
             let continuation_dir = state.continuation_dir.take();
             turn.changed.notify_all();
             drop(state);
+            drop(settlement);
             if let Some(inner) = turn.runtime.upgrade() {
                 inner.turns_changed.notify_all();
                 Self { inner }.start_next_boundary_turn(

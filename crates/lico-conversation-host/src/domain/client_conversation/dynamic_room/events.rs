@@ -132,6 +132,15 @@ pub struct PrismProgressEvent {
     pub decision: Option<Value>,
 }
 
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveSubprocess {
+    pub pid: u32,
+    pub name: String,
+    pub cpu_percent: f64,
+    pub elapsed_secs: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct LivePrismRun {
     pub run_id: String,
@@ -149,6 +158,7 @@ pub struct LivePrismRun {
     pub native_turn_id: Option<String>,
     pub pre_watermark_session: Option<String>,
     pub pre_run_watermark: u64,
+    pub active_subprocess: Option<ActiveSubprocess>,
     pub partial_output: String,
     pub latest_commentary: String,
     pub commentary_log: VecDeque<String>,
@@ -176,6 +186,7 @@ pub struct LiveRunSnapshot {
     pub native_turn_id: Option<String>,
     pub pre_watermark_session: Option<String>,
     pub pre_run_watermark: u64,
+    pub active_subprocess: Option<ActiveSubprocess>,
     pub partial_output: String,
     pub latest_commentary: String,
     pub commentary_log: Vec<String>,
@@ -201,6 +212,7 @@ impl From<&LivePrismRun> for LiveRunSnapshot {
             native_turn_id: run.native_turn_id.clone(),
             pre_watermark_session: run.pre_watermark_session.clone(),
             pre_run_watermark: run.pre_run_watermark,
+            active_subprocess: run.active_subprocess.clone(),
             partial_output: run.partial_output.clone(),
             latest_commentary: run.latest_commentary.clone(),
             commentary_log: run.commentary_log.iter().cloned().collect(),
@@ -294,6 +306,7 @@ impl HubState {
                 native_turn_id: None,
                 pre_watermark_session: None,
                 pre_run_watermark: 0,
+                active_subprocess: None,
                 partial_output: String::new(),
                 latest_commentary: String::new(),
                 commentary_log: VecDeque::new(),
@@ -715,6 +728,27 @@ impl PrismEventHub {
             )
         } else {
             (false, None, None, None)
+        }
+    }
+
+    pub fn subprocess(&self, id: &str, process: Option<ActiveSubprocess>) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(run) = guard.runs.get_mut(id) {
+            if process.is_some() {
+                run.last_activity_at_ms = now_ms();
+            }
+            run.active_subprocess = process;
+        }
+    }
+
+    pub fn reroute(&self, id: &str, agent: &str, model: Option<&str>) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(run) = guard.runs.get_mut(id) {
+            run.agent_id = agent.to_owned();
+            run.model = model.map(str::to_owned);
+            run.native_session_id = None;
+            run.native_turn_id = None;
+            run.partial_output.clear();
         }
     }
 

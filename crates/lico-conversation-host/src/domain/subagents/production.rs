@@ -343,18 +343,7 @@ impl ConversationHostPort for NativeConversationHost {
                 object.remove("sessionId");
             }
             object.remove("workingDirectory");
-            if let Some(sandbox) = object.get_mut("sandbox").and_then(Value::as_object_mut) {
-                sandbox.remove("workingDirectory");
-            }
             if operation == RoomOperation::Roster {
-                if scope.is_none() {
-                    object.insert("sandboxes".into(), json!([]));
-                }
-                if let Some(items) = object.get_mut("sandboxes").and_then(Value::as_array_mut) {
-                    for item in items.iter_mut().filter_map(Value::as_object_mut) {
-                        item.remove("workingDirectory");
-                    }
-                }
                 if let Some(items) = object
                     .get_mut("quotaSnapshots")
                     .and_then(Value::as_array_mut)
@@ -966,11 +955,6 @@ mod tests {
         );
         for operation in [
             Roster,
-            Prepare,
-            Inspect,
-            Verify,
-            Promote,
-            Discard,
             BlackboardRead,
             BlackboardWrite,
             RunCancel,

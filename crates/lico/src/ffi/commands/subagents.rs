@@ -670,20 +670,21 @@ mod tests {
     }
 
     #[test]
-    fn mcp_inspect_does_not_admit_the_local_verification_alias() {
-        for args in [
-            json!({"sandboxId":"box:one","verifyArgs":["check"]}),
-            json!({"sandboxId":"box:one","verifyCommand":"check"}),
+    fn scheduling_fields_are_validated_on_summon() {
+        for (spec, valid) in [
+            (json!(["cargo", "check"]), true),
+            (json!([]), false),
+            (json!(true), true),
+            (json!(1), false),
         ] {
-            assert!(
-                decode("lico_prism_sandbox_inspect", args.clone())
-                    .command()
-                    .is_none()
-            );
-            assert!(
-                decode("lico_prism_sandbox_verify", args)
-                    .command()
-                    .is_some()
+            assert_eq!(
+                decode(
+                    "lico_prism_summon",
+                    json!({"agent":"codex","prompt":"check","verify":spec})
+                )
+                .command()
+                .is_some(),
+                valid
             );
         }
     }
@@ -905,9 +906,6 @@ mod tests {
             "lico_prism_summon" => return json!({"agent":"codex", "prompt":"review"}),
             "lico_prism_run_approve" => {
                 return json!({"conversationId":"fixture","runId":"fixture","approvalId":"fixture","decision":"deny","reason":"fixture"});
-            }
-            "lico_prism_sandbox_verify" => {
-                return json!({"sandboxId":"fixture","verifyArgs":["check"]});
             }
             "lico_prism_blackboard_patch" => {
                 return json!({"conversationId":"fixture","key":"fixture","content":"note"});

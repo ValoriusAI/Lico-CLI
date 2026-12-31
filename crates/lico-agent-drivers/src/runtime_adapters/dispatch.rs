@@ -373,9 +373,21 @@ fn guarded<T>(
             .unwrap_or(workspace);
         let cache = params["cargoTargetDir"].as_str().map(PathBuf::from);
         if !workspace.starts_with(root)
-            || cache
-                .as_ref()
-                .is_some_and(|dir| !dir.starts_with(home.join("client-state/orditela/build-cache")))
+            || cache.as_ref().is_some_and(|dir| {
+                let Some(slot) = root.parent() else {
+                    return true;
+                };
+                !slot.starts_with(home.join("client-state/orditela/slots"))
+                    || !matches!(
+                        slot.file_name().and_then(|n| n.to_str()),
+                        Some("slot-0" | "slot-1")
+                    )
+                    || root != slot.join("workspace")
+                    || dir != &slot.join("build-cache/target")
+                    || slot
+                        .components()
+                        .any(|part| matches!(part, std::path::Component::ParentDir))
+            })
         {
             return Err(RuntimeAdapterError::ConversationDispatchFailed);
         }

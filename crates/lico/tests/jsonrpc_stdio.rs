@@ -216,7 +216,6 @@ fn offline_quota_catalog_and_scan_complete_on_fresh_home_and_clean_eof() {
 
 mod dynamic_room {
     use super::*;
-    use std::path::Path;
 
     fn rpc(session: &mut Session, params: Value) -> Value {
         let action = params["action"].clone();
@@ -266,6 +265,107 @@ mod dynamic_room {
             "conversationId":"lico-group-default","key":"bootstrap","content":"reserved"}),
         );
         room(session)
+    }
+
+    #[test]
+    fn workspace_undo_preserves_later_edits_through_cli_and_stdio() -> anyhow::Result<()> {
+        use lico_conversation_host::domain::client_conversation::{
+            ConversationService, PrismJob, PrismRuntime,
+        };
+        use lico_conversation_host::platform::runtime_adapters::RuntimeAdapterError;
+        struct Editor;
+        impl PrismRuntime for Editor {
+            fn submit(&self, job: PrismJob) -> anyhow::Result<()> {
+                job();
+                Ok(())
+            }
+            fn kick(&self, _: &str, _: &str) {}
+            fn send(&self, p: &Value) -> Result<Value, RuntimeAdapterError> {
+                let root = PathBuf::from(p["cwd"].as_str().unwrap());
+                let file = if p["text"].as_str().unwrap().ends_with("edit X") {
+                    "X"
+                } else {
+                    "Y"
+                };
+                fs::write(root.join(file), "changed").unwrap();
+                Ok(json!({"ok":true,"output":"done"}))
+            }
+        }
+        let home = Home::new();
+        let repo = home.0.join("project");
+        private_dir(repo.join(".git/objects"))?;
+        for file in ["X", "Y"] {
+            fs::write(repo.join(file), "initial")?;
+        }
+        let service = ConversationService::open(&home.0.join("selected"))?
+            .with_prism_runtime(std::sync::Arc::new(Editor));
+        service.execute(json!({"action":"conversation.room.blackboard.patch","conversationId":"lico-group-default","key":"bootstrap","content":"reserved"}))?;
+        let room=service.execute(json!({"action":"conversation.create","title":"Undo",
+            "owner":{"id":"human:local","kind":"human","displayName":"Owner"},
+            "members":[{"principal":{"id":"agent:codex","kind":"agent","agentId":"codex","displayName":"Codex"}}]}))?;
+        service.store().runtime_binding_with_private_location(
+            lico_conversation::RuntimeBinding {
+                id: "binding".into(),
+                conversation_id: room["id"].as_str().unwrap().into(),
+                membership_id: member(&room, "agent").as_str().unwrap().into(),
+                lane: "native".into(),
+                availability: "available".into(),
+                safe_reason: None,
+            },
+            None,
+            None,
+            repo.to_str(),
+        )?;
+        let stdio = |params: &Value| -> anyhow::Result<Value> {
+            use lico_conversation_host::stdio_rpc::{
+                PersistentConversationRuntime, serve_stdio_rpc_with_persistent_conversation,
+            };
+            let frame = json!({"jsonrpc":"2.0","id":1,"method":"client.conversation.execute","params":params});
+            let output = serve_stdio_rpc_with_persistent_conversation(
+                std::io::Cursor::new(format!("{frame}\n")),
+                Vec::new(),
+                |_, _| anyhow::bail!("unexpected CLI fallback"),
+                PersistentConversationRuntime::new(service.store().clone()),
+                service.clone(),
+            )?;
+            let response: Value = serde_json::from_slice(&output)?;
+            Ok(response["result"].clone())
+        };
+        let edit = |prompt: &str| {
+            service.execute(
+                json!({"action":"conversation.room.summon","conversationId":room["id"],
+            "agentId":"codex","prompt":prompt,"workingDirectory":repo}),
+            )
+        };
+        let a = edit("edit X")?;
+        let b = edit("edit Y")?;
+        assert!(a["opId"].is_string() && b["opId"].is_string(), "{a} {b}");
+        assert_eq!(fs::read_to_string(repo.join("X"))?, "changed");
+        let mut req = json!({"action":"conversation.workspace.undo","conversationId":room["id"],"opId":a["opId"],"workingDirectory":repo});
+        let response = stdio(&req)?;
+        assert_eq!(response["result"]["undone"], true, "{response}");
+        assert_eq!(fs::read_to_string(repo.join("X"))?, "initial");
+        assert_eq!(fs::read_to_string(repo.join("Y"))?, "changed");
+        fs::write(repo.join("Y"), "diverged")?;
+        let mut conflict = req.clone();
+        conflict["opId"] = b["opId"].clone();
+        assert_eq!(
+            stdio(&conflict)?["error"]["code"],
+            "workspace_undo_conflict"
+        );
+        assert_eq!(fs::read_to_string(repo.join("Y"))?, "diverged");
+        fs::write(repo.join("Y"), "changed")?;
+        assert_eq!(
+            cli_reply(&home, &req)["error"]["code"],
+            "workspace_undo_conflict"
+        );
+        req["opId"] = b["opId"].clone();
+        req.as_object_mut().unwrap().remove("workingDirectory");
+        assert_eq!(cli(&home, &req)["undone"], true);
+        assert_eq!(fs::read_to_string(repo.join("Y"))?, "initial");
+        req["opId"] = json!("unknown");
+        assert_eq!(stdio(&req)?["error"]["code"], "workspace_undo_not_found");
+        Ok(())
     }
 
     fn member(room: &Value, kind: &str) -> Value {
@@ -419,9 +519,9 @@ mod dynamic_room {
         assert_eq!(
             codex["models"],
             json!([
-            {"id":"gpt-6.3-astra","tier":"heavy","sandboxOptional":true},
-            {"id":"mini","tier":"scout","sandboxOptional":true},
-            {"id":"ordinary","tier":"specialist","sandboxOptional":true}])
+            {"id":"gpt-6.3-astra","tier":"heavy"},
+            {"id":"mini","tier":"scout"},
+            {"id":"ordinary","tier":"specialist"}])
         );
         assert_eq!(codex["quotaSnapshot"]["windows"][0]["usedPercent"], 21.0);
         assert_eq!(codex["quotaSnapshot"]["status"], "stale");
@@ -557,7 +657,7 @@ mod dynamic_room {
                 }
             );
             assert_eq!(result["runId"], result["summonId"]);
-            let mut expected = json!({"kind":"dynamic-room.summon","summonId":result["summonId"],"runId":result["runId"],"membershipId":result["membershipId"],"agentId":"opencode","displayName":"OpenCode","posture":posture,"model":"flash","sourceEventIds":[source],"sandboxId":null});
+            let mut expected = json!({"kind":"dynamic-room.summon","summonId":result["summonId"],"runId":result["runId"],"membershipId":result["membershipId"],"agentId":"opencode","displayName":"OpenCode","posture":posture,"model":"flash","sourceEventIds":[source]});
             assert_eq!(metadata(events[0]), expected);
             expected.as_object_mut().unwrap().remove("sourceEventIds");
             expected["kind"] = json!("dynamic-room.specialist-turn");
@@ -565,7 +665,7 @@ mod dynamic_room {
             expected["failure"] = Value::Null;
             expected["escalation"] = Value::Null;
             expected["changedFiles"] = json!([]);
-            expected["diffStat"] = json!("");
+            expected["routeReceipt"] = json!({"requestedAgent":"opencode","resolvedAgent":"opencode","resolvedModel":"flash","pinAgent":false,"fiveHourUsedPercent":null,"hops":[]});
             assert_eq!(metadata(events[1]), expected);
             if posture == "backstage" {
                 assert!(
@@ -1224,7 +1324,7 @@ mod dynamic_room {
     }
 
     #[test]
-    fn prism_reopen_reconciles_old_manifest_and_resets_canonical_room_in_place() {
+    fn prism_reopen_resets_canonical_room_in_place() {
         let home = Home::new();
         let mut session = Session::new(&home);
         let created = execute(
@@ -1253,17 +1353,6 @@ mod dynamic_room {
             patched["sections"],
             json!([{"key":"plan","content":"kept","revision":2}])
         );
-        let folder = home
-            .0
-            .join("selected/sandboxes")
-            .join(uuid::Uuid::new_v4().simple().to_string());
-        private_dir(&folder).unwrap();
-        let path = folder.join("manifest.json");
-        private_write(
-            &path,
-            json!({"conversationId":source,"extra":42}).to_string(),
-        )
-        .unwrap();
         drop(session);
         assert!(
             home.command()
@@ -1278,10 +1367,6 @@ mod dynamic_room {
         assert_eq!(active[0]["title"], "Prism");
         let id = &active[0]["id"];
         assert_eq!(id, "lico-group-default");
-        assert_eq!(
-            serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap(),
-            json!({"conversationId":id,"extra":42})
-        );
         let read = json!({"action":"conversation.room.blackboard.read","conversationId":id});
         let adopted = execute(&mut session, read.clone());
         assert_eq!(adopted["content"], "shared");
@@ -1403,10 +1488,10 @@ mod dynamic_room {
         let list = client.next();
         let entries = list["result"]["tools"].as_array().unwrap();
         let tools = catalog["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 12);
         assert_eq!(
             tools.iter().filter(|tool| tool["effect"] == false).count(),
-            8
+            7
         );
         assert_eq!(
             tools[0]["inputSchema"]["properties"]["refreshModels"]["type"],
@@ -1455,10 +1540,15 @@ mod dynamic_room {
             )
         );
         assert_eq!(entries.last().unwrap()["name"], "lico_say");
-        let inspect_fields = &tools[4]["inputSchema"]["properties"];
-        for key in ["verifyCommand", "verifyArgs"] {
-            assert!(inspect_fields.get(key).is_none());
-            assert!(tools[5]["inputSchema"]["properties"][key].is_object());
+        for key in [
+            "groupId",
+            "dependsOn",
+            "onScopeConflict",
+            "pinAgent",
+            "verify",
+            "review",
+        ] {
+            assert!(schema["properties"][key].is_object());
         }
         for ((tool, entry), expected) in tools
             .iter()
@@ -1467,10 +1557,6 @@ mod dynamic_room {
                     .as_str()
                     .unwrap()
                     .starts_with("lico_prism_blackboard_")
-                    && !tool["name"]
-                        .as_str()
-                        .unwrap()
-                        .starts_with("lico_prism_sandbox_")
                     && !tool["name"]
                         .as_str()
                         .unwrap()
@@ -1497,7 +1583,6 @@ mod dynamic_room {
                     "roster"
                         | "blackboard_read"
                         | "run_status"
-                        | "sandbox_inspect"
                         | "context_search"
                         | "context_slice"
                         | "runs_list"
@@ -1562,168 +1647,30 @@ mod dynamic_room {
         );
     }
 
-    fn git(repo: &Path, args: &[&str]) -> Vec<u8> {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?} failed");
-        out.stdout
-    }
-
     #[test]
-    fn dirty_snapshot_scope_verification_binary_promotion_and_discard() {
+    fn group_barrier_and_dependency_receipts_cross_both_transports() {
         let home = Home::new();
-        let repo = home.0.join("repo");
-        private_dir(repo.join("src")).unwrap();
-        git(&repo, &["init"]);
-        private_write(repo.join(".gitignore"), "ignored\n").unwrap();
-        private_write(repo.join("src/file"), "initial\n").unwrap();
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "--no-gpg-sign", "-m", "Initial fixture"]);
-        private_write(repo.join("src/file"), "staged\n").unwrap();
-        git(&repo, &["add", "src/file"]);
-        private_write(repo.join("src/file"), "dirty\n").unwrap();
-        private_write(repo.join("src/untracked"), "local\n").unwrap();
-        private_write(repo.join("ignored"), "ignored\n").unwrap();
-        let index = git(&repo, &["diff", "--cached"]);
         let mut session = Session::new(&home);
         let created = room_for_cli_reopen(&mut session);
+        designate(&mut session, &created);
         let id = &created["id"];
-        let prepared = execute(
+        let mut args = json!({"action":"conversation.room.summon","conversationId":id,"agent":"opencode","mode":"async","prompt":"build","dryRun":true,"groupId":"build","verify":"auto","review":false,"pinAgent":true});
+        let first = execute(&mut session, args.clone());
+        args["dependsOn"] = json!([first["runId"]]);
+        args["prompt"] = json!("inspect");
+        let last = execute(&mut session, args);
+        let waited = execute(
             &mut session,
-            json!({"action":"conversation.room.sandbox.prepare","sourceDirectory":repo,"allowedPaths":["src"],"conversationId":id,"specialist":"codex"}),
+            json!({"action":"conversation.room.wait","conversationId":id,"groupId":"build","runIds":[last["runId"]],"timeoutMs":10000}),
         );
-        let sid = &prepared["sandboxId"];
-        let inventory = execute(
-            &mut session,
-            json!({"action":"conversation.room.roster","conversationId":id}),
+        assert_eq!(waited["wakeReason"], "settled", "{waited}");
+        assert_eq!(waited["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(waited["runs"][0]["state"], "completed", "{waited}");
+        let list = cli(
+            &home,
+            &json!({"action":"conversation.room.runs.list","conversationId":id,"groupId":"build"}),
         );
-        assert_eq!(inventory["sandboxes"][0]["sandboxId"], *sid);
-        let tree = Path::new(prepared["workingDirectory"].as_str().unwrap());
-        assert!(tree.starts_with(home.0.canonicalize().unwrap().join("selected/sandboxes")));
-        assert_eq!(fs::read(tree.join("src/file")).unwrap(), b"dirty\n");
-        assert_eq!(fs::read(tree.join("src/untracked")).unwrap(), b"local\n");
-        assert!(!tree.join("ignored").exists());
-        let promote = json!({"action":"conversation.room.sandbox.promote","sandboxId":sid});
-        let inspect = json!({"action":"conversation.room.sandbox.inspect","sandboxId":sid});
-        assert_eq!(
-            rpc(&mut session, promote.clone())["error"]["code"],
-            "sandbox_empty_diff"
-        );
-        private_write(tree.join("outside"), "no").unwrap();
-        let bad = execute(&mut session, inspect.clone());
-        assert_eq!(bad["scopeViolations"], json!(["out_of_scope:outside"]));
-        let blocked = execute(
-            &mut session,
-            json!({"action":"conversation.room.summon","conversationId":id,"sandboxId":sid,"agentId":"codex","prompt":"Check scope","dryRun":true}),
-        );
-        assert_eq!(blocked["ok"], false);
-        assert_eq!(blocked["escalation"]["kind"], "scope");
-        assert_eq!(blocked["escalation"]["specialist"], "codex");
-        assert_eq!(blocked["escalation"]["requestedScope"], json!(["outside"]));
-        let page = execute(
-            &mut session,
-            json!({"action":"conversation.events.page","conversationId":id,"latest":true}),
-        );
-        assert_eq!(
-            metadata(page["events"].as_array().unwrap().last().unwrap())["escalation"],
-            blocked["escalation"]
-        );
-        assert_eq!(
-            rpc(&mut session, promote.clone())["error"]["code"],
-            "sandbox_scope_violation"
-        );
-        fs::remove_file(tree.join("outside")).unwrap();
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&repo, tree.join("src/link")).unwrap();
-            assert_eq!(
-                rpc(&mut session, promote.clone())["error"]["code"],
-                "sandbox_scope_violation"
-            );
-            fs::remove_file(tree.join("src/link")).unwrap();
-        }
-        private_write(tree.join("src/file"), "updated\n").unwrap();
-        private_write(tree.join("src/new"), [0, 255, 1, 99]).unwrap();
-        let mut verify = inspect.clone();
-        verify["verifyArgs"] = json!(["git", "rev-parse", "--verify", "refs/heads/missing"]);
-        assert_eq!(
-            execute(&mut session, verify.clone())["verification"]["ok"],
-            false
-        );
-        assert_eq!(
-            rpc(&mut session, promote.clone())["error"]["code"],
-            "sandbox_verification_failed"
-        );
-        verify["verifyCommand"] = json!("git");
-        verify["verifyArgs"] = json!(["rev-parse", "HEAD"]);
-        let legacy = cli(&home, &verify);
-        assert_eq!(legacy["verification"]["ok"], true);
-        verify["action"] = json!("conversation.room.sandbox.verify");
-        let good = execute(&mut session, verify);
-        assert_eq!(good["verification"]["exitCode"], 0);
-        assert_eq!(
-            good["verification"]["output"].as_str().unwrap().trim(),
-            prepared["baselineCommit"]
-        );
-        assert_eq!(good["promotable"], true);
-        assert_eq!(good["changedFiles"], json!(["src/file", "src/new"]));
-        private_write(tree.join("src/new"), [0, 255, 1, 100]).unwrap();
-        assert_eq!(
-            rpc(&mut session, promote.clone())["error"]["code"],
-            "sandbox_verification_failed"
-        );
-        private_write(tree.join("src/new"), [0, 255, 1, 99]).unwrap();
-        let turn = execute(
-            &mut session,
-            json!({"action":"conversation.room.summon","conversationId":id,"agentId":"codex","model":"astra","posture":"workcard","prompt":"Verify","dryRun":true,"sandboxId":sid}),
-        );
-        let page = execute(
-            &mut session,
-            json!({"action":"conversation.events.page","conversationId":id,"latest":true}),
-        );
-        let last = metadata(page["events"].as_array().unwrap().last().unwrap());
-        assert_eq!(last["summonId"], turn["summonId"]);
-        assert_eq!(last["changedFiles"], good["changedFiles"]);
-        assert_eq!(last["diffStat"], good["diffStat"]);
-        assert_eq!(fs::read(repo.join("src/file")).unwrap(), b"dirty\n");
-        private_write(repo.join("src/file"), "conflict\n").unwrap();
-        assert_eq!(
-            rpc(&mut session, promote.clone())["error"]["code"],
-            "sandbox_git_failed"
-        );
-        assert!(!repo.join("src/new").exists());
-        private_write(repo.join("src/file"), "dirty\n").unwrap();
-        assert_eq!(
-            execute(&mut session, promote.clone())["promotedFiles"],
-            good["changedFiles"]
-        );
-        assert_eq!(
-            rpc(&mut session, promote)["error"]["code"],
-            "sandbox_already_promoted"
-        );
-        assert_eq!(fs::read(repo.join("src/new")).unwrap(), [0, 255, 1, 99]);
-        assert_eq!(fs::read(repo.join("src/file")).unwrap(), b"updated\n");
-        assert_eq!(git(&repo, &["diff", "--cached"]), index);
-        let page = execute(
-            &mut session,
-            json!({"action":"conversation.events.page","conversationId":id,"latest":true}),
-        );
-        let last = page["events"].as_array().unwrap().last().unwrap();
-        assert_eq!(last["kind"], "availability");
-        assert_eq!(
-            metadata(last),
-            json!({"kind":"dynamic-room.sandbox.promoted","sandboxId":sid,"specialist":"codex","promotedFiles":good["changedFiles"]})
-        );
-        assert!(last["parts"][1]["content"].as_str().unwrap().is_ascii());
-        execute(
-            &mut session,
-            json!({"action":"conversation.room.sandbox.discard","sandboxId":sid}),
-        );
-        assert!(!tree.exists());
+        assert_eq!(list["runs"].as_array().unwrap().len(), 2);
     }
 }
 

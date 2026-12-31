@@ -24,13 +24,12 @@ struct Confinement {
 }
 impl Workspace {
     fn confinement(&self) -> Result<Confinement, GuardError> {
-        let refused = |_| GuardError::Rejected("workspace_confinement_unavailable".into());
         let domain = match self {
             Self::ReadOnly => Domain::read_only(),
             Self::Writable { root, cache } => {
-                let domain = Domain::writable(root, Default::default()).map_err(refused)?;
+                let domain = Domain::writable(root, Default::default())?;
                 match cache {
-                    Some(dir) => domain.with_extra_writable_root(dir).map_err(refused)?,
+                    Some(dir) => domain.with_extra_writable_root(dir)?,
                     None => domain,
                 }
             }
@@ -41,8 +40,8 @@ impl Workspace {
             scrub_env: false,
             ..Isolation::strict()
         };
-        let adapter = orditela_sandbox::platform().map_err(refused)?;
-        adapter.enforces(spec, &domain).map_err(refused)?;
+        let adapter = orditela_sandbox::platform()?;
+        adapter.enforces(spec, &domain)?;
         Ok(Confinement {
             adapter: Box::new(adapter),
             domain,
@@ -73,6 +72,8 @@ pub enum GuardError {
     Config(#[from] serde_json::Error),
     #[error("defense runner unavailable")]
     Runner(#[from] RunnerError),
+    #[error("workspace_confinement_unavailable")]
+    Confinement(#[from] orditela_sandbox::Refusal),
     #[error("defense registry unavailable")]
     Registry,
     #[error("{0}")]
@@ -89,7 +90,10 @@ struct Settings {
 fn local_policy(home: &Path) -> Result<CommandDefensePolicy, GuardError> {
     match fs::read(home.join("config.json")) {
         Ok(bytes) => Ok(serde_json::from_slice::<Settings>(&bytes)?.command_defense_policy),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(CommandDefensePolicy::default()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(CommandDefensePolicy {
+            require_trash_for_deletes: false,
+            ..Default::default()
+        }),
         Err(e) => Err(e.into()),
     }
 }
@@ -204,6 +208,13 @@ pub fn with_workspace<T>(
             CommandDefensePolicy::default()
         }
     };
+    let access = match (profile, access) {
+        (Profile::InboundCloud, None) => Some(Workspace::Writable {
+            root: workspace.to_owned(),
+            cache: None,
+        }),
+        (_, access) => access,
+    };
     let exe = std::env::current_exe()?;
     let mut guards = GUARDS.lock().map_err(|_| GuardError::Registry)?;
     guards.retain(|weak| weak.strong_count() != 0);
@@ -213,6 +224,7 @@ pub fn with_workspace<T>(
             && g.profile == profile
             && g.runner.defense_policy() == &policy
     });
+    drop(guards);
     let guard = if let Some(guard) = existing {
         guard
     } else {
@@ -223,8 +235,12 @@ pub fn with_workspace<T>(
         runner.set_defense_policy(policy);
         let encoded = serde_json::to_string(runner.defense_policy())?;
         let shims = runner.install_path_shims(&exe, "defense-shim")?;
+        let confinement = match profile {
+            Profile::LocalInteractive => None,
+            Profile::InboundCloud => access.as_ref().map(Workspace::confinement).transpose()?,
+        };
         let guard = Arc::new(Guard {
-            confinement: access.as_ref().map(Workspace::confinement).transpose()?,
+            confinement,
             workspace: access,
             home: home.to_owned(),
             profile,
@@ -233,18 +249,12 @@ pub fn with_workspace<T>(
             shims,
             _private: private,
         });
-        guards.push(Arc::downgrade(&guard));
+        GUARDS
+            .lock()
+            .map_err(|_| GuardError::Registry)?
+            .push(Arc::downgrade(&guard));
         guard
     };
-    if !matches!(
-        guard.workspace,
-        Some(Workspace::ReadOnly | Workspace::Writable { cache: Some(_), .. })
-    ) {
-        guard
-            .runner
-            .mount_workspace_defense_hooks(workspace, &exe)?;
-    }
-    drop(guards);
     Ok(launch_context::with_guard(guard, dispatch))
 }
 
@@ -302,12 +312,51 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(unix)]
+    #[test]
+    fn local_runs_native_with_inherited_environment_and_protected_path() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let local_output = with_workspace(
+            Profile::LocalInteractive,
+            home.path(),
+            repo.path(),
+            "inspect",
+            Some(Workspace::ReadOnly),
+            || {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.current_dir(repo.path())
+                    .args(["-c", "printenv HOME > local_probe && cat local_probe"]);
+                launch_context::current_guard().unwrap().configure(&mut cmd);
+                assert_eq!(cmd.get_program(), "/bin/sh");
+                let path = cmd
+                    .get_envs()
+                    .find(|(k, _)| *k == "PATH")
+                    .unwrap()
+                    .1
+                    .unwrap();
+                assert_eq!(
+                    std::env::split_paths(path).next().unwrap(),
+                    launch_context::current_guard().unwrap().identity()
+                );
+                cmd.output().unwrap()
+            },
+        )
+        .unwrap();
+        assert!(local_output.status.success(), "{:?}", local_output.stderr);
+        assert_eq!(
+            String::from_utf8(local_output.stdout).unwrap().trim(),
+            std::env::var("HOME").unwrap()
+        );
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
-    fn seatbelt_denies_read_only_writes_and_keeps_overlay_cache_writable() {
+    fn seatbelt_denies_read_only_writes_on_inbound_cloud() {
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
+
         for writable in [false, true] {
             let access = if writable {
                 Workspace::Writable {
@@ -318,7 +367,7 @@ mod tests {
                 Workspace::ReadOnly
             };
             let output = with_workspace(
-                Profile::LocalInteractive,
+                Profile::InboundCloud,
                 home.path(),
                 repo.path(),
                 "inspect",

@@ -51,6 +51,7 @@ impl PersistentConversationRuntime {
             &turn.scope.conversation_id,
             &turn.scope.membership_id,
             &turn.agent_id,
+            &rotation::write_scope(params.get("scope")),
             &mut params,
         ) {
             if plan.rotates() {
@@ -197,6 +198,7 @@ impl PersistentConversationRuntime {
             agent_id: agent_id.to_owned(),
             session_id: Mutex::new(session_id.to_owned()),
             turn_id: Mutex::new(String::new()),
+            settlement: Mutex::new(()),
             state: Mutex::new(PersistentTurnState::default()),
             cancel_requested: AtomicBool::new(false),
             last_activity_unix_ms: AtomicI64::new(now_ms),

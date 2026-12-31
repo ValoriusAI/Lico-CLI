@@ -4,6 +4,7 @@ use crate::domain::client_conversation::ConversationService;
 pub(super) fn requires_worker(params: &Value) -> bool {
     params["action"].as_str().is_some_and(|action| {
         action == "room.say"
+            || action == "conversation.workspace.undo"
             || action == "conversation.dispatch.after-post"
             || action == "conversation.room.mcp"
             || action.starts_with("conversation.room.orditela.")
@@ -51,7 +52,10 @@ pub(super) fn execute<W: Write + 'static>(
             .get("action")
             .and_then(Value::as_str)
             .is_some_and(|action| {
-                action.starts_with("conversation.subagent.")
+                matches!(
+                    action,
+                    "conversation.workspace.undo" | "conversation.governance.override"
+                ) || action.starts_with("conversation.subagent.")
                     || action.starts_with("conversation.room.")
             });
     let is_orditela_room = params
@@ -164,7 +168,6 @@ fn subagent_host_error_code(error: &anyhow::Error) -> &'static str {
         "subagent_depth_exceeded" => "subagent_depth_exceeded",
         "subagent_dispatch_not_found" => "subagent_dispatch_not_found",
         "subagent_dispatch_transition_invalid" => "subagent_dispatch_transition_invalid",
-        "git_command_failed" | "git_apply_failed" | "git_execution_failed" => "sandbox_git_failed",
         "invalid_request" => "invalid_request",
         code => {
             lico_application::room::error_code(code).unwrap_or("conversation_state_unavailable")
@@ -182,9 +185,7 @@ mod tests {
         assert!(requires_worker(
             &json!({"action":"conversation.room.summon"})
         ));
-        assert!(requires_worker(
-            &json!({"action":"conversation.room.sandbox.inspect"})
-        ));
+        assert!(requires_worker(&json!({"action":"conversation.room.wait"})));
         assert!(!requires_worker(&json!({
             "action": "conversation.message.post",
             "mentionedMembershipIds": ["membership:agent"]
@@ -214,10 +215,9 @@ mod tests {
             subagent_host_error_code(&anyhow::anyhow!("database path unavailable")),
             "conversation_state_unavailable"
         );
-        // Git stderr after the colon never reaches the caller.
         assert_eq!(
-            subagent_host_error_code(&anyhow::anyhow!("git_apply_failed:/private/path")),
-            "sandbox_git_failed"
+            subagent_host_error_code(&anyhow::anyhow!("prism_dependency_failed: private")),
+            "prism_dependency_failed"
         );
     }
 }

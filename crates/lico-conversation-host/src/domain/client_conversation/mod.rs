@@ -8,7 +8,9 @@ mod dynamic_room;
 pub(crate) use dynamic_room::layers::{self, sweep as sweep_prism_layers};
 pub mod orditela_blind_room;
 pub use dynamic_room::diagnostic_summary;
-pub use dynamic_room::events::{LiveRunSnapshot, PrismEventHub, PrismProgressEvent};
+pub use dynamic_room::events::{
+    ActiveSubprocess, LiveRunSnapshot, PrismEventHub, PrismProgressEvent,
+};
 pub use dynamic_room::runs::{PrismJob, PrismRuntime};
 mod profile_snapshot;
 pub(crate) mod projection_delta;

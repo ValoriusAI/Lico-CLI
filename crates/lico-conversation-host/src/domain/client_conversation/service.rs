@@ -185,7 +185,6 @@ impl ConversationService {
     pub fn open(portable_root: &Path) -> Result<Self> {
         let store = ConversationStore::open(portable_root)?;
         store.ensure_default_local_group()?;
-        super::dynamic_room::reconcile_sandboxes(portable_root, &store);
         let continuity = ContinuityHost::attach(store.clone())?;
         Ok(Self {
             store,
@@ -770,6 +769,30 @@ impl ConversationService {
                     "remainingSuspendedDecisions": remaining,
                 }))
             }
+            "conversation.workspace.undo" => {
+                let cwd = object
+                    .get("workingDirectory")
+                    .map(|_| required_string(object, "workingDirectory"))
+                    .transpose()?;
+                super::layers::undo(
+                    &self.store,
+                    required_string(object, "conversationId")?,
+                    required_string(object, "opId")?,
+                    cwd,
+                )
+            }
+            "conversation.governance.override" => {
+                let rule = required_string(object, "ruleId")?;
+                let scope = object
+                    .get("ruleScope")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                self.store
+                    .governance()?
+                    .record_human_override(scope, rule)
+                    .map_err(|e| anyhow::Error::new(e).context("aor_override_failed"))?;
+                Ok(json!({"ruleId":rule,"overridden":true}))
+            }
             "decision.resolve" => {
                 let conversation_id = required_string(object, "conversationId")?;
                 let author = object.get("authorMembershipId").and_then(Value::as_str);
@@ -779,6 +802,13 @@ impl ConversationService {
                 let (event, task) =
                     self.store
                         .resolve_decision(conversation_id, author, task_id, choice, note)?;
+                super::dynamic_room::runs::resolve_review(
+                    &self.store,
+                    conversation_id,
+                    task_id,
+                    choice,
+                    self.host.prism.as_ref(),
+                )?;
                 let remaining = self.store.suspended_decision_count(conversation_id)?;
                 if let Some(hub) = self.host.prism.as_ref().and_then(|rt| rt.event_hub()) {
                     hub.notify_durable_event(conversation_id);
@@ -2588,6 +2618,8 @@ fn ensure_allowed_fields(action: &str, object: &serde_json::Map<String, Value>) 
         "timeout.policy.set" => &["action", "policy"],
         "conversation.list" => &["action", "includeArchived"],
         "decision.request" => &["action", "conversationId", "authorMembershipId", "request"],
+        "conversation.workspace.undo" => &["action", "conversationId", "opId", "workingDirectory"],
+        "conversation.governance.override" => &["action", "ruleId", "ruleScope"],
         "decision.resolve" => &[
             "action",
             "conversationId",

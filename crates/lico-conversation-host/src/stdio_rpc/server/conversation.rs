@@ -78,6 +78,7 @@ pub(super) struct PersistentTurn {
     agent_id: String,
     session_id: Mutex<String>,
     turn_id: Mutex<String>,
+    settlement: Mutex<()>,
     state: Mutex<PersistentTurnState>,
     cancel_requested: AtomicBool,
     /// Epoch ms of the most recent streaming chunk, tool event, raw frame, or

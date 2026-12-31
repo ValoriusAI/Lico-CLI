@@ -166,7 +166,11 @@ pub fn request_for_command(command: &AdmittedCommand) -> Result<Option<(Value, H
         .option_json("stdin-json")
         .ok_or_else(|| anyhow!("invalid_params"))?;
     if command.path() == ["conversation", "execute"]
-        && super::client_conversation::requires_existing_host(params)
+        && (super::client_conversation::requires_existing_host(params)
+            || matches!(
+                params["action"].as_str(),
+                Some("conversation.workspace.undo" | "conversation.governance.override")
+            ))
     {
         return Ok(None);
     }
@@ -278,7 +282,10 @@ mod tests {
         for governed in [
             r#"{"action":"conversation.room.mcp"}"#,
             r#"{"action":"conversation.room.summon","mode":"async"}"#,
-            r#"{"action":"conversation.room.summon","verifyProfile":"check"}"#,
+            r#"{"action":"conversation.room.summon","verify":"check"}"#,
+            r#"{"action":"conversation.room.summon","review":false}"#,
+            r#"{"action":"conversation.room.summon","dependsOn":[]}"#,
+            r#"{"action":"conversation.room.summon","groupId":"wave"}"#,
         ] {
             assert!(request_for_command(&command(governed)).unwrap().is_none());
         }

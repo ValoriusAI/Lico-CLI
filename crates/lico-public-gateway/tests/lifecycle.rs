@@ -241,15 +241,15 @@ fn gateway_registers_and_routes_the_complete_room_catalog() {
     );
     assert_eq!(called["result"]["structuredContent"]["bound"], true);
     for arguments in [
-        json!({"sandboxId":"box:1","verifyArgs":["check"]}),
-        json!({"sandboxId":"box:1","verifyCommand":"check"}),
-        json!({"sandboxId":"box:1","prismRunLineage":"forged"}),
+        json!({"runId":"box:1","verify":["check"]}),
+        json!({"runId":"box:1","review":"required"}),
+        json!({"runId":"box:1","prismRunLineage":"forged"}),
     ] {
         let rejected = exchange(
             &mut input,
             &mut output,
             json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
-                "name":"lico_prism_sandbox_inspect","arguments":arguments
+                "name":"lico_prism_run_status","arguments":arguments
             }}),
         );
         assert!(

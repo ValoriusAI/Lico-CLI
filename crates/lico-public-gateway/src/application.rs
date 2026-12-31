@@ -426,7 +426,7 @@ mod tests {
     }
 
     #[test]
-    fn untrusted_scope_and_legacy_inspection_cannot_reach_the_cli() {
+    fn untrusted_scope_and_invalid_status_fields_cannot_reach_the_cli() {
         let app = SubagentMcpApplication {
             clients: Default::default(),
             control: Default::default(),
@@ -446,8 +446,9 @@ mod tests {
             prism_run_lineage: Some("opaque:1".into()),
             authenticated: false,
         };
-        let inspect = "lico_prism_sandbox_inspect";
-        let mut arguments = Map::from_iter([("sandboxId".to_owned(), json!("box:1"))]);
+        let inspect = "lico_prism_run_status";
+        assert!(app.validate_tool_arguments("lico_prism_summon",json!({"agent":"role:primary","prompt":"edit","groupId":"g","dependsOn":["run:1"],"review":"required","verify":["cargo","test"],"onScopeConflict":"queue"}).as_object().unwrap()));
+        let mut arguments = Map::from_iter([("runId".to_owned(), json!("box:1"))]);
         assert_eq!(
             app.invoke_native(&caller, inspect, &arguments)
                 .unwrap_err()
@@ -455,9 +456,9 @@ mod tests {
             "remote_operation_not_allowed"
         );
         caller.authenticated = true;
-        arguments.insert("verifyArgs".to_owned(), json!(["check"]));
+        arguments.insert("verify".to_owned(), json!(["check"]));
         assert!(!app.validate_tool_arguments(inspect, &arguments));
-        assert!(!app.validate_tool_arguments("lico_prism_sandbox_verify", &arguments));
+        assert!(!app.validate_tool_arguments("lico_prism_wait", &arguments));
         assert_eq!(
             app.invoke_native(&caller, inspect, &arguments)
                 .unwrap_err()

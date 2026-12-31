@@ -509,9 +509,7 @@ fn subagent_outcome(command: &SubagentCommand, answer: Value) -> CommandOutcome 
         SubagentCommand::Room { .. } => {
             let mut reference = OperationReference::new(
                 command.operation(),
-                optional_text(&answer, "summonId")
-                    .or_else(|| optional_text(&answer, "sandboxId"))
-                    .unwrap_or_default(),
+                optional_text(&answer, "summonId").unwrap_or_default(),
                 if answer["ok"] == false {
                     OperationState::Failed
                 } else {

@@ -652,7 +652,20 @@ fn direct_turns_in_different_conversations_share_repository_writer_admission() {
         );
     }
     assert_eq!(std::fs::read_to_string(repo.join("change")).unwrap(), "new");
-    assert!(!work.exists());
+    assert!(work.ends_with("slot-0/workspace") && work.is_dir());
+    let receipt = |turn: &Arc<PersistentTurn>| {
+        turn.state
+            .lock()
+            .unwrap()
+            .terminal
+            .as_ref()
+            .unwrap()
+            .payload
+            .clone()
+    };
+    assert!(receipt(&second)["opId"].is_string());
+    // The in-place writer must not claim the other turn's publication.
+    assert!(receipt(&first)["opId"].is_null());
     assert!(
         second
             .store

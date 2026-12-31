@@ -1,6 +1,10 @@
 //! Endpoint-local continuity. Session history belongs to the membership, never
 //! to a portable transcript or a provider's mutable native history document.
 use super::*;
+use lico_project::{
+    ObjectiveWorkspaceIndexer, StructuralIndexConfig, StructuralIndexQuery,
+    WorkspaceStructureProvider, structural_index::within_card_budget,
+};
 use sha2::{Digest, Sha256};
 mod recall;
 pub use recall::{Recall, RecallRequest, peer_recall, recall_request};
@@ -81,7 +85,6 @@ struct Source {
 
 struct Card {
     body: String,
-    digest: String,
     sources: Vec<Source>,
 }
 
@@ -92,6 +95,51 @@ fn card(db: &Connection, room: &str, directory: &str, profile: &str) -> StoreRes
     compose_card(db, room, directory, profile, principal, name).map(Some)
 }
 
+const CARD_END: &str = "\n</lico-state-card>";
+const STRUCTURE: &str = "\n[Workspace structure]\n";
+
+fn append_structure(body: &mut String, block: &str) {
+    if let Some(base) = body.strip_suffix(CARD_END) {
+        body.insert_str(base.len(), block);
+    }
+}
+
+// Called only after releasing the SQLite snapshot. A host provider can do
+// filesystem I/O or call back into the store without holding a connection.
+fn freeze_structure(
+    body: &mut String,
+    root: Option<&Path>,
+    provider: Option<&dyn WorkspaceStructureProvider>,
+    directory: &str,
+    scope: &[String],
+) {
+    if directory.is_empty() {
+        return;
+    }
+    let default;
+    let provider = match provider {
+        Some(provider) => provider,
+        None => {
+            default =
+                ObjectiveWorkspaceIndexer::new(StructuralIndexConfig::load_from_data_root(root));
+            &default
+        }
+    };
+    let query = StructuralIndexQuery {
+        workspace_root: Path::new(directory),
+        scope,
+    };
+    if provider.is_enabled()
+        && let Some(block) = provider.render_state_card_block(&query)
+        && block.starts_with("[Workspace structure]\n")
+        && !block.contains("<lico-state-card>")
+        && !block.contains("</lico-state-card>")
+        && within_card_budget(&block, 900)
+    {
+        append_structure(body, &format!("\n{block}"));
+    }
+}
+
 /// Compute the same launch prefix as a new local dispatch without admitting
 /// an empty turn, creating a membership or modifying the store.
 pub fn standby_prefix(
@@ -99,26 +147,29 @@ pub fn standby_prefix(
     room: Option<&str>,
     directory: &str,
     profile: &str,
+    scope: &[String],
 ) -> StoreResult<Option<String>> {
     let mut db = Connection::open_with_flags(
         canonical_database_path(root),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
     let tx = db.transaction()?;
-    if let Some(id) = room {
-        return Ok(card(&tx, id, directory, profile)?.map(|c| c.body));
-    }
-    Ok(Some(
-        compose_card(
+    let current = match room {
+        Some(id) => card(&tx, id, directory, profile)?,
+        None => Some(compose_card(
             &tx,
             "",
             directory,
             profile,
             "human:local".into(),
             "human:local".into(),
-        )?
-        .body,
-    ))
+        )?),
+    };
+    drop(tx);
+    Ok(current.map(|mut card| {
+        freeze_structure(&mut card.body, Some(root), None, directory, scope);
+        card.body
+    }))
 }
 
 fn compose_card(
@@ -217,16 +268,12 @@ fn compose_card(
     body.push_str(&radar.join("\n"));
 
     let body = format!(
-        "<lico-state-card>\n{}\n</lico-state-card>",
+        "<lico-state-card>\n{}{CARD_END}",
         body.replace("<lico-state-card>", "&lt;lico-state-card&gt;")
             .replace("</lico-state-card>", "&lt;/lico-state-card&gt;")
+            .replace(STRUCTURE, "\n&#91;Workspace structure]\n")
     );
-    let digest = format!("{:x}", Sha256::digest(body.as_bytes()));
-    Ok(Card {
-        body,
-        digest,
-        sources,
-    })
+    Ok(Card { body, sources })
 }
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq)]
@@ -238,7 +285,9 @@ pub enum Rotation {
     ScopeChanged,
 }
 
+#[derive(Default)]
 pub struct SessionRequest<'a> {
+    pub scope: &'a [String],
     pub conversation: &'a str,
     pub member: &'a str,
     pub agent: &'a str,
@@ -346,8 +395,30 @@ fn brief(
 }
 
 impl ConversationStore {
+    pub fn with_structure_provider(
+        mut self,
+        provider: Arc<dyn WorkspaceStructureProvider>,
+    ) -> Self {
+        self.structure_provider = Some(provider);
+        self
+    }
+
     pub fn session_delivery(&self, req: SessionRequest<'_>) -> StoreResult<Option<Delivery>> {
-        self.with_connection(|db| read_delivery(db, req))
+        let Some(mut plan) = self.with_connection(|db| read_delivery(db, &req))? else {
+            return Ok(None);
+        };
+        // Only the native prefix is frozen. The independently computed seen
+        // value remains comparable with pre-index sessions on every turn.
+        if plan.rotation != Rotation::Resume {
+            freeze_structure(
+                &mut plan.prefix,
+                self.portable_root(),
+                self.structure_provider.as_deref(),
+                req.directory,
+                req.scope,
+            );
+        }
+        Ok(Some(plan))
     }
 
     /// Confirm a swap only after the adapter returned a distinct native id.
@@ -390,18 +461,28 @@ fn materialize(
     session: i64,
     dir: &str,
     profile: &str,
+    prefix: &str,
 ) -> StoreResult<()> {
-    if let Some(card) = card(db, room, dir, profile)? {
+    if let Some(mut card) = card(db, room, dir, profile)? {
+        // Refresh mutable agreements, preserving exactly the structure that
+        // was delivered at launch, including its absence in older sessions.
+        if let Some(inner) = prefix.strip_suffix(CARD_END)
+            && let Some(start) = inner.find(STRUCTURE)
+            && let Some(block) = inner.get(start..)
+        {
+            append_structure(&mut card.body, block);
+        }
+        let digest = format!("{:x}", Sha256::digest(card.body.as_bytes()));
         db.execute("INSERT INTO agent_state_cards(session,revision,digest,body) VALUES(?,1,?,?)
         ON CONFLICT(session) DO UPDATE SET revision=revision+1,digest=excluded.digest,body=excluded.body
-        WHERE digest<>excluded.digest",params![session,card.digest,card.body])?;
+        WHERE digest<>excluded.digest",params![session,digest,card.body])?;
     }
     Ok(())
 }
 
 fn read_delivery(
     db: &mut CountedConnection<'_>,
-    req: SessionRequest<'_>,
+    req: &SessionRequest<'_>,
 ) -> StoreResult<Option<Delivery>> {
     let tx = db.unchecked_transaction()?;
     let room = req.conversation;
@@ -563,7 +644,14 @@ fn confirm_session(
             params![event, path],
         )?;
     }
-    materialize(&tx, &plan.room, session, &plan.directory, &plan.profile)?;
+    materialize(
+        &tx,
+        &plan.room,
+        session,
+        &plan.directory,
+        &plan.profile,
+        &plan.prefix,
+    )?;
     let work = if !ready && tokens >= plan.policy.c_warm - 32_000 && tokens < plan.policy.c_warm {
         let epoch = revocation_epoch(&tx, &plan.room)?;
         let input = brief(&tx, &plan.room, &plan.member, 8192, None)?;
@@ -589,16 +677,17 @@ fn confirm_session(
 
 fn refresh_latest(db: &mut CountedConnection<'_>, room: &str) -> StoreResult<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut q=tx.prepare("SELECT id,directory,profile FROM rotation_sessions WHERE conversation_id=? ORDER BY settled DESC LIMIT 1")?;
+    let mut q=tx.prepare("SELECT id,directory,profile,prefix FROM rotation_sessions WHERE conversation_id=? ORDER BY settled DESC LIMIT 1")?;
     for record in q.query_map([room], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
         ))
     })? {
-        let (id, dir, profile) = record?;
-        materialize(&tx, room, id, &dir, &profile)?;
+        let (id, dir, profile, prefix) = record?;
+        materialize(&tx, room, id, &dir, &profile, &prefix)?;
     }
     drop(q);
     tx.commit()?;
@@ -623,4 +712,201 @@ fn read_receipts(db: &mut CountedConnection<'_>, room: &str) -> StoreResult<Vec<
         receipts.push(receipt);
     }
     Ok(receipts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lico_project::WorkspaceStructuralFacts;
+    use std::fs;
+
+    fn private_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        path_security::ensure_private_dir(dir.path()).unwrap();
+        dir
+    }
+
+    fn begin(store: &ConversationStore, native: &str) -> ConversationRuntimeScope {
+        store
+            .prepare_runtime_dispatch("codex", native, "question", None, None, None, None)
+            .unwrap()
+    }
+
+    fn settle(store: &ConversationStore, turn: &ConversationRuntimeScope, plan: &Delivery) {
+        store
+            .bind_runtime_session(turn, "codex", "session", None, Some(&plan.directory))
+            .unwrap();
+        store
+            .finish_runtime_dispatch(
+                turn,
+                &serde_json::json!({"ok":true,"output":"answer"}),
+                DispatchState::Completed,
+                None,
+            )
+            .unwrap();
+        store
+            .settle_session(plan, "session", &turn.event_id, &Usage::default())
+            .unwrap();
+    }
+
+    fn request<'a>(
+        turn: &'a ConversationRuntimeScope,
+        directory: &'a str,
+        native: &'a str,
+    ) -> SessionRequest<'a> {
+        SessionRequest {
+            conversation: &turn.conversation_id,
+            member: &turn.membership_id,
+            agent: "codex",
+            native,
+            directory,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn structure_is_frozen_across_resume_settlement_and_card_refresh() {
+        let home = private_dir();
+        let workspace = private_dir();
+        let dir = workspace.path().to_str().unwrap();
+        let store = ConversationStore::open(home.path()).unwrap();
+        fs::write(workspace.path().join("lib.rs"), "pub trait Original {}").unwrap();
+        let turn = begin(&store, "");
+        let first = store
+            .session_delivery(request(&turn, dir, ""))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.rotation, Rotation::Fresh);
+        let inner = first
+            .prefix
+            .strip_prefix("<lico-state-card>\n")
+            .unwrap()
+            .strip_suffix(CARD_END)
+            .unwrap();
+        let block = inner.get(inner.find(STRUCTURE).unwrap() + 1..).unwrap();
+        assert!(within_card_budget(block, 900));
+        assert!(block.contains("pub trait Original"));
+        assert!(!first.seen.contains(STRUCTURE));
+        let standby = standby_prefix(home.path(), Some(&turn.conversation_id), dir, "", &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(standby, first.prefix);
+        settle(&store, &turn, &first);
+        fs::write(workspace.path().join("lib.rs"), "pub trait Edited {}").unwrap();
+        fs::write(
+            workspace.path().join("0002_edit.sql"),
+            "CREATE TABLE new_table(id int);",
+        )
+        .unwrap();
+        let next = begin(&store, "session");
+        let second = store
+            .session_delivery(request(&next, dir, "session"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.rotation, Rotation::Resume);
+        assert_eq!(second.prefix.as_bytes(), first.prefix.as_bytes());
+        assert!(second.delta.is_empty());
+        settle(&store, &next, &second);
+        store.refresh_cards(&turn.conversation_id).unwrap();
+        let (seen, body): (String,String) = store.with_connection(|db| Ok(db.query_row(
+            "SELECT s.seen,c.body FROM rotation_sessions s JOIN agent_state_cards c ON c.session=s.id WHERE native='session'",
+            [], |r| Ok((r.get(0)?,r.get(1)?)))?)).unwrap();
+        assert_eq!(seen, first.seen);
+        assert_eq!(body, first.prefix);
+        store
+            .write_room_blackboard(&turn.conversation_id, "changed agreement", None, None)
+            .unwrap();
+        let changed = store
+            .session_delivery(request(&next, dir, "session"))
+            .unwrap()
+            .unwrap();
+        assert!(changed.delta.contains("changed agreement"));
+        assert_eq!(changed.prefix, first.prefix);
+    }
+
+    #[test]
+    fn runtime_switch_omits_structure_on_launch_and_standby() {
+        let home = private_dir();
+        let workspace = private_dir();
+        let dir = workspace.path().to_str().unwrap();
+        fs::write(workspace.path().join("lib.rs"), "pub trait Original {}").unwrap();
+        let store = ConversationStore::open(home.path()).unwrap();
+        let turn = begin(&store, "");
+        let config = home.path().join("client-state");
+        path_security::ensure_private_dir(&config).unwrap();
+        fs::write(config.join("structural-index.json"), r#"{"enabled":false}"#).unwrap();
+        let first = store
+            .session_delivery(request(&turn, dir, ""))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.prefix, first.seen);
+        assert!(first.prefix.ends_with(CARD_END));
+        assert!(!first.prefix.contains("[Workspace structure]"));
+        let standby = standby_prefix(home.path(), None, dir, "", &[])
+            .unwrap()
+            .unwrap();
+        assert!(!standby.contains("[Workspace structure]"));
+    }
+
+    #[derive(Default)]
+    struct Probe(AtomicUsize);
+    impl WorkspaceStructureProvider for Probe {
+        fn is_enabled(&self) -> bool {
+            true
+        }
+        fn extract_facts(&self, _: &StructuralIndexQuery<'_>) -> Option<WorkspaceStructuralFacts> {
+            panic!("delivery should request only a rendered block")
+        }
+        fn render_state_card_block(&self, query: &StructuralIndexQuery<'_>) -> Option<String> {
+            assert_eq!(query.scope, ["ports"]);
+            let call = self.0.fetch_add(1, Ordering::SeqCst);
+            Some(format!("[Workspace structure]\nInterfaces: Probe{call}"))
+        }
+    }
+
+    #[test]
+    fn provider_runs_once_per_new_prefix_and_never_on_resume() {
+        let home = private_dir();
+        let workspace = private_dir();
+        let dir = workspace.path().to_str().unwrap();
+        let probe = Arc::new(Probe::default());
+        let store = ConversationStore::open(home.path())
+            .unwrap()
+            .with_structure_provider(probe.clone());
+        let turn = begin(&store, "");
+        let delivery = |native: &str, directory: &str| {
+            store
+                .session_delivery(SessionRequest {
+                    scope: &["ports".into()],
+                    ..request(&turn, directory, native)
+                })
+                .unwrap()
+                .unwrap()
+        };
+        let first = delivery("", dir);
+        assert!(first.prefix.contains("Probe0"));
+        settle(&store, &turn, &first);
+        assert_eq!(delivery("session", dir).rotation, Rotation::Resume);
+        store.refresh_cards(&turn.conversation_id).unwrap();
+        assert_eq!(probe.0.load(Ordering::SeqCst), 1);
+        let changed = delivery("session", home.path().to_str().unwrap());
+        assert_eq!(changed.rotation, Rotation::ScopeChanged);
+        assert!(changed.prefix.contains("Probe1"));
+        for (tokens, rotation) in [
+            (first.policy.c_cold, Rotation::ColdCliff),
+            (first.policy.c_warm, Rotation::Warm),
+        ] {
+            store
+                .with_connection(|db| {
+                    db.execute("UPDATE rotation_sessions SET settled=0,tokens=?", [tokens])?;
+                    Ok(())
+                })
+                .unwrap();
+            let rotated = delivery("session", dir);
+            assert_eq!(rotated.rotation, rotation);
+            assert!(rotated.prefix.contains(STRUCTURE));
+            assert_eq!(rotated.seen, first.seen);
+        }
+        assert_eq!(probe.0.load(Ordering::SeqCst), 4);
+    }
 }

@@ -56,6 +56,16 @@ fn add_guidance(object: &mut serde_json::Map<String, Value>, field: &str, prefix
     object.insert(field.into(), Value::String(guidance));
 }
 
+pub(crate) fn write_scope(scope: Option<&Value>) -> Vec<String> {
+    scope
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
 pub(crate) fn prepare_standby(root: &Path, params: &mut Value) -> anyhow::Result<()> {
     let settings = collection(root, "settings");
     let directory = params["workingDirectory"]
@@ -67,6 +77,7 @@ pub(crate) fn prepare_standby(root: &Path, params: &mut Value) -> anyhow::Result
         params["conversationId"].as_str(),
         directory,
         settings["operatorProfile"].as_str().unwrap_or_default(),
+        &write_scope(params.get("scope")),
     )?;
     if let Some(prefix) = prefix
         && let Some(object) = params.as_object_mut()
@@ -81,6 +92,7 @@ pub(crate) fn prepare(
     room: &str,
     member: &str,
     agent: &str,
+    scope: &[String],
     params: &mut Value,
 ) -> Option<Delivery> {
     let root = store.portable_root()?;
@@ -90,6 +102,7 @@ pub(crate) fn prepare(
         .or_else(|| params["cwd"].as_str())
         .unwrap_or_default();
     let req = SessionRequest {
+        scope,
         conversation: room,
         member,
         agent,

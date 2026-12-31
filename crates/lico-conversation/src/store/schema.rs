@@ -174,6 +174,7 @@ pub(super) fn configure_connection(connection: &Connection) -> StoreResult<()> {
 
 pub(super) fn initialize_schema(connection: &mut Connection) -> StoreResult<()> {
     configure_connection(connection)?;
+    prism::upgrade_runs(connection)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure_current_layout(&transaction)?;
     normalize_existing_groups(&transaction)?;

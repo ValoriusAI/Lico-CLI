@@ -79,6 +79,7 @@ fn inject(
         &scope.conversation_id,
         &scope.membership_id,
         agent,
+        &write_scope(p.get("scope")),
         p,
     )
     .unwrap()
