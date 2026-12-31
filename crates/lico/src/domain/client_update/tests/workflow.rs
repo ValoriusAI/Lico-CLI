@@ -111,11 +111,8 @@ fn live_apply_params(fixture: &UpdateFixture, root: &Path) -> Value {
     params
 }
 
-/// A host that still owns unfinished local work refuses a live apply, and the
-/// refusal is the vocabulary the client's update projection renders rather than
-/// a transport failure. Nothing is taken and nothing is staged for replacement.
 #[test]
-fn client_update_live_apply_is_refused_while_local_work_is_unfinished() {
+fn live_apply_reaches_native_plan_with_unfinished_conversation_work() {
     let fixture = UpdateFixture::new();
     let root = data_root(&fixture);
     let store = ConversationStore::open(&root).unwrap();
@@ -130,33 +127,23 @@ fn client_update_live_apply_is_refused_while_local_work_is_unfinished() {
             None,
         )
         .unwrap();
-    drop(store);
-
     let params = live_apply_params(&fixture, &root);
-    let refused = apply(&params).unwrap();
-
-    assert_eq!(refused["ok"], false);
-    assert_eq!(refused["phase"], "blocked");
-    assert_eq!(refused["errorCode"], ADMISSION_BLOCKED);
-    assert_eq!(refused["reasonCode"], ADMISSION_BLOCKED);
-    assert_eq!(refused["executed"], false);
-    assert_eq!(refused["admission"]["decision"], "blocked");
+    // The intentionally invalid installation must reach the native runner.
+    let error = apply(&params).unwrap_err().to_string();
     assert!(
-        !refused["admission"]["blockers"]
-            .as_array()
-            .unwrap()
-            .is_empty(),
-        "the refusal names the work that blocks it: {refused}"
+        error.contains("replacement target") || error.contains("installer strategy"),
+        "{error}"
     );
-    assert_redacted(&refused, &fixture.root);
-    assert!(
-        !root.join(BARRIER_RECORD).exists(),
-        "a refused switch takes no barrier"
-    );
-    assert!(
-        !root.join(HANDOFF_RECORD).exists(),
-        "a refused switch stages no replacement"
-    );
+    assert!(!root.join(BARRIER_RECORD).exists());
+    assert!(matches!(admit_replacement(&root), Replacement::Held { .. }));
+    assert!(matches!(
+        admit_replacement(&root),
+        Replacement::Refused {
+            code: ADMISSION_CLOSED,
+            ..
+        }
+    ));
+    assert!(!store.unfinished_local_work().unwrap().is_idle());
 }
 
 /// A host whose admission is already closed refuses a second switch with its own
@@ -241,39 +228,15 @@ fn client_update_live_apply_that_aborts_releases_the_barrier_it_took() {
 }
 
 #[test]
-fn busy_and_closed_apply_refuse_before_opening_archive() {
-    for closed in [false, true] {
-        let f = UpdateFixture::new();
-        let root = data_root(&f);
-        let params = live_apply_params(&f, &root);
-        fs::remove_file(f.staging.join("artifact.bin")).unwrap();
-        if closed {
-            WorkAdmission::open(&root)
-                .begin_maintenance(MaintenanceOperation::ClientReplacement)
-                .unwrap();
-        } else {
-            ConversationStore::open(&root)
-                .unwrap()
-                .prepare_runtime_dispatch(
-                    "fixture",
-                    "synthetic",
-                    "synthetic",
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-                .unwrap();
-        }
-        let refusal = apply(&params).unwrap();
-        assert_eq!(
-            refusal["errorCode"],
-            if closed {
-                ADMISSION_CLOSED
-            } else {
-                ADMISSION_BLOCKED
-            }
-        );
-        assert_eq!(refusal["executed"], false);
-    }
+fn closed_apply_refuses_before_opening_archive() {
+    let f = UpdateFixture::new();
+    let root = data_root(&f);
+    let params = live_apply_params(&f, &root);
+    fs::remove_file(f.staging.join("artifact.bin")).unwrap();
+    WorkAdmission::open(&root)
+        .begin_maintenance(MaintenanceOperation::ClientReplacement)
+        .unwrap();
+    let refusal = apply(&params).unwrap();
+    assert_eq!(refusal["errorCode"], ADMISSION_CLOSED);
+    assert_eq!(refusal["executed"], false);
 }

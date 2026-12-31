@@ -81,6 +81,13 @@ pub struct ParkedInteraction {
     pub response_rx: Receiver<Value>,
 }
 
+/// A parked native response sender cannot be transferred to another process.
+pub fn has_pending_interactions() -> bool {
+    !routes()
+        .lock()
+        .is_ok_and(|registry| registry.pending.is_empty())
+}
+
 pub fn park(request: InteractionRequest) -> Result<ParkedInteraction, &'static str> {
     park_with_token(Uuid::new_v4().to_string(), request)
 }

@@ -12,16 +12,15 @@ use lico_foundation::platform::file_security::{
     atomic_write_private_text_bounded, read_existing_private_text_bounded,
     remove_private_state_marker,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 
 use super::MaintenanceOperation;
 use crate::state_machines::update_handoff;
 
-/// Record schema written by this owner.
-pub(super) const BARRIER_SCHEMA: &str = "v0.0.1:maintenance-admission-1";
-use lico_foundation::platform::maintenance::RECORD as BARRIER_RECORD;
-const MAX_BARRIER_BYTES: usize = 16 * 1024;
+use lico_foundation::platform::maintenance::{
+    BARRIER_SCHEMA, BarrierRecord, MAX_BARRIER_BYTES, RECORD as BARRIER_RECORD,
+};
 
 /// The close-admission barrier a maintenance switch holds.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -34,15 +33,6 @@ pub struct AdmissionBarrier {
     pub state: String,
     /// When the barrier was taken, in Unix milliseconds.
     pub claimed_at_unix_ms: i64,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct BarrierRecord {
-    schema_version: String,
-    state: String,
-    operation: String,
-    claimed_at_unix_ms: i64,
 }
 
 /// The barrier record path inside one data root.

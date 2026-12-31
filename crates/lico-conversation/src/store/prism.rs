@@ -1692,6 +1692,40 @@ mod tests {
     }
 
     #[test]
+    fn live_handoff_waits_for_prism_but_not_for_replayable_wakes() {
+        let (store, room) = fixture();
+        assert!(!store.has_live_host_work().unwrap());
+        let id = start(&store, &room, &PrismActor::Owner, "specialist", 1)
+            .unwrap()
+            .receipt
+            .run_id;
+        for state in [
+            "queued",
+            "deferred",
+            "running",
+            "waiting-approval",
+            "verifying",
+            "reviewing",
+        ] {
+            store
+                .with_connection(|db| {
+                    assert_eq!(
+                        db.execute(
+                            "UPDATE prism_runs SET state=?1 WHERE id=?2",
+                            params![state, id]
+                        )?,
+                        1
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            assert!(store.has_live_host_work().unwrap(), "{state}");
+        }
+        store.fail_prism_run(&id, "fixture").unwrap();
+        assert!(!store.has_live_host_work().unwrap());
+    }
+
+    #[test]
     fn upgrade_preserves_old_run_data_and_referencing_wakes() {
         let (store, room) = fixture();
         let id = start(&store, &room, &PrismActor::Owner, "prior", 1)

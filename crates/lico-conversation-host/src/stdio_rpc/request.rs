@@ -122,6 +122,11 @@ pub fn parse_stdio_rpc_request(
         }
         "rpc.ping" | "system.ping" => StdioRpcMethod::RpcPing,
         "rpc.cancel" | "$/cancelRequest" => StdioRpcMethod::RpcCancel { params },
+        "host.drain_when_idle"
+            if params.as_object().is_some_and(|p| p.is_empty()) && id.is_some() =>
+        {
+            StdioRpcMethod::DrainWhenIdle
+        }
         "shutdown" => StdioRpcMethod::Shutdown { params },
         "state.get" => {
             let collection = params

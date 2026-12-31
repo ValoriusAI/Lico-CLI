@@ -1,10 +1,9 @@
 //! One native local-host maintenance admission decision.
 //!
-//! Installed client replacement, package activation and data conversion all
-//! change state that running local work depends on. This module answers the one
-//! question they must ask first — *does this host still own unfinished work?* —
-//! and owns the close-admission barrier that keeps maintenance admission closed
-//! from the decision through the switch.
+//! Package activation and conversion require all writers to be idle.
+//! Client replacement preserves the conversation host, so only workflow
+//! work and concurrent maintenance block that switch. Both operations
+//! claim the same durable barrier under the work-arrival lock.
 //!
 //! # Scope
 //!
@@ -73,7 +72,7 @@
 //! rather than defining a second one; it is a separate *record* from the
 //! client-update handoff (`client-state/migrations/update-handoff.json`)
 //! because that record binds one signed release to a target path and migration
-//! frontier while this one states that new work admission is closed host-wide.
+//! frontier while this one records the operation holding the barrier.
 //! A restart re-reads the claimed record and keeps admission closed until the
 //! switch's owner or its recovery releases it; `claimed` is terminal in the
 //! machine, so release retires the record instead of inventing another state,
@@ -89,6 +88,7 @@ mod tests;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use lico_conversation::store::read_unfinished_local_work;
+use lico_foundation::platform::maintenance::CLIENT_REPLACEMENT;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -112,7 +112,7 @@ impl MaintenanceOperation {
     /// The stable wire name.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::ClientReplacement => "client-replacement",
+            Self::ClientReplacement => CLIENT_REPLACEMENT,
             Self::PackageActivation => "package-activation",
         }
     }
@@ -120,7 +120,7 @@ impl MaintenanceOperation {
     /// The operation named by its wire name.
     pub fn from_name(value: &str) -> Option<Self> {
         match value {
-            "client-replacement" => Some(Self::ClientReplacement),
+            CLIENT_REPLACEMENT => Some(Self::ClientReplacement),
             "package-activation" => Some(Self::PackageActivation),
             _ => None,
         }
@@ -256,8 +256,12 @@ impl WorkAdmission {
     /// Reading creates nothing: a data root without a store has no record, so
     /// it has no local work either.
     pub fn admission(&self) -> Result<Admission> {
+        self.admission_for(MaintenanceOperation::PackageActivation)
+    }
+
+    pub fn admission_for(&self, operation: MaintenanceOperation) -> Result<Admission> {
         let barrier = self.barrier()?;
-        let (blockers, truncated) = self.local_work()?;
+        let (blockers, truncated) = self.local_work(operation)?;
         let decision = if barrier.is_some() {
             AdmissionDecision::Closed
         } else if blockers.is_empty() {
@@ -289,7 +293,7 @@ impl WorkAdmission {
         if let Some(barrier) = self.barrier()? {
             return Ok(MaintenanceAdmission::AlreadyClosed(barrier));
         }
-        let (blockers, truncated) = self.local_work()?;
+        let (blockers, truncated) = self.local_work(operation)?;
         if !blockers.is_empty() {
             return Ok(MaintenanceAdmission::Blocked {
                 blockers,
@@ -339,24 +343,26 @@ impl WorkAdmission {
 
     /// Read every local owner without opening, initializing or recovering its
     /// store: a maintenance decision must not change what it decides about.
-    fn local_work(&self) -> Result<(Vec<AdmissionBlocker>, bool)> {
+    fn local_work(&self, operation: MaintenanceOperation) -> Result<(Vec<AdmissionBlocker>, bool)> {
         let mut blockers = Vec::new();
         let mut truncated = false;
-        let conversations = read_unfinished_local_work(&self.data_root)
-            .context("maintenance_admission_store_unavailable")?;
-        truncated |= conversations.truncated;
-        blockers.extend(
-            conversations
-                .blockers()
-                .iter()
-                .map(|blocker| AdmissionBlocker {
-                    owner: LocalWorkOwner::CanonicalConversation,
-                    kind: blocker.kind.as_str().to_owned(),
-                    scope: blocker.conversation_id.clone(),
-                    identity: blocker.identity.clone(),
-                    state: blocker.state.clone(),
-                }),
-        );
+        if operation == MaintenanceOperation::PackageActivation {
+            let conversations = read_unfinished_local_work(&self.data_root)
+                .context("maintenance_admission_store_unavailable")?;
+            truncated |= conversations.truncated;
+            blockers.extend(
+                conversations
+                    .blockers()
+                    .iter()
+                    .map(|blocker| AdmissionBlocker {
+                        owner: LocalWorkOwner::CanonicalConversation,
+                        kind: blocker.kind.as_str().to_owned(),
+                        scope: blocker.conversation_id.clone(),
+                        identity: blocker.identity.clone(),
+                        state: blocker.state.clone(),
+                    }),
+            );
+        }
         let workflows = read_unfinished_workflow_work(&self.data_root)
             .context("maintenance_admission_store_unavailable")?;
         truncated |= workflows.truncated;

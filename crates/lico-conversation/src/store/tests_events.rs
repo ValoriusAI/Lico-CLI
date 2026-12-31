@@ -777,6 +777,7 @@ fn decision_replays_after_failed_suspend_and_wake_without_duplicate_events() -> 
     db.execute_batch("CREATE TRIGGER block_suspend BEFORE UPDATE ON telostate_tasks WHEN NEW.phase='suspended' BEGIN SELECT RAISE(ABORT,'injected'); END;")?;
     assert!(store.request_decision(&room, None, &request).is_err());
     assert_eq!(store.suspended_decision_count(&room)?, 1);
+    assert!(store.has_live_host_work()?);
     db.execute_batch("DROP TRIGGER block_suspend")?;
     drop(store);
     let store = ConversationStore::open(root.path())?;
@@ -789,6 +790,7 @@ fn decision_replays_after_failed_suspend_and_wake_without_duplicate_events() -> 
             .is_err()
     );
     assert_eq!(store.suspended_decision_count(&room)?, 0);
+    assert!(!store.has_live_host_work()?);
     db.execute_batch("DROP TRIGGER block_wake")?;
     let (_, task) = store.resolve_decision(&room, None, "task", "yes", None)?;
     assert_eq!(task.phase, telostate::dialogue::TaskPhase::Pending);

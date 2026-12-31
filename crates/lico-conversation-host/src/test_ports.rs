@@ -179,6 +179,10 @@ impl RuntimeAdapterHostPort for TestRuntimeAdapters {
         );
     }
 
+    fn has_pending_prism_approvals(&self) -> bool {
+        lico_runtime_adapters::platform::runtime_adapters::has_pending_prism_approvals()
+    }
+
     fn pending_prism_approvals(&self, room: &str, seat: &str, run: &str) -> Vec<Value> {
         lico_runtime_adapters::platform::runtime_adapters::pending_prism_approvals(room, seat, run)
     }

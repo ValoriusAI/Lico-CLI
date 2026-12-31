@@ -12,6 +12,28 @@ missing directory is created privately (0700 on Unix). The process owns host
 discovery and startup. Desktop need not start a daemon, run an upgrade, or wait
 for either a first response or a store check before rendering its first frame.
 
+## Live client replacement
+
+A client replacement holds the maintenance barrier against competing swaps
+and package changes. Conversation turns, Prism jobs and approval replies
+continue on the current host. Workflow maintenance restrictions still apply.
+On macOS the launcher quits the GUI and exchanges the app bundles. The new
+proxy or endpoint command claims the update even if the host has yet to change.
+
+When the executable generation changes, discovery sends the private
+`host.drain_when_idle` request to the authenticated owner. A busy owner
+returns `{"drainOnIdle":true,"retiring":false}` and keeps that connection open.
+Use `agent.conversation.active` and `agent.conversation.attach` with the last
+observed `afterCursor` to resume a turn. A host without this method can still
+serve requests but cannot promise automatic retirement.
+
+Once turns, specialist work and human decisions have settled, the host
+finishes pending replies, checkpoints the WAL and releases ownership.
+Clean EOF tells the desktop to reconnect through the installed CLI. If the
+owner was already idle, discovery waits for the handoff before forwarding
+the first request. An explicit `shutdown` with `host:true` remains a stop
+request and should not be sent during replacement.
+
 ## Framing and lifetime
 
 Both pipes carry UTF-8 NDJSON: one JSON-RPC 2.0 object per line, flushed

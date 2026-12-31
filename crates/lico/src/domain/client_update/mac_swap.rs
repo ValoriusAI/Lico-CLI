@@ -260,7 +260,10 @@ pub fn launcher_action(root: &Path, attempt: &str) -> Result<()> {
         ensure!(swap.gui_pid > 1, "invalid GUI process");
         (swap.gui_pid, swap.bundle_id)
     };
+    // Only the signed GUI bundle is asked to quit. Its detached conversation
+    // host may still be streaming from the old executable after RENAME_SWAP.
     quit(&bundle);
+    // SAFETY: signal zero only probes the validated GUI PID.
     while unsafe { libc::kill(pid, 0) } == 0 {
         std::thread::sleep(Duration::from_secs(1));
     }

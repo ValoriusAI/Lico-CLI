@@ -7,7 +7,7 @@ use super::{
     constants::CLIENT_UPDATE_MODE,
     params::{RootAccess, product_version, staging_root, target_release_track},
 };
-use crate::domain::work_admission::WorkAdmission;
+use crate::domain::work_admission::{MaintenanceOperation, WorkAdmission};
 
 pub fn status(params: &Value) -> Result<Value> {
     let staging = staging_root(params, RootAccess::ReadOnly)?;
@@ -53,21 +53,8 @@ pub fn status(params: &Value) -> Result<Value> {
     }))
 }
 
-/// The host's own idle-admission answer, projected onto this status.
-///
-/// The phase is `idle` only while this host owns no unfinished local work and
-/// holds no close-admission barrier. A host that still owns work, or that
-/// already has another maintenance operation holding the barrier, is reported
-/// `blocked`, and only an idle answer reports the switch as production ready.
-///
-/// The decision is read from this host's own data root through the read-only
-/// resolver, so observing a clean home does not create or harden it. Only a
-/// pending replacement authorizes handoff reconciliation. An answer this host
-/// cannot read is not permission: the caller is
-/// told nothing (`admission` is `null`) and the switch is reported locked, which
-/// is the same fail-closed default the client already applies to a host that did
-/// not answer. Blockers are the bounded facts the decision owner publishes —
-/// owner, kind, scope, identity and stored state — never paths or payloads.
+/// Project the same operation-specific gate as live apply. Idle here means
+/// the client can be swapped, even while its host is streaming.
 pub(super) fn maintenance_admission(
     root: Option<std::path::PathBuf>,
 ) -> (&'static str, bool, Value) {
@@ -78,7 +65,7 @@ pub(super) fn maintenance_admission(
         )
         .and_then(|data_root| {
             super::reconcile_startup_handoff(&data_root)?;
-            WorkAdmission::open(data_root).admission()
+            WorkAdmission::open(data_root).admission_for(MaintenanceOperation::ClientReplacement)
         });
     match admission {
         Ok(admission) if admission.decision.allows_maintenance() => {

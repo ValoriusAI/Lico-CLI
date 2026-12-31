@@ -33,35 +33,37 @@ impl std::error::Error for HostConnectFailed {}
 const FRAME_LIMIT: usize = 64 * 1024;
 
 pub fn execute(method: &str, params: &Value) -> Result<Value> {
-    execute_with_connector(method, params, conversation_host_transport::connect)
+    execute_existing(method, params)
 }
 
 pub fn execute_read_only(method: &str, params: &Value) -> Result<Value> {
     execute_existing(method, params)
 }
 
-/// Execute through an already-running Conversation host without creating an
-/// endpoint or retrying through a process-local ConversationService.
+/// Require an existing owner. Only an acknowledged idle handoff permits
+/// starting its successor, before any application request bytes are sent.
 pub fn execute_existing(method: &str, params: &Value) -> Result<Value> {
-    execute_with_connector(
-        method,
-        params,
-        conversation_host_transport::connect_existing,
-    )
+    execute_with_connector(method, params, crate::conversation_host::connect_one_shot)
 }
 
-/// Execute through an already-running Conversation host of a specific
-/// recorded generation (used exclusively to drain/retire a superseded host
-/// during an in-place binary upgrade without touching a newly starting host).
-pub fn execute_existing_generation(
-    generation: &str,
-    method: &str,
-    params: &Value,
-) -> Result<Value> {
-    let generation = generation.to_owned();
-    execute_with_closure(method, params, move || {
-        conversation_host_transport::connect_existing_generation(&generation)
-    })
+/// Negotiate on a fresh socket, before any subscription or application
+/// traffic. Pre-handoff hosts reject this method without closing the session.
+/// Sending them shutdown with an unknown option would stop them immediately.
+pub(super) fn negotiate_handoff(mut stream: Stream) -> io::Result<Stream> {
+    #[cfg(unix)]
+    stream.set_recv_timeout(Some(Duration::from_secs(2)))?;
+    let frame =
+        exchange(&mut stream, "host.drain_when_idle", &json!({})).map_err(io::Error::other)?;
+    #[cfg(unix)]
+    stream.set_recv_timeout(None)?;
+    if frame.pointer("/error/code") == Some(&json!(-32601)) {
+        return Ok(stream);
+    }
+    match frame.pointer("/result/retiring").and_then(Value::as_bool) {
+        Some(false) => Ok(stream),
+        Some(true) => Err(io::ErrorKind::ConnectionAborted.into()),
+        None => Err(io::ErrorKind::InvalidData.into()),
+    }
 }
 
 /// Execute through whichever generation currently owns this portable data root
@@ -70,7 +72,7 @@ pub fn execute_existing_any_generation(method: &str, params: &Value) -> Result<V
     execute_with_connector(
         method,
         params,
-        conversation_host_transport::connect_any_existing,
+        conversation_host_transport::connect_for_stop,
     )
 }
 
@@ -137,6 +139,29 @@ fn execute_with_closure(
     connect: impl FnOnce() -> io::Result<Stream>,
 ) -> Result<Value> {
     let mut stream = connect().map_err(|_| HostConnectFailed)?;
+    let frame = exchange(&mut stream, method, params)?;
+    if let Some(error) = frame.get("error") {
+        return Err(anyhow!(stable_error_code(
+            error
+                .pointer("/data/reason")
+                .and_then(Value::as_str)
+                .or_else(|| error.pointer("/data/code").and_then(Value::as_str))
+                .or_else(|| error.pointer("/code").and_then(Value::as_str))
+        )));
+    }
+    let result = frame
+        .get("result")
+        .cloned()
+        .ok_or_else(|| anyhow!("subagent_transport_invalid_response"))?;
+    if result.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Err(anyhow!(stable_error_code(
+            result.pointer("/error/code").and_then(Value::as_str)
+        )));
+    }
+    Ok(result)
+}
+
+fn exchange(stream: &mut Stream, method: &str, params: &Value) -> Result<Value> {
     stream
         .set_nonblocking(false)
         .map_err(|_| anyhow!("subagent_transport_failed"))?;
@@ -176,25 +201,7 @@ fn execute_with_closure(
     {
         return Err(anyhow!("subagent_transport_invalid_response"));
     }
-    if let Some(error) = frame.get("error") {
-        return Err(anyhow!(stable_error_code(
-            error
-                .pointer("/data/reason")
-                .and_then(Value::as_str)
-                .or_else(|| error.pointer("/data/code").and_then(Value::as_str))
-                .or_else(|| error.pointer("/code").and_then(Value::as_str))
-        )));
-    }
-    let result = frame
-        .get("result")
-        .cloned()
-        .ok_or_else(|| anyhow!("subagent_transport_invalid_response"))?;
-    if result.get("ok").and_then(Value::as_bool) == Some(false) {
-        return Err(anyhow!(stable_error_code(
-            result.pointer("/error/code").and_then(Value::as_str)
-        )));
-    }
-    Ok(result)
+    Ok(frame)
 }
 
 fn stable_error_code(code: Option<&str>) -> &'static str {

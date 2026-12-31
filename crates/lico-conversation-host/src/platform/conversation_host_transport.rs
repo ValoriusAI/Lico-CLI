@@ -219,7 +219,8 @@ pub fn endpoint_name_for_root(root: &Path) -> Result<interprocess::local_socket:
 pub fn endpoint_filesystem_socket_path() -> Result<Option<PathBuf>> {
     let root = lico_foundation::platform::paths::portable_data_dir()?;
     let token = ensure_endpoint_token_for_root(&root)?;
-    let generation = executable_generation().context("conversation endpoint unavailable")?;
+    let generation = recorded_host_generation_for_root(&root)
+        .ok_or_else(|| anyhow!("conversation endpoint unavailable"))?;
     let path = PathBuf::from(format!("/tmp/licoup-conversation-{token}-{generation}"));
     Ok(fs::symlink_metadata(&path).is_ok().then_some(path))
 }
@@ -260,15 +261,39 @@ pub fn connect_existing_generation(generation: &str) -> io::Result<Stream> {
 pub fn connect_any_existing() -> io::Result<Stream> {
     let root = lico_foundation::platform::paths::portable_data_dir_read_only()
         .map_err(io::Error::other)?;
+    match existing_owner(&root)? {
+        ExistingOwner::Current(stream) => Ok(stream),
+        ExistingOwner::Previous(stream) => {
+            super::conversation_host_client::negotiate_handoff(stream)
+        }
+    }
+}
+
+enum ExistingOwner {
+    Current(Stream),
+    Previous(Stream),
+}
+
+/// Explicit maintenance and uninstall must be able to stop even a busy
+/// generation. Do not run idle negotiation on those connections.
+pub(super) fn connect_for_stop() -> io::Result<Stream> {
+    let root = lico_foundation::platform::paths::portable_data_dir_read_only()
+        .map_err(io::Error::other)?;
     connect_any_existing_for_root(&root)
 }
 
 pub(super) fn connect_any_existing_for_root(root: &Path) -> io::Result<Stream> {
+    match existing_owner(root)? {
+        ExistingOwner::Current(stream) | ExistingOwner::Previous(stream) => Ok(stream),
+    }
+}
+
+fn existing_owner(root: &Path) -> io::Result<ExistingOwner> {
     let name = existing_endpoint_name_for_root(root).map_err(io::Error::other)?;
     if let Ok(stream) = Stream::connect(name) {
         #[cfg(unix)]
         authenticate_peer(&stream)?;
-        return Ok(stream);
+        return Ok(ExistingOwner::Current(stream));
     }
     let recorded = recorded_host_generation_for_root(root)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no recorded host generation"))?;
@@ -283,7 +308,7 @@ pub(super) fn connect_any_existing_for_root(root: &Path) -> io::Result<Stream> {
     let stream = Stream::connect(name)?;
     #[cfg(unix)]
     authenticate_peer(&stream)?;
-    Ok(stream)
+    Ok(ExistingOwner::Previous(stream))
 }
 
 #[cfg(unix)]

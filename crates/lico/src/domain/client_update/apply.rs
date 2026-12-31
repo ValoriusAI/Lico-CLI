@@ -1,23 +1,8 @@
 //! Live client replacement: the one apply route that changes installed bytes.
 //!
-//! Whether an installed client may be replaced belongs to the host's own
-//! maintenance guard (`UPDATE-IDLE-ADMISSION`), and this route is where that
-//! decision is executed. A live apply asks the guard about the data root the
-//! switch would change, and the answer decides:
-//!
-//! * **idle** — the barrier is taken by the same call that reads the decision,
-//!   so no work can be admitted between the answer and the replacement, and the
-//!   switch proceeds.
-//! * **blocked** — this host still owns unfinished local work.
-//! * **closed** — another maintenance switch already holds the barrier.
-//! * **no readable answer** — a decision nobody could read is a refusal, never
-//!   an assumed idle host.
-//!
-//! Every refusal is published in the vocabulary the client's own update
-//! projection already renders (`client_update_admission_*`), carries the native
-//! decision and its blockers, and leaves installed state untouched. The planning
-//! path (`execute: false`) stages nothing and therefore asks nothing: it is a
-//! preview, not maintenance.
+//! Conversation work stays on the live host. The replacement barrier
+//! excludes other maintenance and workflow arrivals during the swap.
+//! Unreadable admission state fails closed.
 //!
 //! Holding is not completing. On abort the barrier is released here, because
 //! ownership never left this process. On success ownership passes to the
@@ -99,7 +84,9 @@ fn preflight_refusal(root: &Path) -> Option<(&'static str, Value)> {
                 json!({"decision":"closed","blockers":[],"truncated":false}),
             ));
         }
-        Ok(false) => WorkAdmission::open(root).admission(),
+        Ok(false) => {
+            WorkAdmission::open(root).admission_for(MaintenanceOperation::ClientReplacement)
+        }
         Err(e) => Err(e),
     };
     match admission {

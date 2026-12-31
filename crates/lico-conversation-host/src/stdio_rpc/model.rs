@@ -13,6 +13,7 @@ pub enum StdioRpcMethod {
         portable_data_dir: Option<PathBuf>,
     },
     RpcPing,
+    DrainWhenIdle,
     RpcCancel {
         params: Value,
     },

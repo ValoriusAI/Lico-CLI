@@ -588,7 +588,7 @@ impl ConversationStore {
     fn admit_arrival(&self) -> anyhow::Result<Option<std::fs::File>> {
         self.data_root
             .as_deref()
-            .map(lico_foundation::platform::maintenance::admit_arrival)
+            .map(lico_foundation::platform::maintenance::admit_conversation_arrival)
             .transpose()
     }
 

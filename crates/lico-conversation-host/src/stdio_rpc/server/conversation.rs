@@ -52,6 +52,7 @@ struct PersistentConversationRuntimeInner {
     execution_observers: Mutex<HashMap<RequestKey, Arc<execution::ExecutionObservation>>>,
     turns_changed: Condvar,
     clients: AtomicUsize,
+    jobs: AtomicUsize,
     store: ConversationStore,
     cache_budget: usize,
     /// Fired-once guard for subagent caller callbacks, keyed by claim id. One
@@ -71,6 +72,25 @@ struct PersistentConversationRuntimeInner {
     #[allow(clippy::type_complexity)]
     live_turn_observer: Mutex<Option<Arc<dyn Fn(&str, &str, &str, &str) + Send + Sync>>>,
     host_stop_requested: AtomicBool,
+}
+
+/// A specialist or settlement callback can still enqueue a continuation
+/// after its durable run or turn has reached a terminal state.
+pub(super) struct RuntimeJob(Arc<PersistentConversationRuntimeInner>);
+
+impl RuntimeJob {
+    fn begin(inner: Arc<PersistentConversationRuntimeInner>) -> Self {
+        inner.jobs.fetch_add(1, Ordering::AcqRel);
+        Self(inner)
+    }
+}
+
+impl Drop for RuntimeJob {
+    fn drop(&mut self) {
+        let _turns = self.0.turns.lock().unwrap_or_else(|p| p.into_inner());
+        self.0.jobs.fetch_sub(1, Ordering::AcqRel);
+        self.0.turns_changed.notify_all();
+    }
 }
 
 pub(super) struct PersistentTurn {
@@ -213,6 +233,7 @@ impl PersistentConversationRuntime {
                 execution_observers: Mutex::new(HashMap::new()),
                 turns_changed: Condvar::new(),
                 clients: AtomicUsize::new(0),
+                jobs: AtomicUsize::new(0),
                 store,
                 cache_budget,
                 subagent_callback_fired: Mutex::new(BTreeSet::new()),
@@ -226,6 +247,14 @@ impl PersistentConversationRuntime {
         };
         runtime.rearm_persisted_watchdogs();
         runtime
+    }
+
+    pub(super) fn admit_prism_job(&self) -> Result<RuntimeJob> {
+        let _turns = self.inner.turns.lock().unwrap_or_else(|p| p.into_inner());
+        if self.is_host_stop_requested() {
+            return Err(anyhow!("persistent_conversation_transport_required"));
+        }
+        Ok(RuntimeJob::begin(self.inner.clone()))
     }
 
     pub(crate) fn client_connected(&self) {
@@ -300,19 +329,30 @@ impl PersistentConversationRuntime {
         self.inner.host_stop_requested.load(Ordering::Acquire)
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn has_active_turns(&self) -> bool {
-        let turns = self
-            .inner
-            .turns
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        turns.values().any(|turn| {
-            turn.state
-                .lock()
-                .map(|state| state.terminal.is_none())
-                .unwrap_or(false)
-        })
+    /// Serialize the last idle check with turn registration. A connected
+    /// observer has no work of its own and must not prevent a handoff.
+    pub(crate) fn stop_if_idle(&self) -> bool {
+        let Ok(turns) = self.inner.turns.lock() else {
+            return false;
+        };
+        if !turns
+            .values()
+            .all(|turn| turn.state.lock().is_ok_and(|s| s.terminal.is_some()))
+            || self.inner.jobs.load(Ordering::Acquire) != 0
+        {
+            return false;
+        }
+        match self.inner.store.has_live_host_work() {
+            Ok(false) => {
+                self.request_host_stop();
+                true
+            }
+            Ok(true) => false,
+            Err(error) => {
+                log::warn!("Cannot confirm conversation host is idle: {error}");
+                false
+            }
+        }
     }
 
     #[cfg(test)]
@@ -392,7 +432,9 @@ impl PersistentConversationRuntime {
             .turns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while self.inner.clients.load(Ordering::Acquire) != 0 {
+        while self.inner.clients.load(Ordering::Acquire) != 0
+            || self.inner.jobs.load(Ordering::Acquire) != 0
+        {
             turns_guard = self
                 .inner
                 .turns_changed

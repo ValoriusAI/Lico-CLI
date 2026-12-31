@@ -197,7 +197,9 @@ fn validate_pid(value: &str) -> Result<()> {
     );
     let pid: u64 = value.parse().context("client update gui-pid is invalid")?;
     ensure!(
-        pid > 1 && pid < i32::MAX as u64,
+        // An update RPC may run inside the detached conversation host.
+        // Waiting for that host as if it were the GUI would stall the swap.
+        pid > 1 && pid < i32::MAX as u64 && pid != u64::from(std::process::id()),
         "client update gui-pid is invalid"
     );
     Ok(())
@@ -272,5 +274,6 @@ mod tests {
         assert!(configured_gui_pid(&json!({}), None).unwrap().is_none());
         assert!(configured_gui_pid(&json!({"guiPid":-1}), Some(43)).is_err());
         assert!(configured_gui_pid(&json!({}), Some(1)).is_err());
+        assert!(configured_gui_pid(&json!({"guiPid":std::process::id()}), None).is_err());
     }
 }

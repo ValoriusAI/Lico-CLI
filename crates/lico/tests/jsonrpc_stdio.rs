@@ -51,7 +51,10 @@ impl Home {
         Self(home)
     }
     fn command(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_lico"));
+        self.command_at(std::path::Path::new(env!("CARGO_BIN_EXE_lico")))
+    }
+    fn command_at(&self, executable: &std::path::Path) -> Command {
+        let mut cmd = Command::new(executable);
         cmd.env("HOME", &self.0)
             .env("USERPROFILE", &self.0)
             .arg("--data-home")
@@ -2240,4 +2243,169 @@ record('closed')
             );
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn hot_update_reattaches_to_live_turn_and_hands_off_after_terminal() {
+    use lico_conversation_host::platform::conversation_host_transport::try_acquire_host_owner_lock;
+    use std::{io::Read, net::TcpListener, thread, time::Instant};
+
+    fn wait_until(mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !ready() {
+            assert!(Instant::now() < deadline, "host transition timed out");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // Keep the Prism hook socket within the macOS sockaddr_un path limit.
+    let temp = tempfile::Builder::new()
+        .prefix("lico-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let home = Home(temp.path().canonicalize().unwrap());
+    let root = home.0.join("selected");
+    private_dir(&root).unwrap();
+    let record = root.join("client-state/conversation-runtime/host-generation");
+    let program = home.0.join("lico");
+    let candidate = home.0.join("candidate");
+    fs::copy(env!("CARGO_BIN_EXE_lico"), &program).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_lico"), &candidate).unwrap();
+    let command = || home.command_at(&program);
+    let proxy = || Session::spawn(command().args(["conversation", "serve", "--stdio"]));
+    let mut host = Session::spawn(command().args([
+        "rpc",
+        "conversation-host",
+        "--owner-pid",
+        &std::process::id().to_string(),
+    ]));
+    wait_until(|| record.exists());
+    let original = fs::read_to_string(&record).unwrap();
+    assert_eq!(
+        original.lines().nth(1).unwrap(),
+        host.child.id().to_string()
+    );
+
+    // Keep the real bundled Agent parked at a private loopback gateway until
+    // both proxies are observing its turn. No sleep determines turn ordering.
+    let gateway = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = gateway.local_addr().unwrap().port();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let (stream, _) = gateway.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut length = None;
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("Content-Length: ") {
+                length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        reader.read_exact(&mut vec![0; length.unwrap()]).unwrap();
+        tx.send(reader.into_inner()).unwrap();
+    });
+    let project = home.0.join("project");
+    private_dir(&project).unwrap();
+    let mut old = proxy();
+    old.call(json!(1), "agent.conversation.send",
+        json!({"agent":"lico-agent","text":"hello","model":"offline-model","cwd":project,"gatewayPort":port}));
+    let first = old.next();
+    let event = &first["params"]["event"];
+    assert_eq!(event["event"], "conversation.user.message", "{first}");
+    let scope = json!({"turnHandle":event["turnHandle"],"conversationId":event["conversationId"]});
+    let mut stream = rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("live agent request");
+    fs::rename(candidate, &program).unwrap();
+    let endpoint = command()
+        .args(["rpc", "conversation-endpoint"])
+        .output()
+        .unwrap();
+    assert!(endpoint.status.success());
+    #[cfg(target_os = "macos")]
+    {
+        let info: Value = serde_json::from_slice(&endpoint.stdout).unwrap();
+        assert!(
+            info["socketPath"]
+                .as_str()
+                .unwrap()
+                .ends_with(original.lines().next().unwrap())
+        );
+    }
+    let mut once = command()
+        .args([
+            "rpc",
+            "call",
+            "agent.conversation.active",
+            "--stdin-json",
+            "true",
+        ])
+        .spawn()
+        .unwrap();
+    once.stdin.take().unwrap().write_all(b"{}").unwrap();
+    let reply = once.wait_with_output().unwrap();
+    assert!(reply.status.success());
+    let single: Value = serde_json::from_slice(&reply.stdout).unwrap();
+    assert_eq!(
+        single["result"]["turns"][0]["turnHandle"],
+        scope["turnHandle"]
+    );
+    let mut new = proxy();
+    new.call(json!(2), "agent.conversation.active", json!({}));
+    let active = new.next();
+    assert_eq!(
+        active["result"]["turns"][0]["turnHandle"], scope["turnHandle"],
+        "{active}"
+    );
+    new.call(json!(3), "agent.conversation.attach", scope);
+    let replay = new.next();
+    assert_eq!(replay["params"]["event"]["cursor"], 1, "{replay}");
+    assert_eq!(fs::read_to_string(&record).unwrap(), original);
+    assert!(try_acquire_host_owner_lock(&root).unwrap().is_none());
+    assert!(host.child.try_wait().unwrap().is_none());
+
+    let body = r#"{"choices":[{"message":{"role":"assistant","content":"handoff-ok"},"finish_reason":"stop"}]}"#;
+    write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+    drop(stream);
+    let collect = |session: &Session, id: u64, mut events: Vec<Value>| {
+        loop {
+            let frame = session.next();
+            if frame["id"] == id {
+                assert_eq!(frame["result"]["ok"], true, "{frame}");
+                assert_eq!(frame["result"]["output"], "handoff-ok", "{frame}");
+                break;
+            }
+            let event = &frame["params"]["event"];
+            if let Some(cursor) = event["cursor"].as_u64() {
+                assert_eq!(cursor, u64::try_from(events.len()).unwrap() + 1);
+                events.push(event.clone());
+            }
+        }
+        events
+    };
+    let attached = collect(&new, 3, vec![replay["params"]["event"].clone()]);
+    assert_eq!(attached, collect(&old, 1, Vec::new()));
+    assert!(
+        attached
+            .iter()
+            .any(|event| event["payload"]["to"] == "succeeded")
+    );
+    wait_until(|| host.child.try_wait().unwrap().is_some());
+    assert!(host.child.wait().unwrap().success());
+    assert!(try_acquire_host_owner_lock(&root).unwrap().is_some());
+    wait_until(|| new.child.try_wait().unwrap().is_some());
+    assert!(new.child.wait().unwrap().success());
+    let mut next = proxy();
+    next.call(json!(4), "rpc.ping", json!({}));
+    assert_eq!(next.next()["result"]["ok"], true);
+    assert_ne!(
+        fs::read_to_string(record).unwrap().lines().next(),
+        original.lines().next()
+    );
+    assert!(try_acquire_host_owner_lock(&root).unwrap().is_none());
 }

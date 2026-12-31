@@ -150,6 +150,8 @@ fn native_interaction_steer_with_mismatched_scope_fails_structured_and_keeps_ser
     );
     assert_eq!(frames[1]["id"], "still-alive");
     assert_eq!(frames[1]["result"]["ok"], true);
+    // A mismatched answer intentionally leaves this process-wide route live.
+    crate::platform::native_agent_interaction::abandon(&token);
 }
 
 #[test]

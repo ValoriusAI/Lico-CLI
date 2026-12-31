@@ -18,6 +18,7 @@ pub(super) fn spawn_execute<W>(
     workflow_id: String,
     params: Value,
     service: ConversationService,
+    request_guard: Option<crate::conversation_host::HostRequest>,
     portable_data_dir: Option<PathBuf>,
 ) -> io::Result<std::thread::JoinHandle<()>>
 where
@@ -26,6 +27,7 @@ where
     std::thread::Builder::new()
         .name("conversation-worker".to_owned())
         .spawn(move || {
+            let _request = request_guard;
             let _ = execute(
                 &writer,
                 StdioRpcFrameLane::Stream,

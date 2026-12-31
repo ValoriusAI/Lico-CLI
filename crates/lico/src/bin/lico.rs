@@ -163,10 +163,15 @@ fn run_cli() -> Result<()> {
     {
         eprintln!("lico environment ports remain unavailable: {error}");
     }
-    // Dedicated conversation/Prism/catalog stdio RPC stream (with legacy alias).
-    if pre_dispatch_args == ["conversation", "serve", "--stdio"]
-        || pre_dispatch_args == ["serve", "--stdio"]
-    {
+    // A new client can attach to an older live host without booting its
+    // own host. Claim its bundle handoff in the candidate process itself.
+    let conversation_proxy = pre_dispatch_args == ["conversation", "serve", "--stdio"]
+        || pre_dispatch_args == ["serve", "--stdio"];
+    if conversation_proxy || pre_dispatch_args == ["rpc", "conversation-endpoint"] {
+        let root = lico_foundation::platform::paths::portable_data_dir_read_only()?;
+        lico::domain::client_update::reconcile_startup_handoff(&root)?;
+    }
+    if conversation_proxy {
         // The RPC wire response is already fail-closed and redacted. Keep the
         // process panic hook equally bounded so a panic payload cannot leak a
         // path, command argument, or secret to the parent application's logs.
@@ -432,7 +437,7 @@ fn execute_local_cli(args: Vec<String>) -> Result<lico::ffi::commands::CliExecut
         && let Some(params) = command.option_json("stdin-json")
         && (params.get("adapterCallbackTokenRef").is_some()
             || params.get("interactionResponse").is_some())
-        && let Ok(stream) = lico::platform::conversation_host_transport::connect_existing()
+        && let Ok(stream) = conversation_host::connect_for_cli(true)
     {
         let request = native_rpc::host_steer_request(params)?;
         let response = native_rpc::execute_host_call(

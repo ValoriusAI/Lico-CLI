@@ -307,14 +307,20 @@ where
         // shutdown acknowledgment may end the loop.
         let json_id = request.json_id.clone();
         let dispatch = catch_unwind(AssertUnwindSafe(|| -> Result<bool> {
-            if conversation_runtime.is_none()
+            let uses_conversation = matches!(
+                &request.method,
+                StdioRpcMethod::ClientConversation { .. }
+                    | StdioRpcMethod::Conversation { .. }
+                    | StdioRpcMethod::StrategyExecute { .. }
+            );
+            let request_guard = if uses_conversation {
+                host.as_ref().map(|host| host.begin_request()).transpose()?
+            } else {
+                None
+            };
+            if uses_conversation
+                && conversation_runtime.is_none()
                 && let Some(host) = &host
-                && matches!(
-                    &request.method,
-                    StdioRpcMethod::ClientConversation { .. }
-                        | StdioRpcMethod::Conversation { .. }
-                        | StdioRpcMethod::StrategyExecute { .. }
-                )
             {
                 match host.connect() {
                     Ok((service, client)) => {
@@ -370,6 +376,26 @@ where
                         state_request,
                         portable_data_dir,
                     )?;
+                }
+                StdioRpcMethod::DrainWhenIdle => {
+                    // This connection becomes the application session if the
+                    // old generation still owns work. Never close it on busy.
+                    if let Some(host) = &host {
+                        let retiring = host.request_drain();
+                        write_json_success(
+                            &writer,
+                            request.lane,
+                            &json_id,
+                            json!({"drainOnIdle":true,"retiring":retiring}),
+                        )?;
+                    } else {
+                        write_json_client_error(
+                            &writer,
+                            request.lane,
+                            &json_id,
+                            &stdio_rpc_client_error("persistent_conversation_transport_required"),
+                        )?;
+                    }
                 }
                 StdioRpcMethod::Shutdown { params } => {
                     let stop_host = params
@@ -886,6 +912,7 @@ where
                             request.workflow_id.clone(),
                             params,
                             service,
+                            request_guard,
                             portable_data_dir,
                         ) {
                             Ok(worker) => conversation_workers.push(worker),
@@ -1682,24 +1709,9 @@ struct PrismHost {
     hub: Arc<crate::domain::client_conversation::PrismEventHub>,
 }
 
-struct PrismWorker(PersistentConversationRuntime);
-impl Drop for PrismWorker {
-    fn drop(&mut self) {
-        self.0.client_disconnected();
-    }
-}
-
 impl crate::domain::client_conversation::PrismRuntime for PrismHost {
     fn submit(&self, job: crate::domain::client_conversation::PrismJob) -> Result<()> {
-        if self.runtime.is_host_stop_requested() {
-            return Err(anyhow::anyhow!(
-                "persistent_conversation_transport_required"
-            ));
-        }
-        // Count independently of the submitting client so shutdown drains
-        // the accepted job even if the client closes its pipe immediately.
-        self.runtime.client_connected();
-        let worker = PrismWorker(self.runtime.clone());
+        let worker = self.runtime.admit_prism_job()?;
         let root = self.root.clone();
         std::thread::Builder::new()
             .name("prism-specialist".into())

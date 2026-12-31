@@ -84,6 +84,7 @@ pub trait RuntimeAdapterHostPort: Send + Sync {
     ) -> std::result::Result<Value, RuntimeAdapterError>;
     fn publish_prism_approval(&self, key: &ApprovalKey, payload: Value) -> bool;
     fn remove_prism_approval(&self, key: &ApprovalKey, expected_token: Option<&str>);
+    fn has_pending_prism_approvals(&self) -> bool;
     fn pending_prism_approvals(&self, room: &str, seat: &str, run: &str) -> Vec<Value>;
     fn reviewable_prism_approvals(&self, room: &str, seat: &str, run: &str) -> Vec<Value>;
     fn client_error(&self, error: &RuntimeAdapterError) -> ClientError;
