@@ -121,14 +121,27 @@ pub(super) fn collect(
     scope: &[PathBuf],
     deadline: Instant,
 ) -> Option<WorkspaceStructuralFacts> {
+    let files = candidates(root, scope, deadline)?;
+    extract(root, scope, files, || Instant::now() >= deadline)
+}
+
+fn extract(
+    root: &Path,
+    scope: &[PathBuf],
+    files: Vec<(Input, PathBuf)>,
+    mut expired: impl FnMut() -> bool,
+) -> Option<WorkspaceStructuralFacts> {
     let mut facts = WorkspaceStructuralFacts::default();
     let mut tables = BTreeSet::new();
     let mut tools = BTreeSet::new();
     let mut bytes = 0;
-    for (input, path) in candidates(root, scope, deadline)? {
-        // The state card is a bounded sample. Keep complete observations
-        // from earlier files when either extraction budget runs out.
-        if bytes >= 1024 * 1024 || Instant::now() >= deadline {
+    for (input, path) in files {
+        if bytes >= 1024 * 1024 || expired() {
+            // Keep completed observations, but don't cache a timeout before
+            // the first read as an empty workspace.
+            if bytes == 0 {
+                return None;
+            }
             break;
         }
         let Some(text) = optional(read_text(&root.join(&path), MAX_FILE)) else {
@@ -175,6 +188,27 @@ pub(super) fn collect(
     facts.database_schema.tables = tables.into_iter().collect();
     facts.registered_tools = tools.into_iter().collect();
     Some(facts)
+}
+
+#[test]
+fn extraction_deadline_preserves_finished_files_and_allows_a_cold_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("first.sql"), "CREATE TABLE first(id int);").unwrap();
+    fs::write(root.join("second.sql"), "CREATE TABLE second(id int);").unwrap();
+    let files = vec![
+        (Input::Sql, PathBuf::from("first.sql")),
+        (Input::Sql, PathBuf::from("second.sql")),
+    ];
+    assert!(extract(root, &[], files.clone(), || true).is_none());
+    let mut expired = false;
+    let partial = extract(root, &[], files.clone(), || {
+        std::mem::replace(&mut expired, true)
+    })
+    .unwrap();
+    assert_eq!(partial.database_schema.tables, ["first"]);
+    let full = extract(root, &[], files, || false).unwrap();
+    assert_eq!(full.database_schema.tables, ["first", "second"]);
 }
 
 fn commented(text: &str, offset: usize) -> bool {
