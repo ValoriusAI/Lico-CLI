@@ -7,6 +7,9 @@ use std::time::Duration;
 /// Drain a single request with a known content length before replying. Closing
 /// a socket with unread POST data can reset it while the client reads the reply.
 pub fn read_http_request_line(stream: &mut TcpStream) -> io::Result<String> {
+    // macOS can inherit nonblocking mode from the polling listener. The
+    // accepted connection needs blocking reads even before its first byte.
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     read_request(BufReader::new(stream))
 }
