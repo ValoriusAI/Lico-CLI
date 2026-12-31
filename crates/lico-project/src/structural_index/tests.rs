@@ -74,34 +74,30 @@ fn repository_budget() {
 
 #[test]
 fn bounds_multi_crate_block_and_truncates_whole_entries() {
-    let dir = workspace();
+    // Rendering limits must be checked against the same complete input for
+    // every token budget, independent of scan deadlines and cache eviction.
+    let mut facts = WorkspaceStructuralFacts::default();
     for i in 0..60 {
-        write(
-            dir.path(),
-            &format!("crates/c{i}/Cargo.toml"),
-            &format!(
-                "[package]\nname='crate{i}'\ndescription='{}'",
-                "项目".repeat(32)
-            ),
-        );
-        write(
-            dir.path(),
-            &format!("crates/c{i}/src/lib.rs"),
-            &format!(
-                "pub trait Port{i} {{}}\nCREATE TABLE table{i}(id int);\nconst TOOL: &str = \"lico_test_{i}\";"
-            ),
-        );
+        facts.packages.push(WorkspacePackageFact {
+            name: format!("crate{i}"),
+            rel_path: format!("crates/c{i}/Cargo.toml"),
+            description: "项目".repeat(32),
+        });
+        facts.public_interfaces.push(PublicInterfaceFact {
+            kind: InterfaceKind::RustTrait,
+            name: format!("Port{i}"),
+            rel_path: format!("crates/c{i}/src/lib.rs"),
+            signature: format!("pub trait Port{i}"),
+        });
+        facts.database_schema.tables.push(format!("table{i}"));
+        facts.registered_tools.push(format!("lico_test_{i}"));
     }
-    let block = measure(dir.path());
+    let block = render::block(&facts, 900).unwrap();
     for label in ["Packages:", "Interfaces:", "Tables:", "Tools:", " more"] {
         assert!(block.contains(label));
     }
     for max_tokens in [0, 1, 50, 128, 2048] {
-        let index = ObjectiveWorkspaceIndexer::new(StructuralIndexConfig {
-            max_tokens,
-            ..Default::default()
-        });
-        let result = index.render_state_card_block(&query(dir.path()));
+        let result = render::block(&facts, max_tokens);
         assert_eq!(result.is_some(), max_tokens >= 50);
         if let Some(text) = result {
             assert!(render::estimated_tokens(&text) <= max_tokens.min(900));
