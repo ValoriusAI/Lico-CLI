@@ -389,8 +389,9 @@ mod tests {
         std::fs::write(
             &executable,
             r#"#!/bin/sh
-case "$(cat "$0.mode")" in
-    timeout) sleep 10 ;;
+read -r mode < "$0.mode"
+case "$mode" in
+    timeout) exec sleep 10 ;;
     error) exit 1 ;;
     invalid) echo invalid ;;
     *) echo 'opencode v2.1.0' ;;
@@ -399,14 +400,17 @@ esac
         )
         .unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let probe = || detect(&executable, Duration::from_millis(500));
-        for state in ["error", "invalid", "timeout"] {
-            std::fs::write(&mode, state).unwrap();
+        let probe = || supports_cli_json(executable.to_str().unwrap());
+        for state in ["error", "invalid"] {
+            std::fs::write(&mode, format!("{state}\n")).unwrap();
             assert_eq!(probe(), None);
         }
-        std::fs::write(&mode, "ok").unwrap();
+        // Only the intentionally stalled probe needs an abbreviated deadline.
+        std::fs::write(&mode, "timeout\n").unwrap();
+        assert_eq!(detect(&executable, Duration::from_millis(500)), None);
+        std::fs::write(&mode, "ok\n").unwrap();
         assert_eq!(probe(), Some(true));
-        std::fs::write(&mode, "error").unwrap();
+        std::fs::write(&mode, "error\n").unwrap();
         assert_eq!(probe(), Some(true));
         std::fs::write(&executable, "#!/bin/sh\necho 1.4.2\n").unwrap();
         assert_eq!(probe(), Some(false));
