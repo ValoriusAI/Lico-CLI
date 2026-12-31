@@ -41,7 +41,7 @@ fn measure(root: &Path) -> String {
     let elapsed = start.elapsed();
     eprintln!("cold structural index: {elapsed:?}");
     assert!(elapsed < timing_budget(150, 2500));
-    let block = block.unwrap();
+    let block = block.expect("fixture should yield a structural index within the scan budget");
     assert!(block.starts_with("[Workspace structure]\n"));
     assert!(block.len() <= 3200 && render::estimated_tokens(&block) <= 900);
     assert_eq!(
@@ -53,18 +53,23 @@ fn measure(root: &Path) -> String {
 
 #[test]
 fn repository_budget() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
+    // Exercise Git fingerprinting and both sections without making the
+    // 120 ms discovery/extraction window depend on the checkout's size.
+    let dir = workspace();
+    let root = dir.path();
+    write(root, ".git/HEAD", "ref: refs/heads/main\n");
+    write(root, ".git/refs/heads/main", "aaaaaaaa\n");
+    write(root, "Cargo.toml", "[workspace]\nmembers = ['core']");
+    write(root, "core/Cargo.toml", "[package]\nname='core'");
+    write(root, "core/src/lib.rs", "pub trait WorkspacePort {}");
     let start = Instant::now();
     fingerprint(root);
     let elapsed = start.elapsed();
     eprintln!("workspace fingerprint: {elapsed:?}");
     assert!(elapsed < timing_budget(5, 250));
     let block = measure(root);
-    assert!(block.contains("Packages:") && block.contains("Interfaces:"));
+    assert!(block.contains("Packages: core (core/Cargo.toml)"));
+    assert!(block.contains("Interfaces: pub trait WorkspacePort (core/src/lib.rs)"));
 }
 
 #[test]
