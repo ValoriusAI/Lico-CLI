@@ -2321,7 +2321,7 @@ mod tests {
         // (satisfying P1-02's strict settlement-before-rotation invariant) before
         // performing the second offline 1->2 invite.
         {
-            use std::io::{Read, Write};
+            use std::io::Write;
             use std::net::TcpListener;
             use std::sync::Arc;
             use std::sync::atomic::{AtomicBool, Ordering};
@@ -2335,12 +2335,9 @@ mod tests {
                 while !stop_srv.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let _ = stream
-                                .set_read_timeout(Some(std::time::Duration::from_millis(500)));
-                            let mut buf = [0_u8; 4096];
-                            let n = stream.read(&mut buf).unwrap_or(0);
-                            let req = String::from_utf8_lossy(&buf[..n]);
-                            let first_line = req.lines().next().unwrap_or("");
+                            let first_line =
+                                lico_foundation::test_support::read_http_request_line(&mut stream)
+                                    .expect("read complete mock station request");
                             let (status, body) = if first_line.starts_with("POST ")
                                 && first_line.contains("/epochs")
                             {
@@ -2352,7 +2349,9 @@ mod tests {
                                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                                 body.len()
                             );
-                            let _ = stream.write_all(resp.as_bytes());
+                            stream
+                                .write_all(resp.as_bytes())
+                                .expect("reply to mock station request");
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -2392,7 +2391,7 @@ mod tests {
             )
             .expect_err("noop revoke settles 0->1 then rejects missing target");
             stop.store(true, Ordering::SeqCst);
-            let _ = srv.join();
+            srv.join().expect("mock station thread");
             assert!(
                 settle_err
                     .to_string()
