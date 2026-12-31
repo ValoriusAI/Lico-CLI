@@ -6195,7 +6195,7 @@ mod tests {
     #[test]
     fn round5_readonly_bundle_probe_recoverable_next_epoch_deferred_incomplete_snap_and_fail_closed_policy()
      {
-        use std::io::{Read as _, Write as _};
+        use std::io::Write as _;
         use std::net::TcpListener;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -6217,11 +6217,9 @@ mod tests {
             while !stop_srv.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-                        let mut buf = [0_u8; 4096];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]);
-                        let first_line = req.lines().next().unwrap_or("");
+                        let first_line =
+                            lico_foundation::test_support::read_http_request_line(&mut stream)
+                                .expect("read complete mock station request");
                         let (status, body) = if first_line.starts_with("GET ")
                             && first_line.contains("/sync")
                         {
@@ -6255,7 +6253,9 @@ mod tests {
                             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         );
-                        let _ = stream.write_all(resp.as_bytes());
+                        stream
+                            .write_all(resp.as_bytes())
+                            .expect("reply to mock station request");
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
@@ -6382,7 +6382,7 @@ mod tests {
         assert_eq!(epochs_posts.load(Ordering::SeqCst), 1);
 
         stop.store(true, Ordering::SeqCst);
-        let _ = srv.join();
+        srv.join().expect("mock station thread");
 
         // 2. R4-P0-02(b): Recoverable next_epoch_state when room.epoch is still prev_epoch
         //    and historical_epoch_keys lacks next_epoch.
@@ -6751,7 +6751,7 @@ mod tests {
 
     #[test]
     fn round7_pending_transition_retry_reconciles_and_config_requires_policy() {
-        use std::io::{Read, Write};
+        use std::io::Write;
         use std::net::TcpListener;
         use std::sync::{Arc, Mutex};
 
@@ -6939,11 +6939,9 @@ mod tests {
             while !stop_srv.load(std::sync::atomic::Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                        let mut buf = [0_u8; 4096];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]);
-                        let first_line = req.lines().next().unwrap_or("");
+                        let first_line =
+                            lico_foundation::test_support::read_http_request_line(&mut stream)
+                                .expect("read complete mock station request");
                         let (status, body) =
                             if first_line.starts_with("GET ") && first_line.contains("/sync") {
                                 let env = env_srv.lock().unwrap().clone();
@@ -6965,7 +6963,9 @@ mod tests {
                             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         );
-                        let _ = stream.write_all(resp.as_bytes());
+                        stream
+                            .write_all(resp.as_bytes())
+                            .expect("reply to mock station request");
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
@@ -6997,7 +6997,7 @@ mod tests {
         )
         .expect_err("non-existent target fails after reconciling 0->1");
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = srv.join();
+        srv.join().expect("mock station thread");
         assert!(
             rev_err
                 .to_string()
@@ -7019,7 +7019,7 @@ mod tests {
 
     #[test]
     fn p1_02_blocks_consecutive_offline_rotations_and_preserves_station_receipt() {
-        use std::io::{Read, Write};
+        use std::io::Write;
         use std::net::TcpListener;
         use std::sync::Arc;
         let host_home = tempfile::tempdir().expect("host home");
@@ -7232,11 +7232,9 @@ mod tests {
             while !stop_srv.load(std::sync::atomic::Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                        let mut buf = [0_u8; 4096];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]);
-                        let first_line = req.lines().next().unwrap_or("");
+                        let first_line =
+                            lico_foundation::test_support::read_http_request_line(&mut stream)
+                                .expect("read complete mock station request");
                         let (status, body) =
                             if first_line.starts_with("POST ") && first_line.contains("/epochs") {
                                 hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -7248,7 +7246,9 @@ mod tests {
                             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         );
-                        let _ = stream.write_all(resp.as_bytes());
+                        stream
+                            .write_all(resp.as_bytes())
+                            .expect("reply to mock station request");
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
@@ -7278,7 +7278,7 @@ mod tests {
         )
         .expect_err("non-existent target fails after settling 0->1");
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = srv.join();
+        srv.join().expect("mock station thread");
         assert_eq!(epochs_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(
             rev_after
