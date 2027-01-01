@@ -993,7 +993,26 @@ impl ConversationService {
                     .map(|value| value.as_bool().ok_or_else(|| anyhow!("invalid_request")))
                     .transpose()?
                     .unwrap_or(false);
-                self.dispatch_posted_message(conversation_id, event_id, suppress_assistant)
+                let delivery_mode = match object.get("deliveryMode") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(raw)) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() || trimmed == "auto" {
+                            None
+                        } else if matches!(trimmed, "steer" | "queue") {
+                            Some(trimmed)
+                        } else {
+                            return Err(anyhow!("invalid_request"));
+                        }
+                    }
+                    Some(_) => return Err(anyhow!("invalid_request")),
+                };
+                self.dispatch_posted_message(
+                    conversation_id,
+                    event_id,
+                    suppress_assistant,
+                    delivery_mode,
+                )
             }
             "conversation.event.part.append" => {
                 let part: NewEventPart = serde_json::from_value(
@@ -1531,11 +1550,16 @@ impl ConversationService {
         conversation_id: &str,
         event_id: &str,
         suppress_assistant: bool,
+        delivery_mode: Option<&str>,
     ) -> Result<Value> {
         let Some(sender) = self.host.native_turn_sender.as_ref() else {
             return Err(anyhow!(super::PERSISTENT_TRANSPORT_REQUIRED));
         };
         let content = self.store.posted_event_text(conversation_id, event_id)?;
+        let has_images = self
+            .store
+            .posted_event_has_images(conversation_id, event_id)
+            .unwrap_or(false);
         let conversation = self.store.get(conversation_id)?;
         let assistant_membership_id = conversation.assistant_membership_id.as_deref();
         let mut mention_ids = Vec::new();
@@ -1649,12 +1673,20 @@ impl ConversationService {
                         merge_live_turn(&mut live_turns, turn.to_json());
                         continue;
                     }
-                    // Steer carries only text. A new model or effort requires
-                    // another turn after the current native request settles.
-                    let disposition = if configured_mentions.contains(membership_id) {
+                    // Steer carries only text. Explicit queue requests, image
+                    // attachments, or model/effort switches enqueue a boundary turn.
+                    let disposition = if delivery_mode == Some("queue")
+                        || has_images
+                        || configured_mentions.contains(membership_id)
+                    {
                         SteerDisposition::QueueAtBoundary
                     } else {
-                        self.steer_active_turn(turn, &content)
+                        match self.steer_active_turn(turn, &content) {
+                            SteerDisposition::Unknown if delivery_mode == Some("steer") => {
+                                SteerDisposition::QueueAtBoundary
+                            }
+                            other => other,
+                        }
                     };
                     match disposition {
                         SteerDisposition::Accepted => {}
@@ -1688,7 +1720,17 @@ impl ConversationService {
                 .collect::<Vec<_>>();
             if !suppressed_assistant_mention && fallback_active.len() == 1 {
                 for turn in fallback_active {
-                    match self.steer_active_turn(turn, &content) {
+                    let disposition = if delivery_mode == Some("queue") || has_images {
+                        SteerDisposition::QueueAtBoundary
+                    } else {
+                        match self.steer_active_turn(turn, &content) {
+                            SteerDisposition::Unknown if delivery_mode == Some("steer") => {
+                                SteerDisposition::QueueAtBoundary
+                            }
+                            other => other,
+                        }
+                    };
+                    match disposition {
                         SteerDisposition::Accepted => {}
                         SteerDisposition::QueueAtBoundary => {
                             boundary_queue_ids.push(turn.membership_id.clone());
@@ -2714,9 +2756,13 @@ fn ensure_allowed_fields(action: &str, object: &serde_json::Map<String, Value>) 
         "conversation.message.delete" => {
             &["action", "conversationId", "eventId", "ownerMembershipId"]
         }
-        "conversation.dispatch.after-post" => {
-            &["action", "conversationId", "eventId", "suppressAssistant"]
-        }
+        "conversation.dispatch.after-post" => &[
+            "action",
+            "conversationId",
+            "eventId",
+            "suppressAssistant",
+            "deliveryMode",
+        ],
         "conversation.event.part.append" => &["action", "eventId", "part"],
         "conversation.event.finalize" => &["action", "eventId"],
         "conversation.membership.add" => &[
@@ -6854,5 +6900,128 @@ mod tests {
             }))
             .unwrap();
         assert!(posted["event"]["id"].as_str().is_some());
+    }
+
+    #[test]
+    fn delivery_mode_queue_enqueues_fifo_boundary_turns_and_steer_delivers_inline() {
+        let base = ConversationService::from_store(ConversationStore::open_in_memory().unwrap());
+        let (conversation_id, owner_id, assistant_id) = group_fixture(&base);
+        base.execute(json!({
+            "action": "conversation.assistant.set",
+            "conversationId": conversation_id,
+            "ownerMembershipId": owner_id,
+            "membershipId": assistant_id,
+        }))
+        .unwrap();
+
+        let steered = Arc::new(Mutex::new(Vec::<String>::new()));
+        let steered_capture = Arc::clone(&steered);
+        let active_conversation = conversation_id.clone();
+        let active_membership = assistant_id.clone();
+        let service = base
+            .with_native_turn_sender(|_| panic!("queued boundary turns must wait for active turn"))
+            .with_active_turns(move |_| {
+                json!({"turns": [{
+                    "turnHandle": "dispatch:live",
+                    "conversationId": active_conversation,
+                    "membershipId": active_membership,
+                    "agent": "antigravity"
+                }]})
+            })
+            .with_steer_turn(move |params| {
+                steered_capture
+                    .lock()
+                    .unwrap()
+                    .push(params["text"].as_str().unwrap_or_default().to_owned());
+                Ok(json!({"ok": true, "status": "accepted"}))
+            });
+
+        // 1. Explicit `deliveryMode: "queue"` posts 2 consecutive messages in FIFO order
+        //    without calling `steer_turn`.
+        let q1 = service
+            .execute(json!({
+                "action": "conversation.message.post",
+                "conversationId": conversation_id,
+                "authorMembershipId": owner_id,
+                "content": "First queued task",
+            }))
+            .unwrap();
+        let r1 = service
+            .execute(json!({
+                "action": "conversation.dispatch.after-post",
+                "conversationId": conversation_id,
+                "eventId": q1["event"]["id"],
+                "deliveryMode": "queue",
+            }))
+            .unwrap();
+        assert_eq!(r1["directTurns"][0]["state"], "pending");
+
+        let q2 = service
+            .execute(json!({
+                "action": "conversation.message.post",
+                "conversationId": conversation_id,
+                "authorMembershipId": owner_id,
+                "content": "Second queued task",
+            }))
+            .unwrap();
+        let r2 = service
+            .execute(json!({
+                "action": "conversation.dispatch.after-post",
+                "conversationId": conversation_id,
+                "eventId": q2["event"]["id"],
+                "deliveryMode": "queue",
+            }))
+            .unwrap();
+        assert_eq!(r2["directTurns"][0]["state"], "pending");
+        assert!(steered.lock().unwrap().is_empty());
+
+        let first_turn_id = r1["directTurns"][0]["id"].as_str().unwrap().to_owned();
+        let second_turn_id = r2["directTurns"][0]["id"].as_str().unwrap().to_owned();
+        let claimed_first = service
+            .store()
+            .claim_next_pending_direct_turn(&conversation_id, &assistant_id)
+            .unwrap()
+            .expect("first queued turn must be claimable in FIFO order");
+        assert_eq!(claimed_first.turn.id, first_turn_id);
+        assert!(
+            service
+                .store()
+                .claim_next_pending_direct_turn(&conversation_id, &assistant_id)
+                .unwrap()
+                .is_none(),
+            "second queued turn must wait until first queued turn settles"
+        );
+        service
+            .store()
+            .fail_direct_turn_unless_dispatched(&first_turn_id, "first settled")
+            .unwrap();
+        let claimed_second = service
+            .store()
+            .claim_next_pending_direct_turn(&conversation_id, &assistant_id)
+            .unwrap()
+            .expect("second queued turn must be claimable next");
+        assert_eq!(claimed_second.turn.id, second_turn_id);
+
+        // 2. Explicit `deliveryMode: "steer"` invokes `steer_turn` inline.
+        let s1 = service
+            .execute(json!({
+                "action": "conversation.message.post",
+                "conversationId": conversation_id,
+                "authorMembershipId": owner_id,
+                "content": "Steer at next tool settlement",
+            }))
+            .unwrap();
+        let rs = service
+            .execute(json!({
+                "action": "conversation.dispatch.after-post",
+                "conversationId": conversation_id,
+                "eventId": s1["event"]["id"],
+                "deliveryMode": "steer",
+            }))
+            .unwrap();
+        assert_eq!(rs["directTurns"], json!([]));
+        let captured = steered.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert!(captured[0].contains("Steer at next tool settlement"));
     }
 }

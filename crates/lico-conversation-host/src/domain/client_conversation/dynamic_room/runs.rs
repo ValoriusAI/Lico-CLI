@@ -149,30 +149,124 @@ fn enrich_run_entry(
     (is_active, stalled, has_pending_approval)
 }
 
-fn summarize_unfinalized_event_parts(ev: &lico_conversation::ConversationEvent) -> String {
-    for part in ev.parts.iter().rev() {
+fn humanize_seat_tool_step(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "tool" {
+        return "正在调用工具...".to_owned();
+    }
+    if !trimmed.is_ascii() {
+        return trimmed.chars().take(120).collect();
+    }
+    match trimmed {
+        "exec_command" | "run_command" | "bash" | "shell" => "执行终端命令".to_owned(),
+        "read_file" | "view_file" => "读取文件".to_owned(),
+        "edit_file" | "write_file" | "apply_patch" => "修改文件".to_owned(),
+        "search_web" | "web_search" => "检索网络资料".to_owned(),
+        "lico_prism_summon" | "lico_prism_dispatch" => "派发 Prism 并行专员".to_owned(),
+        "lico_prism_wait" => "等待 Prism 专员汇总进展".to_owned(),
+        "lico_prism_status" | "lico_prism_run_status" => "检查 Prism 任务状态".to_owned(),
+        other => format!("调用工具 · {}", other.chars().take(72).collect::<String>()),
+    }
+}
+
+fn clean_inline_preview(raw: &str, max_chars: usize) -> Option<String> {
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('<') && !line.starts_with('{'))?;
+    let collapsed = first_line
+        .replace("**", "")
+        .replace('`', "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.is_empty() || collapsed.contains("/Users/") || collapsed.contains("C:\\") {
+        return None;
+    }
+    if collapsed.chars().count() <= max_chars {
+        Some(collapsed)
+    } else {
+        let mut out: String = collapsed.chars().take(max_chars).collect();
+        out.push('…');
+        Some(out)
+    }
+}
+
+fn summarize_unfinalized_event_activity(
+    ev: &lico_conversation::ConversationEvent,
+) -> (&'static str, String, Vec<String>) {
+    const MAX_LOG: usize = 8;
+    fn push_step(log: &mut Vec<String>, step: &str) {
+        if step.is_empty() || log.last().map(String::as_str) == Some(step) {
+            return;
+        }
+        if log.len() >= MAX_LOG {
+            log.remove(0);
+        }
+        log.push(step.to_owned());
+    }
+
+    let mut last_kind = "lifecycle";
+    let mut last_summary = "正在工作中...".to_owned();
+    let mut log: Vec<String> = Vec::new();
+    let mut text_acc = String::new();
+    for part in &ev.parts {
         match part.kind {
-            EventPartKind::ToolCall => return "正在调用工具...".to_owned(),
-            EventPartKind::Reasoning => return "正在思考与分析...".to_owned(),
-            EventPartKind::Text if !part.content.trim().is_empty() => {
-                return "正在输出回复...".to_owned();
-            }
             EventPartKind::Metadata => {
                 if let Ok(meta) = serde_json::from_str::<Value>(&part.content)
                     && let Some(stage) = meta.get("lifecycle").and_then(Value::as_str)
                 {
-                    return match stage {
-                        "responding" => "正在生成回复...".to_owned(),
-                        "processing" => "正在思考与处理...".to_owned(),
-                        "accepted" | "submitted" => "已接收消息，正在启动...".to_owned(),
-                        _ => continue,
+                    let mapped = match stage {
+                        "responding" => Some("正在生成回复..."),
+                        "processing" => Some("正在思考与处理..."),
+                        "accepted" | "submitted" => Some("已接收消息，正在启动..."),
+                        _ => None,
                     };
+                    if let Some(label) = mapped {
+                        last_kind = "lifecycle";
+                        last_summary = label.to_owned();
+                        if log.is_empty() || (stage != "accepted" && stage != "submitted") {
+                            push_step(&mut log, label);
+                        }
+                    }
                 }
+            }
+            EventPartKind::Reasoning => {
+                let raw = part.content.trim();
+                let step = if matches!(raw, "" | "reasoning" | "activity") {
+                    "正在思考与分析...".to_owned()
+                } else if raw == "plan" {
+                    "正在规划执行步骤...".to_owned()
+                } else {
+                    clean_inline_preview(raw, 96).unwrap_or_else(|| "正在思考与分析...".to_owned())
+                };
+                last_kind = "thinking";
+                last_summary.clone_from(&step);
+                push_step(&mut log, &step);
+            }
+            EventPartKind::ToolCall => {
+                let step = humanize_seat_tool_step(&part.content);
+                last_kind = "tool";
+                last_summary.clone_from(&step);
+                push_step(&mut log, &step);
+            }
+            EventPartKind::Text if !part.content.trim().is_empty() => {
+                if text_acc.len() < 512 {
+                    text_acc.push_str(&part.content);
+                }
+                let step = clean_inline_preview(&text_acc, 96)
+                    .unwrap_or_else(|| "正在输出回复...".to_owned());
+                last_kind = "responding";
+                last_summary.clone_from(&step);
+                push_step(&mut log, &step);
             }
             _ => {}
         }
     }
-    "正在工作中...".to_owned()
+    if log.is_empty() {
+        log.push(last_summary.clone());
+    }
+    (last_kind, last_summary, log)
 }
 
 fn collect_live_seat_runs(
@@ -268,18 +362,51 @@ fn collect_live_seat_runs(
             if covered_seats.contains(author_id) || covered_agents.contains(agent_id) {
                 continue;
             }
+            let handle = ev
+                .correlation_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&ev.id);
+            let probed = [handle, author_id, room].into_iter().find_map(|probe_key| {
+                crate::ports::probe_native_session_activity(agent_id, probe_key)
+            });
+            if let Some(mut activity) = probed
+                && let Some(obj) = activity.as_object_mut()
+            {
+                obj.insert("runId".to_owned(), json!(format!("seat-turn:{handle}")));
+                obj.insert("seatId".to_owned(), json!(author_id));
+                obj.insert("agentId".to_owned(), json!(agent_id));
+                obj.insert("posture".to_owned(), json!("seat"));
+                obj.insert("mode".to_owned(), json!("live"));
+                if obj
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .is_none_or(|m| m.trim().is_empty())
+                    && let Some(ref model) = ev.runtime_model
+                    && !model.trim().is_empty()
+                {
+                    obj.insert("model".to_owned(), json!(model));
+                }
+                if let Some(ref effort) = ev.runtime_reasoning_effort
+                    && !effort.trim().is_empty()
+                {
+                    obj.insert("reasoningEffort".to_owned(), json!(effort));
+                }
+                obj.insert("stalled".to_owned(), json!(false));
+                obj.insert("pendingApprovals".to_owned(), json!([]));
+                obj.insert("approvalDecisions".to_owned(), json!([]));
+                seat_runs.push(activity);
+                covered_seats.insert(author_id.to_owned());
+                covered_agents.insert(agent_id.clone());
+                continue;
+            }
             let last_part_ms = ev
                 .parts
                 .last()
                 .map(|p| p.created_at_unix_ms)
                 .filter(|&ts| ts > 0)
                 .unwrap_or(ev.created_at_unix_ms);
-            let summary = summarize_unfinalized_event_parts(&ev);
-            let handle = ev
-                .correlation_id
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&ev.id);
+            let (last_kind, summary, commentary_log) = summarize_unfinalized_event_activity(&ev);
             seat_runs.push(json!({
                 "runId": format!("seat-turn:{handle}"),
                 "seatId": author_id,
@@ -293,11 +420,11 @@ fn collect_live_seat_runs(
                 "updatedAtUnixMs": last_part_ms,
                 "lastActivityAtUnixMs": last_part_ms,
                 "idleMs": (now_ms - last_part_ms).max(0),
-                "progressEventsCount": ev.parts.len() as u64,
-                "lastProgressKind": "lifecycle",
+                "progressEventsCount": (ev.parts.len() + commentary_log.len()) as u64,
+                "lastProgressKind": last_kind,
                 "lastProgressSummary": summary,
                 "latestCommentary": summary,
-                "commentaryLog": [],
+                "commentaryLog": commentary_log,
                 "stalled": false,
                 "pendingApprovals": [],
                 "approvalDecisions": [],
@@ -1325,6 +1452,9 @@ pub(super) fn summon(
             notice,
             invitation,
             contract: json!({
+                "displayName": display_label,
+                "delegatedPrompt": (!prompt.trim().is_empty())
+                    .then(|| prompt.chars().take(32_768).collect::<String>()),
                 "repoRoot":writer.as_ref().map(|w|&w.root),
                 "writeScope":writable.then(||writer.as_ref().map_or(&paths,|w|&w.paths)),
                 "launch":launch,

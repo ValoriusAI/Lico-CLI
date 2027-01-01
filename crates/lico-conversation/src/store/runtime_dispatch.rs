@@ -396,11 +396,21 @@ impl ConversationStore {
                         )?
                     };
                     if !visible_text.is_empty() {
-                        if part.content == visible_text {
+                        if part.content == visible_text
+                            || part.content.trim() == visible_text.trim()
+                        {
                             continue;
                         }
-                        if let Some(missing_suffix) = part.content.strip_prefix(&visible_text) {
-                            if missing_suffix.is_empty() {
+                        if let Some(missing_suffix) = part
+                            .content
+                            .strip_prefix(&visible_text)
+                            .or_else(|| {
+                                part.content
+                                    .trim_start()
+                                    .strip_prefix(visible_text.trim())
+                            })
+                        {
+                            if missing_suffix.trim().is_empty() {
                                 continue;
                             }
                             part.content = missing_suffix.to_owned();

@@ -135,6 +135,11 @@ pub fn internal_receipt_main() -> io::Result<()> {
     {
         payload.clear();
     }
+    let parsed_json = serde_json::from_str::<Value>(&payload).ok();
+    let hook_event = parsed_json
+        .as_ref()
+        .and_then(|v| v.get("hookEventName"))
+        .and_then(Value::as_str);
     let outcome = match run_receipt_hook(&payload) {
         Ok(outcome) => outcome,
         Err(_) => {
@@ -142,11 +147,129 @@ pub fn internal_receipt_main() -> io::Result<()> {
             HookOutcome::NoIdentity
         }
     };
+    let response = match hook_event {
+        Some("PreInvocation") => {
+            let invocation_num = parsed_json
+                .as_ref()
+                .and_then(|v| v.get("invocationNum"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let steered = if invocation_num >= 1 {
+                receipt_path()
+                    .map(|path| drain_steer_messages(&path))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if steered.is_empty() {
+                json!({})
+            } else {
+                json!({
+                    "injectSteps": steered
+                        .into_iter()
+                        .map(|msg| json!({ "userMessage": msg }))
+                        .collect::<Vec<_>>(),
+                })
+            }
+        }
+        Some("Stop") => {
+            let reason = parsed_json
+                .as_ref()
+                .and_then(|v| v.get("terminationReason"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let steered = if reason == "NO_TOOL_CALL" {
+                receipt_path()
+                    .map(|path| drain_steer_messages(&path))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if steered.is_empty() {
+                json!({ "receipt": outcome.as_str() })
+            } else {
+                json!({
+                    "decision": "continue",
+                    "reason": format!(
+                        "The user sent follow-up message(s) while you were finishing; please address them before concluding:\n\n{}",
+                        steered.join("\n\n")
+                    ),
+                })
+            }
+        }
+        _ => json!({ "receipt": outcome.as_str() }),
+    };
     let stdout = io::stdout();
     let mut writer = stdout.lock();
-    serde_json::to_writer(&mut writer, &json!({ "receipt": outcome.as_str() }))?;
+    serde_json::to_writer(&mut writer, &response)?;
     writer.write_all(b"\n")?;
     writer.flush()
+}
+
+fn steer_spool_dir(receipt_path: &Path) -> PathBuf {
+    let mut os = receipt_path.as_os_str().to_os_string();
+    os.push(".steer.d");
+    PathBuf::from(os)
+}
+
+static STEER_ENQUEUE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn enqueue_steer_message(receipt_path: &Path, text: &str) -> io::Result<()> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty steer"));
+    }
+    let dir = steer_spool_dir(receipt_path);
+    fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = STEER_ENQUEUE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stem = format!("{nanos:020}-{seq:08}");
+    let tmp_path = dir.join(format!("{stem}.tmp"));
+    let final_path = dir.join(format!("{stem}.json"));
+    atomic_write_private_text(&tmp_path, &json!({ "text": trimmed }).to_string())
+        .map_err(|_| io::Error::other("steer spool write failed"))?;
+    fs::rename(&tmp_path, &final_path)
+}
+
+fn drain_steer_messages(receipt_path: &Path) -> Vec<String> {
+    let dir = steer_spool_dir(receipt_path);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
+        .collect();
+    files.sort();
+    let mut messages = Vec::new();
+    for file in files {
+        let claimed = file.with_extension("claimed");
+        if fs::rename(&file, &claimed).is_err() {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(&claimed)
+            && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            && let Some(text) = val.get("text").and_then(Value::as_str).map(str::trim)
+            && !text.is_empty()
+        {
+            messages.push(text.to_owned());
+        }
+        let _ = fs::remove_file(&claimed);
+    }
+    messages
+}
+
+fn cleanup_steer_spool(receipt_path: &Path) {
+    let _ = fs::remove_dir_all(steer_spool_dir(receipt_path));
 }
 
 fn run_receipt_hook(payload: &str) -> io::Result<HookOutcome> {
@@ -275,6 +398,122 @@ fn clear_active_turn(session_id: &str) {
             TurnClaim::Exited,
             MAX_ACTIVE_TURNS,
         );
+    }
+}
+
+#[derive(Debug)]
+struct ActiveCliTurnRecord {
+    turn_id: String,
+    control_key: String,
+    dispatch_id: String,
+    requested_session_id: String,
+    membership_id: String,
+    conversation_id: String,
+    receipt_path: PathBuf,
+    pid: u32,
+    started_at_ms: i64,
+    discovered_session_id: std::sync::Mutex<Option<String>>,
+}
+
+impl ActiveCliTurnRecord {
+    fn matches_lookup(&self, key: &str) -> bool {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let stripped = trimmed.strip_prefix("turn:").unwrap_or(trimmed);
+        if self.turn_id == trimmed
+            || (!self.control_key.is_empty()
+                && (self.control_key == trimmed || self.control_key == stripped))
+            || (!self.dispatch_id.is_empty() && self.dispatch_id == trimmed)
+            || (!self.requested_session_id.is_empty() && self.requested_session_id == trimmed)
+            || (!self.membership_id.is_empty() && self.membership_id == trimmed)
+            || (!self.conversation_id.is_empty() && self.conversation_id == trimmed)
+        {
+            return true;
+        }
+        self.discovered_session_id
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .is_some_and(|sid| sid == trimmed)
+    }
+
+    fn is_process_alive(&self) -> bool {
+        if self.pid == 0 {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            let Ok(raw_pid) = i32::try_from(self.pid) else {
+                return false;
+            };
+            raw_pid > 0 && nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw_pid), None).is_ok()
+        }
+        #[cfg(not(unix))]
+        {
+            lico_foundation::platform::process_supervisor::process_is_alive(self.pid)
+        }
+    }
+}
+
+static ACTIVE_CLI_TURNS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<ActiveCliTurnRecord>>>,
+> = std::sync::OnceLock::new();
+
+fn active_cli_turns_map()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<ActiveCliTurnRecord>>>
+{
+    ACTIVE_CLI_TURNS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn register_active_cli_turn(record: std::sync::Arc<ActiveCliTurnRecord>) {
+    if let Ok(mut guard) = active_cli_turns_map().lock() {
+        if guard.len() >= MAX_ACTIVE_TURNS {
+            guard.retain(|_, item| item.is_process_alive());
+        }
+        guard.insert(record.turn_id.clone(), record);
+    }
+}
+
+fn unregister_active_cli_turn(turn_id: &str) {
+    if let Ok(mut guard) = active_cli_turns_map().lock() {
+        guard.remove(turn_id);
+    }
+}
+
+fn find_active_cli_turn(key: &str) -> Option<std::sync::Arc<ActiveCliTurnRecord>> {
+    let guard = active_cli_turns_map().lock().ok()?;
+    guard
+        .values()
+        .find(|item| item.matches_lookup(key) && item.is_process_alive())
+        .cloned()
+}
+
+pub fn steer(session_id: &str, text: &str) -> ControlDisposition {
+    let trimmed_key = session_id.trim();
+    if trimmed_key.is_empty() || text.trim().is_empty() {
+        return ControlDisposition::SessionUnavailable;
+    }
+    if let Some(active) = find_active_cli_turn(trimmed_key) {
+        if !active.control_key.is_empty() && cancel_claimed(&active.control_key) {
+            return ControlDisposition::NoActiveTurn;
+        }
+        return match enqueue_steer_message(&active.receipt_path, text) {
+            Ok(()) => ControlDisposition::Accepted,
+            Err(_) => ControlDisposition::TransportUnavailable,
+        };
+    }
+    let stripped = trimmed_key.strip_prefix("turn:").unwrap_or(trimmed_key);
+    if !valid_conversation_id(stripped) {
+        return ControlDisposition::SessionUnavailable;
+    }
+    match registry_get::<TurnClaim>(REGISTRY_NAMESPACE, stripped) {
+        Some(TurnClaim::Active { .. }) => ControlDisposition::TransportUnavailable,
+        Some(TurnClaim::Exited | TurnClaim::Interrupted | TurnClaim::PendingCancel) => {
+            ControlDisposition::NoActiveTurn
+        }
+        None => ControlDisposition::SessionUnavailable,
     }
 }
 
@@ -755,6 +994,13 @@ fn install_global_hook(command: &str) -> Result<(), ProtocolFailure> {
     }
     let entry = json!({
         "enabled": true,
+        "PreInvocation": [
+            {
+                "type": "command",
+                "command": command,
+                "timeout": 10
+            }
+        ],
         "Stop": [
             {
                 "type": "command",
@@ -1143,6 +1389,20 @@ pub fn execute(
             );
         }
     }
+    let cli_record = std::sync::Arc::new(ActiveCliTurnRecord {
+        turn_id: turn_id.clone(),
+        control_key: control_session_id.to_owned(),
+        dispatch_id: text_param(params, &["dispatchId"]).unwrap_or_default(),
+        requested_session_id: config.requested_session_id.clone(),
+        membership_id: text_param(params, &["membershipId"]).unwrap_or_default(),
+        conversation_id: text_param(params, &["conversationId"]).unwrap_or_default(),
+        receipt_path: receipt.clone(),
+        pid: 0,
+        started_at_ms: now_epoch_ms(),
+        discovered_session_id: std::sync::Mutex::new(
+            (!config.requested_session_id.is_empty()).then(|| config.requested_session_id.clone()),
+        ),
+    });
     let outcome = match run_turn_process(
         command,
         timeout_ms,
@@ -1151,9 +1411,11 @@ pub fn execute(
         control_session_id,
         event_session_id,
         &turn_id,
+        Some(&cli_record),
     ) {
         Ok(outcome) => outcome,
         Err(failure) => {
+            cleanup_steer_spool(&receipt);
             let _ = fs::remove_file(&receipt);
             let _ = take_cancelled(control_session_id);
             return RunResult::failed(
@@ -1164,7 +1426,16 @@ pub fn execute(
             );
         }
     };
-    let receipt_session = read_conversation_id(&receipt).unwrap_or_default();
+    let receipt_session = read_conversation_id(&receipt)
+        .or_else(|| {
+            cli_record
+                .discovered_session_id
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+        })
+        .unwrap_or_default();
+    cleanup_steer_spool(&receipt);
     let _ = fs::remove_file(&receipt);
     finish_turn(
         &config,
@@ -1273,6 +1544,7 @@ struct ProcessOutcome {
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn run_turn_process(
     command: Command,
     timeout_ms: u64,
@@ -1281,6 +1553,7 @@ fn run_turn_process(
     control_session_id: &str,
     event_session_id: &str,
     turn_id: &str,
+    cli_record_template: Option<&std::sync::Arc<ActiveCliTurnRecord>>,
 ) -> Result<ProcessOutcome, ProtocolFailure> {
     let (mut child, master) = pty_transport::spawn(command).map_err(|_| {
         ProtocolFailure::new(
@@ -1293,7 +1566,31 @@ fn run_turn_process(
     if registered {
         register_active_turn(control_session_id, child.pid());
     }
+    let live_cli_record = cli_record_template.map(|tmpl| {
+        let rec = std::sync::Arc::new(ActiveCliTurnRecord {
+            turn_id: tmpl.turn_id.clone(),
+            control_key: tmpl.control_key.clone(),
+            dispatch_id: tmpl.dispatch_id.clone(),
+            requested_session_id: tmpl.requested_session_id.clone(),
+            membership_id: tmpl.membership_id.clone(),
+            conversation_id: tmpl.conversation_id.clone(),
+            receipt_path: tmpl.receipt_path.clone(),
+            pid: child.pid(),
+            started_at_ms: tmpl.started_at_ms,
+            discovered_session_id: std::sync::Mutex::new(
+                tmpl.discovered_session_id
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone()),
+            ),
+        });
+        register_active_cli_turn(std::sync::Arc::clone(&rec));
+        rec
+    });
     let Some(stderr) = child.stderr() else {
+        if let Some(ref rec) = live_cli_record {
+            unregister_active_cli_turn(&rec.turn_id);
+        }
         if registered {
             clear_active_turn(control_session_id);
         }
@@ -1329,10 +1626,31 @@ fn run_turn_process(
     let mut parser = PtyOutputParser::new();
     let mut stdout_truncated = false;
     let mut timed_out = false;
+    let mut last_transcript_poll = Instant::now();
+    let mut transcript_watermark: Option<usize> = None;
     loop {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             timed_out = true;
             break;
+        }
+        if let Some(ref rec) = live_cli_record
+            && last_transcript_poll.elapsed() >= Duration::from_millis(250)
+        {
+            last_transcript_poll = Instant::now();
+            poll_cli_transcript_progress(
+                rec,
+                control_session_id,
+                turn_id,
+                &mut transcript_watermark,
+            );
+            if let Some(tmpl) = cli_record_template
+                && let Ok(guard) = rec.discovered_session_id.lock()
+                && let Some(ref sid) = *guard
+                && let Ok(mut tmpl_guard) = tmpl.discovered_session_id.lock()
+                && tmpl_guard.is_none()
+            {
+                *tmpl_guard = Some(sid.clone());
+            }
         }
         match receiver.recv_timeout(PROCESS_POLL_INTERVAL) {
             Ok(PtyEvent::Data(bytes)) => {
@@ -1348,6 +1666,9 @@ fn run_turn_process(
         }
     }
     let status = child.terminate_tree().ok().flatten();
+    if let Some(ref rec) = live_cli_record {
+        unregister_active_cli_turn(&rec.turn_id);
+    }
     if registered {
         clear_active_turn(control_session_id);
     }
@@ -1420,6 +1741,7 @@ fn count_stderr(mut reader: impl Read, max_stderr: usize) -> (bool, String) {
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
 fn run_turn_process(
     command: Command,
     timeout_ms: u64,
@@ -1428,6 +1750,7 @@ fn run_turn_process(
     control_session_id: &str,
     event_session_id: &str,
     turn_id: &str,
+    _cli_record_template: Option<&std::sync::Arc<ActiveCliTurnRecord>>,
 ) -> Result<ProcessOutcome, ProtocolFailure> {
     let mut command = command;
     command.stdin(Stdio::null()).stdout(Stdio::piped());
@@ -1628,11 +1951,52 @@ struct LaunchConfig {
     prompt: String,
     requested_session_id: String,
     workspace: PathBuf,
+    attachment_dirs: Vec<PathBuf>,
     model: Option<String>,
     reasoning_effort: Option<String>,
     sandbox: bool,
     permission_mode: String,
     approval_policy: Option<String>,
+}
+
+fn extract_prompt_with_attachments(prompt: &str, params: &Value) -> (String, Vec<PathBuf>) {
+    let Some(items) = params.get("attachments").and_then(Value::as_array) else {
+        return (prompt.to_string(), Vec::new());
+    };
+    let mut lines = Vec::new();
+    let mut dirs = Vec::new();
+    for item in items {
+        let Some(raw_path) = item
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let path = PathBuf::from(raw_path);
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && !dirs.iter().any(|d| d == parent)
+        {
+            dirs.push(parent.to_path_buf());
+        }
+        lines.push(format!("- {}", path.display()));
+    }
+    if lines.is_empty() {
+        return (prompt.to_string(), Vec::new());
+    }
+    let metadata_block = format!(
+        "\n\n<ADDITIONAL_METADATA>\nThe user has uploaded {} image(s):\n{}\nInspect the uploaded image file(s) directly using read_file.\n</ADDITIONAL_METADATA>",
+        lines.len(),
+        lines.join("\n")
+    );
+    let combined = if prompt.trim().is_empty() {
+        format!("Please inspect the attached image(s).{metadata_block}")
+    } else {
+        format!("{prompt}{metadata_block}")
+    };
+    (combined, dirs)
 }
 
 impl LaunchConfig {
@@ -1654,7 +2018,8 @@ impl LaunchConfig {
                 session_id,
             ));
         }
-        if prompt.trim().is_empty() {
+        let (effective_prompt, attachment_dirs) = extract_prompt_with_attachments(prompt, params);
+        if effective_prompt.trim().is_empty() {
             return Err(launch_failure(
                 "antigravity_cli_empty_prompt",
                 "Antigravity CLI requires a non-empty message.",
@@ -1685,9 +2050,10 @@ impl LaunchConfig {
             .clone()
             .unwrap_or_else(|| DANGEROUS_SKIP_MODE.to_string());
         Ok(Self {
-            prompt: prompt.to_string(),
+            prompt: effective_prompt,
             requested_session_id,
             workspace,
+            attachment_dirs,
             model: text_param(params, &["model"]).map(|m| normalize_antigravity_model_slug(&m)),
             reasoning_effort: text_param(params, &["reasoningEffort", "effort"]),
             sandbox: sandbox_flag(params)
@@ -1698,7 +2064,7 @@ impl LaunchConfig {
     }
 
     fn apply_to(&self, command: &mut Command, receipt_path: &Path) {
-        let args = cli_protocol::chat_turn_args_with_options(
+        let mut args = cli_protocol::chat_turn_args_with_options(
             &self.prompt,
             self.model.as_deref(),
             self.reasoning_effort.as_deref(),
@@ -1707,6 +2073,11 @@ impl LaunchConfig {
             Some(&self.permission_mode),
             self.sandbox,
         );
+        for extra_dir in &self.attachment_dirs {
+            if extra_dir != &self.workspace {
+                args.push(format!("--add-dir={}", extra_dir.display()));
+            }
+        }
         command
             .args(args)
             .current_dir(&self.workspace)
@@ -2372,7 +2743,133 @@ fn process_outcome_replay(payload: &str) -> Option<ProcessOutcomeReplay> {
 
 const LIVE_PROBE_CACHE_TTL: Duration = Duration::from_millis(300);
 const LIVE_TRANSCRIPT_TAIL_BYTES: u64 = 64 * 1024;
-const MAX_LIVE_COMMENTARY_ITEMS: usize = 6;
+const MAX_LIVE_COMMENTARY_ITEMS: usize = 8;
+
+fn cli_brain_transcript_path(home: &Path, session_id: &str) -> Option<PathBuf> {
+    let logs_dir = home
+        .join(".gemini/antigravity-cli/brain")
+        .join(session_id)
+        .join(".system_generated/logs");
+    let compact = logs_dir.join("transcript.jsonl");
+    if compact.is_file() {
+        return Some(compact);
+    }
+    let full = logs_dir.join("transcript_full.jsonl");
+    full.is_file().then_some(full)
+}
+
+fn resolve_active_cli_transcript(record: &ActiveCliTurnRecord) -> Option<(String, PathBuf)> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    if let Some(existing) = record
+        .discovered_session_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|s| valid_conversation_id(s))
+        && let Some(path) = cli_brain_transcript_path(&home, &existing)
+    {
+        return Some((existing, path));
+    }
+    if let Some(from_receipt) =
+        read_conversation_id(&record.receipt_path).filter(|s| valid_conversation_id(s))
+    {
+        if let Ok(mut guard) = record.discovered_session_id.lock() {
+            *guard = Some(from_receipt.clone());
+        }
+        if let Some(path) = cli_brain_transcript_path(&home, &from_receipt) {
+            return Some((from_receipt, path));
+        }
+    }
+    // Before PreInvocation writes the receipt, scan recent CLI brain dirs created since spawn.
+    let brain_root = home.join(".gemini/antigravity-cli/brain");
+    let threshold_ms = record.started_at_ms.saturating_sub(2_500);
+    let mut best: Option<(i64, String, PathBuf)> = None;
+    for entry in fs::read_dir(&brain_root).ok()?.flatten() {
+        let name = entry.file_name();
+        let Some(sid) = name.to_str().filter(|s| valid_conversation_id(s)) else {
+            continue;
+        };
+        let Some(transcript) = cli_brain_transcript_path(&home, sid) else {
+            continue;
+        };
+        let mtime_ms = fs::metadata(&transcript)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if mtime_ms < threshold_ms {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(best_ms, _, _)| mtime_ms > *best_ms)
+        {
+            best = Some((mtime_ms, sid.to_owned(), transcript));
+        }
+    }
+    if let Some((_, sid, path)) = best {
+        if let Ok(mut guard) = record.discovered_session_id.lock() {
+            *guard = Some(sid.clone());
+        }
+        return Some((sid, path));
+    }
+    None
+}
+
+#[cfg(unix)]
+fn poll_cli_transcript_progress(
+    record: &ActiveCliTurnRecord,
+    control_session_id: &str,
+    turn_id: &str,
+    watermark: &mut Option<usize>,
+) {
+    if !control_session_id.is_empty() && cancel_claimed(control_session_id) {
+        return;
+    }
+    let Some((sid, transcript)) = resolve_active_cli_transcript(record) else {
+        return;
+    };
+    let Ok(raw) = fs::read_to_string(&transcript) else {
+        return;
+    };
+    let lines: Vec<&str> = raw.lines().collect();
+    let start_idx = match *watermark {
+        Some(idx) => idx,
+        None => lines
+            .iter()
+            .rposition(|line| {
+                serde_json::from_str::<Value>(line)
+                    .ok()
+                    .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_owned))
+                    .as_deref()
+                    == Some("USER_INPUT")
+            })
+            .unwrap_or(lines.len()),
+    };
+    if lines.len() <= start_idx {
+        *watermark = Some(lines.len());
+        return;
+    }
+    for line in &lines[start_idx..] {
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if val.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
+            continue;
+        }
+        if let Some((kind, raw_summary)) = summarize_planner_step(&val) {
+            let clean = truncate_clean(&raw_summary, 110);
+            let evidence = match kind {
+                "thinking" => "reasoning",
+                "step" | "focus" => "plan",
+                _ => "tool",
+            };
+            turn_event_emit::emit_agent_processing(&sid, turn_id, evidence, Some(&clean));
+        }
+    }
+    *watermark = Some(lines.len());
+}
 
 type LiveActivityCacheMap = std::collections::HashMap<String, (Instant, Option<Value>)>;
 
@@ -2417,6 +2914,57 @@ pub fn probe_live_session_activity(session_id: &str) -> Option<Value> {
 }
 
 fn compute_live_session_activity(session_id: &str) -> Option<Value> {
+    if let Some(active_cli) = find_active_cli_turn(session_id) {
+        let cancelling =
+            !active_cli.control_key.is_empty() && cancel_claimed(&active_cli.control_key);
+        let state = if cancelling { "cancelling" } else { "running" };
+        if let Some((_, target)) = resolve_active_cli_transcript(&active_cli) {
+            return Some(build_transcript_activity_snapshot(
+                &target,
+                state,
+                active_cli.started_at_ms,
+            ));
+        }
+        let now_ms = now_epoch_ms();
+        return Some(json!({
+            "state": state,
+            "cancelRequested": cancelling,
+            "model": "",
+            "createdAtUnixMs": active_cli.started_at_ms,
+            "updatedAtUnixMs": active_cli.started_at_ms,
+            "lastActivityAtUnixMs": active_cli.started_at_ms,
+            "idleMs": (now_ms - active_cli.started_at_ms).max(0),
+            "progressEventsCount": 1,
+            "lastProgressKind": "thinking",
+            "lastProgressSummary": "正在初始化会话与加载上下文...",
+            "latestCommentary": "正在初始化会话与加载上下文...",
+            "commentaryLog": ["正在初始化会话与加载上下文..."],
+        }));
+    }
+    if valid_conversation_id(session_id)
+        && let Some(TurnClaim::Active { pid }) =
+            registry_get::<TurnClaim>(REGISTRY_NAMESPACE, session_id)
+        && pid > 0
+        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && let Some(target) = cli_brain_transcript_path(&home, session_id)
+    {
+        #[cfg(unix)]
+        let alive = i32::try_from(pid).ok().is_some_and(|p| {
+            p > 0 && nix::sys::signal::kill(nix::unistd::Pid::from_raw(p), None).is_ok()
+        });
+        #[cfg(not(unix))]
+        let alive = lico_foundation::platform::process_supervisor::process_is_alive(pid);
+        if alive {
+            let cancelling = cancel_claimed(session_id);
+            let state = if cancelling { "cancelling" } else { "running" };
+            return Some(build_transcript_activity_snapshot(
+                &target,
+                state,
+                now_epoch_ms(),
+            ));
+        }
+    }
+
     let hub = discover_antigravity_desktop_hub()?;
     let run_state = desktop_hub_get_run_state(&hub, session_id)?;
     let state = match run_state.as_str() {
@@ -2436,17 +2984,25 @@ fn compute_live_session_activity(session_id: &str) -> Option<Value> {
     } else {
         logs_dir.join("transcript_full.jsonl")
     };
-    let fallback_ms = fs::metadata(&target)
+    Some(build_transcript_activity_snapshot(
+        &target,
+        state,
+        now_epoch_ms(),
+    ))
+}
+
+fn build_transcript_activity_snapshot(target: &Path, state: &str, default_ms: i64) -> Value {
+    let fallback_ms = fs::metadata(target)
         .ok()
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as i64)
-        .unwrap_or_else(now_epoch_ms);
-    let tail = read_bounded_utf8_tail(&target, LIVE_TRANSCRIPT_TAIL_BYTES).unwrap_or_default();
+        .unwrap_or(default_ms);
+    let tail = read_bounded_utf8_tail(target, LIVE_TRANSCRIPT_TAIL_BYTES).unwrap_or_default();
     let parsed = parse_desktop_transcript_tail_activity(&tail, fallback_ms);
     let now_ms = now_epoch_ms();
     let last_activity_ms = parsed.last_activity_ms.max(parsed.started_at_ms);
-    Some(json!({
+    json!({
         "state": state,
         "cancelRequested": state == "cancelling",
         "model": parsed.model,
@@ -2459,7 +3015,7 @@ fn compute_live_session_activity(session_id: &str) -> Option<Value> {
         "lastProgressSummary": parsed.last_summary,
         "latestCommentary": parsed.last_summary,
         "commentaryLog": parsed.commentary_log,
-    }))
+    })
 }
 
 fn now_epoch_ms() -> i64 {
@@ -2595,10 +3151,27 @@ fn summarize_planner_step(val: &Value) -> Option<(&'static str, String)> {
                     .and_then(unquote_transcript_arg)
                     .map(|r| format!("协同子智能体 · {r}"))
                     .unwrap_or_else(|| "协同子智能体".to_owned()),
+                "manage_task" => "检查后台任务进展".to_owned(),
+                "schedule" => args
+                    .and_then(|a| a.get("Prompt"))
+                    .and_then(unquote_transcript_arg)
+                    .filter(|p| !p.contains('/'))
+                    .map(|p| format!("等待进展检查 · {}", truncate_clean(&p, 48)))
+                    .unwrap_or_else(|| "设定后台进展检查".to_owned()),
                 "search_web" => "检索网络资料".to_owned(),
                 other => format!("调用 {other}"),
             };
             return Some(("tool", summary));
+        }
+    }
+    if let Some(content) = val.get("content").and_then(Value::as_str).and_then(|raw| {
+        raw.lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('<') && !l.contains("/Users/"))
+    }) {
+        let cleaned = content.replace("**", "").replace('`', "");
+        if !cleaned.trim().is_empty() {
+            return Some(("commentary", cleaned));
         }
     }
     if val
@@ -2762,5 +3335,69 @@ mod live_activity_tests {
         );
         assert!(!parsed.commentary_log.iter().any(|s| s.contains("/secret")));
         assert_eq!(parsed.last_activity_ms - parsed.started_at_ms, 19_000);
+    }
+
+    #[test]
+    fn steer_spool_preserves_fifo_order_and_cleans_up() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let receipt = dir.path().join("receipt-1.json");
+        enqueue_steer_message(&receipt, "First steered command").expect("enqueue 1");
+        enqueue_steer_message(&receipt, "Second steered command").expect("enqueue 2");
+        let drained = drain_steer_messages(&receipt);
+        assert_eq!(
+            drained,
+            vec![
+                "First steered command".to_owned(),
+                "Second steered command".to_owned(),
+            ]
+        );
+        assert!(drain_steer_messages(&receipt).is_empty());
+        cleanup_steer_spool(&receipt);
+        assert!(!steer_spool_dir(&receipt).exists());
+    }
+
+    #[test]
+    fn attachment_extraction_appends_metadata_and_parent_dirs() {
+        let (prompt, dirs) = extract_prompt_with_attachments(
+            "Explain this screenshot",
+            &json!({
+                "attachments": [
+                    { "path": "/tmp/clip-a/shot1.png", "mediaType": "image/png" },
+                    { "path": "/tmp/clip-a/shot2.jpg", "mediaType": "image/jpeg" },
+                    { "path": "/tmp/clip-b/shot3.webp", "mediaType": "image/webp" },
+                ]
+            }),
+        );
+        assert!(prompt.contains("Explain this screenshot"));
+        assert!(prompt.contains("/tmp/clip-a/shot1.png"));
+        assert!(prompt.contains("/tmp/clip-b/shot3.webp"));
+        assert_eq!(
+            dirs,
+            vec![PathBuf::from("/tmp/clip-a"), PathBuf::from("/tmp/clip-b")]
+        );
+    }
+
+    #[test]
+    fn transcript_tail_captures_interim_content_and_task_tools() {
+        let fixture = concat!(
+            r#"{"step_index":1,"type":"USER_INPUT","created_at":"2026-12-29T12:00:00Z"}"#,
+            "\n",
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-12-29T12:00:04Z","model":"gemini-4-carbon-high","tool_calls":[{"name":"manage_task","args":{"Action":"\"status\""}}]}"#,
+            "\n",
+            r#"{"step_index":3,"type":"PLANNER_RESPONSE","created_at":"2026-12-29T12:00:09Z","model":"gemini-4-carbon-high","content":"**当前 5 张工单已完成 4 张**，正在做收尾校验。"}"#,
+        );
+        let parsed = parse_desktop_transcript_tail_activity(fixture, 1_000);
+        assert_eq!(parsed.last_kind, "commentary");
+        assert_eq!(
+            parsed.last_summary,
+            "当前 5 张工单已完成 4 张，正在做收尾校验。"
+        );
+        assert_eq!(
+            parsed.commentary_log,
+            vec![
+                "检查后台任务进展".to_owned(),
+                "当前 5 张工单已完成 4 张，正在做收尾校验。".to_owned(),
+            ]
+        );
     }
 }

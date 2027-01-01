@@ -77,9 +77,24 @@ fn sanitize_bounded(raw: &str, max_bytes: usize) -> String {
     }
 }
 
+fn humanize_tool_label(raw_tool: &str) -> String {
+    let trimmed = raw_tool.trim();
+    match trimmed {
+        "exec_command" | "run_command" | "bash" | "shell" => "执行终端命令".to_owned(),
+        "read_file" | "view_file" => "读取文件".to_owned(),
+        "edit_file" | "write_file" | "apply_patch" => "修改文件".to_owned(),
+        "search_web" | "web_search" => "检索网络资料".to_owned(),
+        "lico_prism_summon" | "lico_prism_dispatch" => "派发 Prism 并行专员".to_owned(),
+        "lico_prism_wait" => "等待 Prism 专员汇总进展".to_owned(),
+        "lico_prism_status" | "lico_prism_run_status" => "检查 Prism 任务状态".to_owned(),
+        other => format!("调用工具 · {other}"),
+    }
+}
+
 fn stream_frame_summary(kind: &str, frame: &Value) -> String {
     let payload = frame.get("payload");
-    if kind.eq_ignore_ascii_case("agent.message.completed")
+    let lower = kind.trim().to_ascii_lowercase();
+    if lower == "agent.message.completed"
         && let Some(text) = payload
             .and_then(|p| p.get("text"))
             .or_else(|| frame.get("text"))
@@ -94,22 +109,52 @@ fn stream_frame_summary(kind: &str, frame: &Value) -> String {
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
     {
-        return sanitize_summary(&format!("{kind}: {}", tool.trim()));
+        return sanitize_summary(&humanize_tool_label(tool));
+    }
+    if lower == "agent.turn.processing" {
+        let evidence = payload
+            .and_then(|p| p.get("evidenceKind"))
+            .and_then(Value::as_str)
+            .unwrap_or("activity")
+            .trim()
+            .to_ascii_lowercase();
+        return match evidence.as_str() {
+            "plan" => "正在规划执行步骤...".to_owned(),
+            "reasoning" => "正在思考与分析...".to_owned(),
+            "tool" => "正在调用工具...".to_owned(),
+            _ => "正在思考与处理...".to_owned(),
+        };
+    }
+    if lower.contains("chunk") || lower.contains("delta") {
+        if lower.contains("reasoning") || lower.contains("thinking") {
+            return "正在思考与分析...".to_owned();
+        }
+        return "正在生成回复...".to_owned();
+    }
+    if lower == "agent.turn.accepted"
+        || lower == "dispatch.turn.bound"
+        || lower == "conversation.state.delta"
+    {
+        return "正在准备执行环境...".to_owned();
+    }
+    if lower.contains("tool") && lower.contains("result") {
+        return "工具执行完成，继续分析...".to_owned();
+    }
+    if lower.contains("tool") {
+        return "正在调用工具...".to_owned();
     }
     if let Some(status) = payload
         .and_then(|p| p.get("status").or_else(|| p.get("phase")))
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
     {
-        return sanitize_summary(&format!("{kind}: {}", status.trim()));
-    }
-    if let Some(text_len) = payload
-        .and_then(|p| p.get("text").or_else(|| p.get("delta")))
-        .and_then(Value::as_str)
-        .map(str::len)
-        .filter(|len| *len > 0)
-    {
-        return sanitize_summary(&format!("{kind} (+{text_len} bytes)"));
+        let clean = status.trim();
+        return match clean {
+            "accepted" | "submitted" => "正在准备执行环境...".to_owned(),
+            "processing" => "正在思考与处理...".to_owned(),
+            "responding" => "正在生成回复...".to_owned(),
+            _ => sanitize_summary(clean),
+        };
     }
     sanitize_summary(kind)
 }
@@ -1021,6 +1066,31 @@ mod tests {
         assert_eq!(
             events.first().unwrap().progress_seq,
             301 - MAX_ROOM_EVENTS as u64 + 1
+        );
+    }
+
+    #[test]
+    fn stream_frame_summary_humanizes_raw_wire_events() {
+        assert_eq!(
+            stream_frame_summary(
+                "agent.turn.processing",
+                &json!({"event": "agent.turn.processing", "payload": {"evidenceKind": "reasoning"}})
+            ),
+            "正在思考与分析..."
+        );
+        assert_eq!(
+            stream_frame_summary(
+                "agent.turn.processing",
+                &json!({"event": "agent.turn.processing", "payload": {"evidenceKind": "tool", "toolName": "exec_command"}})
+            ),
+            "执行终端命令"
+        );
+        assert_eq!(
+            stream_frame_summary(
+                "agent.message.chunk",
+                &json!({"event": "agent.message.chunk", "payload": {"text": "hello"}})
+            ),
+            "正在生成回复..."
         );
     }
 }

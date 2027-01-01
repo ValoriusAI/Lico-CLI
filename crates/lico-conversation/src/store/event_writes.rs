@@ -486,6 +486,28 @@ impl ConversationStore {
         })
     }
 
+    pub fn posted_event_has_images(
+        &self,
+        conversation_id: &str,
+        event_id: &str,
+    ) -> StoreResult<bool> {
+        validate_identifier(conversation_id, "conversation_id")?;
+        validate_identifier(event_id, "event_id")?;
+        self.with_connection(|connection| {
+            let exists = connection.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM events e
+                    JOIN event_parts ep ON ep.event_id = e.id
+                    WHERE e.id = ?1 AND e.conversation_id = ?2
+                      AND ep.kind = 'image' AND ep.runtime_cursor IS NULL
+                 )",
+                params![event_id, conversation_id],
+                |row| row.get::<_, bool>(0),
+            )?;
+            Ok(exists)
+        })
+    }
+
     /// The stored text of one posted Event Part, validated to belong to the
     /// Conversation and that Event. Image parts read back as empty text so a
     /// Part-scoped SourceRef cannot widen to another Part's content.

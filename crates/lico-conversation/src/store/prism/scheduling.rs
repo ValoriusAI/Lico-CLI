@@ -77,6 +77,8 @@ pub(super) fn project(
                 continue;
             }
             for k in [
+                "displayName",
+                "delegatedPrompt",
                 "model",
                 "reasoningEffort",
                 "routeReceipt",
@@ -88,6 +90,14 @@ pub(super) fn project(
                 if let Some(v) = value.get(k).filter(|v| !v.is_null()) {
                     item[k] = v.clone();
                 }
+            }
+            if item.get("delegatedPrompt").is_none()
+                && let Some(deliverable) = value
+                    .pointer("/handoff/deliverable")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            {
+                item["delegatedPrompt"] = json!(deliverable);
             }
         }
     }

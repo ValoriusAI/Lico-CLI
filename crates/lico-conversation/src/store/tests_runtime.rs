@@ -79,6 +79,96 @@ fn distinct_completed_reply_after_commentary_becomes_its_own_message_unit() {
 }
 
 #[test]
+fn trailing_newline_on_streamed_chunks_does_not_duplicate_completed_reply() {
+    let store = ConversationStore::open_in_memory().unwrap();
+    let conversation = store.create_conversation("Project", owner()).unwrap();
+    let agent = store
+        .add_member(
+            &conversation.id,
+            Principal {
+                id: "agent:antigravity".into(),
+                kind: PrincipalKind::Agent,
+                display_name: "Antigravity".into(),
+                agent_id: Some("antigravity".into()),
+                created_at_unix_ms: 1,
+            },
+            MembershipAccess::Member,
+        )
+        .unwrap();
+    let scope = store
+        .prepare_runtime_dispatch(
+            "antigravity",
+            "",
+            "hello",
+            Some(&conversation.id),
+            Some(&agent.id),
+            Some("event:user"),
+            None,
+        )
+        .unwrap();
+    store
+        .append_runtime_frame(
+            &scope,
+            1,
+            &serde_json::json!({
+                "event": "agent.message.chunk",
+                "sessionId": "session-1",
+                "turnId": "turn-1",
+                "payload": {"text": "已确认收到完成回执，无需重复处理。"}
+            }),
+        )
+        .unwrap();
+    store
+        .append_runtime_frame(
+            &scope,
+            2,
+            &serde_json::json!({
+                "event": "agent.message.chunk",
+                "sessionId": "session-1",
+                "turnId": "turn-1",
+                "payload": {"text": "\n"}
+            }),
+        )
+        .unwrap();
+    store
+        .append_runtime_frame(
+            &scope,
+            3,
+            &serde_json::json!({
+                "event": "agent.message.completed",
+                "sessionId": "session-1",
+                "turnId": "turn-1",
+                "payload": {"text": "已确认收到完成回执，无需重复处理。"}
+            }),
+        )
+        .unwrap();
+    let event = store
+        .page_events(&conversation.id, None, 50)
+        .unwrap()
+        .events
+        .into_iter()
+        .find(|candidate| candidate.id == scope.event_id)
+        .unwrap();
+    let text_parts: Vec<_> = event
+        .parts
+        .iter()
+        .filter(|part| part.kind == EventPartKind::Text)
+        .collect();
+    assert_eq!(text_parts.len(), 2);
+    let combined: String = text_parts
+        .iter()
+        .map(|part| part.content.as_str())
+        .collect();
+    assert_eq!(combined, "已确认收到完成回执，无需重复处理。\n");
+    let boundary = event
+        .parts
+        .iter()
+        .filter(|part| part.kind == EventPartKind::Metadata && part.content.contains("messageUnit"))
+        .collect::<Vec<_>>();
+    assert!(boundary.is_empty());
+}
+
+#[test]
 fn user_message_projection_does_not_mix_into_agent_event() {
     let store = ConversationStore::open_in_memory().unwrap();
     let conversation = store.create_conversation("Project", owner()).unwrap();

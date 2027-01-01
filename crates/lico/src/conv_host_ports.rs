@@ -566,6 +566,20 @@ impl VendorLaneControlPort for HostVendorLaneControl {
                     crate::platform::vendor_runtime::codex::active_control::ControlDisposition::TransportUnavailable => "unavailable",
                 }
             }
+            "antigravity" => {
+                match crate::platform::vendor_runtime::antigravity::steer(session_id, text) {
+                    crate::platform::vendor_runtime::antigravity::ControlDisposition::Accepted => {
+                        "accepted"
+                    }
+                    crate::platform::vendor_runtime::antigravity::ControlDisposition::NoActiveTurn => {
+                        "no_active_turn"
+                    }
+                    crate::platform::vendor_runtime::antigravity::ControlDisposition::SessionUnavailable => {
+                        "session_unavailable"
+                    }
+                    _ => "unavailable",
+                }
+            }
             "pi" => {
                 let Some(turn_id) = turn_id else {
                     return "unavailable";

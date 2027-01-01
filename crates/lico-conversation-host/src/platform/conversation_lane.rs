@@ -704,6 +704,12 @@ pub fn steer_turn(params: &Value) -> Result<Value> {
     }
     let session_id = runtime_adapters::text_param_public(params, &["sessionId", "nativeSessionId"])
         .filter(|value| !value.is_empty())
+        .or_else(|| {
+            (adapter == RuntimeAdapter::Antigravity).then(|| {
+                runtime_adapters::text_param_public(params, &["turnHandle", "dispatchId"])
+                    .filter(|value| !value.is_empty())
+            })?
+        })
         .ok_or_else(|| anyhow!("steer requires an exact native session identifier"))?;
     let text = runtime_adapters::text_param_public(params, &["text", "message", "prompt"])
         .filter(|value| !value.trim().is_empty())
