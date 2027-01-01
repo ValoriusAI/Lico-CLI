@@ -350,9 +350,6 @@ impl ConversationStore {
             tx.commit()?;
             Ok(board)
         })
-        .inspect(|board| {
-            self.sync_telostate_blackboard(board);
-        })
     }
 }
 

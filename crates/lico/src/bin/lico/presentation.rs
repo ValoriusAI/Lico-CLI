@@ -1,10 +1,21 @@
 use super::*;
+use std::io::Write;
+
+pub(super) fn output(args: std::fmt::Arguments<'_>) {
+    if let Err(error) = writeln!(io::stdout().lock(), "{args}") {
+        if error.kind() == io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        let _ = writeln!(io::stderr().lock(), "lico output failed: {error}");
+        std::process::exit(1);
+    }
+}
 
 pub(super) fn print_json(value: &Value) {
-    println!(
+    output(format_args!(
         "{}",
         serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string())
-    );
+    ));
 }
 
 pub(super) fn print_usage() {

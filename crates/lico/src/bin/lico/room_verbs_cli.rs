@@ -70,9 +70,9 @@ fn run_tail(args: &[String], json_output: bool) -> Result<()> {
         .first()
         .is_some_and(|a| matches!(a.as_str(), "-h" | "--help" | "help"))
     {
-        println!(
+        super::presentation::output(format_args!(
             "Usage: lico tail [--room <id>] [--after <seq>] [--limit <n>] [--blob <digest>] [--json]"
-        );
+        ));
         return Ok(());
     }
     let mut params = TailParams::default();
@@ -101,7 +101,7 @@ fn run_tail(args: &[String], json_output: bool) -> Result<()> {
     if json_output {
         print_json(&serde_json::to_value(&result)?);
     } else {
-        println!("{}", result.to_plain_text());
+        super::presentation::output(format_args!("{}", result.to_plain_text()));
     }
     Ok(())
 }
@@ -112,9 +112,9 @@ fn run_say(args: &[String], json_output: bool) -> Result<()> {
             .first()
             .is_some_and(|a| matches!(a.as_str(), "-h" | "--help" | "help"))
     {
-        println!(
+        super::presentation::output(format_args!(
             "Usage: lico say [--room <id>] [<message>] [--agent <id>] [--cwd <dir>] [--model <id>] [--effort <level>] [--posture <workcard|speech|backstage>] [--await] [--no-summon] [--scope <path>...] [--owner <id> --deliverable <text> [--parent <id>] [--block-on-collision]] [--artifact <text>] [--decision-question <q> --option <label[::rationale]>... [--task-id <id>] [--impact <scope>]] [--resolve-task <id> --choice <opt> [--note <text>]] [--json]"
-        );
+        ));
         return Ok(());
     }
     let mut params = SayParams::default();
@@ -201,11 +201,12 @@ fn run_say(args: &[String], json_output: bool) -> Result<()> {
         });
     }
 
-    let result = dispatch("room.say", &params, say_target(&params).is_some(), room_say)?;
+    let start_host = say_target(&params).is_some() || params.resolve_task_id.is_some();
+    let result = dispatch("room.say", &params, start_host, room_say)?;
     if json_output {
         print_json(&serde_json::to_value(&result)?);
     } else {
-        println!("{}", result.to_plain_text());
+        super::presentation::output(format_args!("{}", result.to_plain_text()));
     }
     Ok(())
 }
@@ -215,9 +216,9 @@ fn run_board(args: &[String], json_output: bool) -> Result<()> {
         .first()
         .is_some_and(|a| matches!(a.as_str(), "-h" | "--help" | "help"))
     {
-        println!(
+        super::presentation::output(format_args!(
             "Usage: lico board [--room <id>] [--set <content>] [--section <key> (--content <text> | --remove)] [--telos <id>] [--release-scope <task-id>] [--json]"
-        );
+        ));
         return Ok(());
     }
     let mut params = BoardParams::default();
@@ -251,7 +252,7 @@ fn run_board(args: &[String], json_output: bool) -> Result<()> {
     if json_output {
         print_json(&serde_json::to_value(&result)?);
     } else {
-        println!("{}", result.to_plain_text());
+        super::presentation::output(format_args!("{}", result.to_plain_text()));
     }
     Ok(())
 }

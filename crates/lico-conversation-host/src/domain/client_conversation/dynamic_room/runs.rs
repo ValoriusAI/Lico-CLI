@@ -1295,51 +1295,56 @@ pub(super) fn summon(
         format!("The assistant invited {display_label} to {action}.")
     });
     let lineage = uuid::Uuid::new_v4().simple().to_string();
-    let admission = store.admit_prism_run(&PrismAdmission {
-        room: conversation_id,
-        actor,
-        principal: principal(agent_id, &display_label),
-        request_id,
-        request_hash: &hash,
-        mode,
-        dry_run,
-        posture: posture.as_str(),
-        group_id: optional_str(object, "groupId"),
-        depends_on: &depends_on,
-        source_ids: &source_event_ids,
-        handoff: handoff.as_ref(),
-        budget,
-        session_policy: if dry_run || read_only || isolated {
-            PrismSessionPolicy::Isolated
-        } else {
-            match object.get("freshSession").and_then(Value::as_bool) {
-                Some(true) => PrismSessionPolicy::Fresh,
-                Some(false) => PrismSessionPolicy::RequireBinding,
-                None => PrismSessionPolicy::Automatic { cwd: effective_cwd },
-            }
+    let scope = (writable && (handoff.is_none() || !object.contains_key("scope")))
+        .then_some((paths.as_slice(), prompt));
+    let admission = store.admit_prism_run_with_scope(
+        &PrismAdmission {
+            room: conversation_id,
+            actor,
+            principal: principal(agent_id, &display_label),
+            request_id,
+            request_hash: &hash,
+            mode,
+            dry_run,
+            posture: posture.as_str(),
+            group_id: optional_str(object, "groupId"),
+            depends_on: &depends_on,
+            source_ids: &source_event_ids,
+            handoff: handoff.as_ref(),
+            budget,
+            session_policy: if dry_run || read_only || isolated {
+                PrismSessionPolicy::Isolated
+            } else {
+                match object.get("freshSession").and_then(Value::as_bool) {
+                    Some(true) => PrismSessionPolicy::Fresh,
+                    Some(false) => PrismSessionPolicy::RequireBinding,
+                    None => PrismSessionPolicy::Automatic { cwd: effective_cwd },
+                }
+            },
+            lineage_digest: &digest(&lineage),
+            notice,
+            invitation,
+            contract: json!({
+                "repoRoot":writer.as_ref().map(|w|&w.root),
+                "writeScope":writable.then(||writer.as_ref().map_or(&paths,|w|&w.paths)),
+                "launch":launch,
+                "routeReceipt":launch.route.receipt,
+                "isolation":writer.map(|w|json!({"tier":if w.isolated{2}else{1}})),
+                "allowBlocker": object.get("allowBlocker"),
+                "model": model,
+                "reasoningEffort": reasoning_effort,
+                "permissionMode": permission_mode,
+                "notifyAssistant": notify_assistant,
+            }),
+            capabilities: run_capabilities(
+                agent_id,
+                writable
+                    && !matches!(object.get("verify"), Some(Value::Bool(false)))
+                    && optional_str(object, "verify") != Some("none"),
+            ),
         },
-        lineage_digest: &digest(&lineage),
-        notice,
-        invitation,
-        contract: json!({
-            "repoRoot":writer.as_ref().map(|w|&w.root),
-            "writeScope":writable.then(||writer.as_ref().map_or(&paths,|w|&w.paths)),
-            "launch":launch,
-            "routeReceipt":launch.route.receipt,
-            "isolation":writer.map(|w|json!({"tier":if w.isolated{2}else{1}})),
-            "allowBlocker": object.get("allowBlocker"),
-            "model": model,
-            "reasoningEffort": reasoning_effort,
-            "permissionMode": permission_mode,
-            "notifyAssistant": notify_assistant,
-        }),
-        capabilities: run_capabilities(
-            agent_id,
-            writable
-                && !matches!(object.get("verify"), Some(Value::Bool(false)))
-                && optional_str(object, "verify") != Some("none"),
-        ),
-    });
+        scope,
+    );
     if admission.is_err()
         && let Some(link) = &handoff
     {
@@ -1349,22 +1354,6 @@ pub(super) fn summon(
     let receipt = attach_handoff(serde_json::to_value(&start.receipt)?, &start);
     if start.reused {
         return Ok(receipt);
-    }
-    if writable && (handoff.is_none() || !object.contains_key("scope")) {
-        let claim = lico_conversation::store::WriteScopeClaim {
-            task_id: handoff
-                .as_ref()
-                .map_or_else(|| start.receipt.run_id.clone(), |link| link.task_id.clone()),
-            owner: agent_id.into(),
-            scope: paths,
-            deliverable: prompt.into(),
-            parent_id: None,
-            claimed_at_ms: now_unix_ms(),
-        };
-        if let Err(error) = store.claim_write_scope(conversation_id, claim, false) {
-            store.fail_prism_run(&start.receipt.run_id, "write_scope_unavailable")?;
-            return Err(error);
-        }
     }
     let hub = runtime.and_then(|rt| rt.event_hub().cloned());
     if let Some(ref h) = hub {

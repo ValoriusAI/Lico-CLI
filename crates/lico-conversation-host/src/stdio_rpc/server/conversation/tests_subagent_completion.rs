@@ -464,6 +464,21 @@ fn later_observer_failure_cannot_overwrite_first_native_terminal() {
 }
 
 #[test]
+fn handoff_waits_for_specialist_and_settlement_callbacks_but_not_idle_clients() {
+    let runtime = runtime(DEFAULT_TURN_CACHE_BYTES);
+    runtime.client_connected();
+    let specialist = runtime.admit_prism_job().unwrap();
+    assert!(!runtime.stop_if_idle());
+    let callback = RuntimeJob::begin(runtime.inner.clone());
+    drop(specialist);
+    assert!(!runtime.stop_if_idle());
+    drop(callback);
+    assert!(runtime.stop_if_idle());
+    assert!(runtime.admit_prism_job().is_err());
+    runtime.client_disconnected();
+}
+
+#[test]
 fn persistent_runtime_is_not_idle_with_client_or_active_turn() {
     let runtime = runtime(DEFAULT_TURN_CACHE_BYTES);
     assert!(runtime.idle());

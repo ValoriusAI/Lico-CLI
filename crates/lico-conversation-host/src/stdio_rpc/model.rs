@@ -13,6 +13,7 @@ pub enum StdioRpcMethod {
         portable_data_dir: Option<PathBuf>,
     },
     RpcPing,
+    DrainWhenIdle,
     RpcCancel {
         params: Value,
     },
@@ -58,6 +59,10 @@ pub enum StdioRpcMethod {
     },
     DataHomeCleanup {
         params: Value,
+    },
+    SystemUninstall {
+        args: Vec<String>,
+        apply: bool,
     },
     UpdateCommand {
         args: Vec<String>,

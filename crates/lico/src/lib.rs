@@ -121,14 +121,18 @@ pub fn install_environment_ports() -> Result<(), &'static str> {
 }
 
 /// Whether this host admits a new Agent execution right now: admission is open
-/// unless a maintenance switch holds the close-admission barrier.
+/// during a client swap, but closed during package activation.
 pub(crate) fn admits_agent_execution() -> bool {
     let Ok(data_root) = lico_foundation::platform::paths::portable_data_dir() else {
         return false;
     };
     domain::work_admission::WorkAdmission::open(data_root)
         .barrier()
-        .is_ok_and(|barrier| barrier.is_none())
+        .is_ok_and(|barrier| {
+            barrier.is_none_or(|held| {
+                held.operation == domain::work_admission::MaintenanceOperation::ClientReplacement
+            })
+        })
 }
 
 /// The workflow composition: this host's answers for the ports

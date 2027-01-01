@@ -44,7 +44,16 @@ fn main() -> Result<()> {
     lico::platform::vendor_runtime::codex::close_standby();
     lico::platform::vendor_runtime::claude_code::close_idle();
     lico_agent_drivers::acp_session_transport::close_idle();
-    result
+    match result {
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) =>
+        {
+            Ok(())
+        }
+        other => other,
+    }
 }
 
 fn run_cli() -> Result<()> {
@@ -81,7 +90,7 @@ fn run_cli() -> Result<()> {
                 "version": env!("CARGO_PKG_VERSION"),
             }));
         } else {
-            println!("lico {}", env!("CARGO_PKG_VERSION"));
+            presentation::output(format_args!("lico {}", env!("CARGO_PKG_VERSION")));
         }
         return Ok(());
     }
@@ -98,7 +107,7 @@ fn run_cli() -> Result<()> {
                 "usage": usage,
             }));
         } else {
-            println!("{usage}");
+            presentation::output(format_args!("{usage}"));
         }
         return Ok(());
     }
@@ -115,7 +124,7 @@ fn run_cli() -> Result<()> {
                 "usage": usage,
             }));
         } else {
-            println!("{usage}");
+            presentation::output(format_args!("{usage}"));
         }
         return Ok(());
     }
@@ -154,10 +163,15 @@ fn run_cli() -> Result<()> {
     {
         eprintln!("lico environment ports remain unavailable: {error}");
     }
-    // Dedicated conversation/Prism/catalog stdio RPC stream (with legacy alias).
-    if pre_dispatch_args == ["conversation", "serve", "--stdio"]
-        || pre_dispatch_args == ["serve", "--stdio"]
-    {
+    // A new client can attach to an older live host without booting its
+    // own host. Claim its bundle handoff in the candidate process itself.
+    let conversation_proxy = pre_dispatch_args == ["conversation", "serve", "--stdio"]
+        || pre_dispatch_args == ["serve", "--stdio"];
+    if conversation_proxy || pre_dispatch_args == ["rpc", "conversation-endpoint"] {
+        let root = lico_foundation::platform::paths::portable_data_dir_read_only()?;
+        lico::domain::client_update::reconcile_startup_handoff(&root)?;
+    }
+    if conversation_proxy {
         // The RPC wire response is already fail-closed and redacted. Keep the
         // process panic hook equally bounded so a panic payload cannot leak a
         // path, command argument, or secret to the parent application's logs.
@@ -214,18 +228,18 @@ fn run_cli() -> Result<()> {
     }
     if pre_dispatch_args == ["rpc", "conversation-endpoint"] {
         let info = conversation_host::ensure_endpoint_info()?;
-        println!("{}", serde_json::to_string(&info)?);
+        presentation::output(format_args!("{}", serde_json::to_string(&info)?));
         return Ok(());
     }
     if pre_dispatch_args == ["rpc", "conversation-host"] {
         panic::set_hook(Box::new(|_| {
             eprintln!("lico conversation RPC host terminated unexpectedly");
         }));
-        // Only the persistent conversation SQLite writer holds a shared
-        // data-home lease so exclusive relocation can stop and drain it safely.
-        let _data_home_access =
-            lico_foundation::platform::data_home_access::acquire_process_data_home_access()?;
-        let root = lico_foundation::platform::paths::portable_data_dir_read_only()?;
+        let root = {
+            let _access =
+                lico_foundation::platform::data_home_access::acquire_process_data_home_access()?;
+            lico_foundation::platform::paths::portable_data_dir()?
+        };
         lico::domain::client_update::reconcile_startup_handoff(&root)?;
         return conversation_host::serve_host();
     }
@@ -328,34 +342,12 @@ fn dispatch_canonical_domain(
         };
     }
 
-    let resolution = match domain {
-        DomainId::Targets => lico_contracts::routes::targets::resolve_canonical(sub_args),
-        DomainId::Statistics => lico_contracts::routes::statistics::resolve_canonical(sub_args),
-        DomainId::Gateway => lico_contracts::routes::gateway::resolve_canonical(sub_args),
-        DomainId::Network => lico_contracts::routes::network::resolve_canonical(sub_args),
-        DomainId::Extensions => lico_contracts::routes::extensions::resolve_canonical(sub_args),
-        DomainId::Conversation => lico_contracts::routes::conversation::resolve_canonical(sub_args),
-        DomainId::System => lico_contracts::routes::system::resolve_canonical(sub_args),
-    };
-    let resolution = match resolution {
-        Ok(res) => res,
+    let operation = match lico_contracts::routes::resolve_operation(domain, sub_args) {
+        Ok(op) => op,
         Err(err) => return emit_domain_error(err, json_output),
     };
-    if resolution.legacy_args.is_empty() {
-        let err = CommandError::new(
-            domain,
-            "cli_operation_unsupported",
-            format!(
-                "{} requires a dedicated process mode",
-                resolution.canonical_args.join(" ")
-            ),
-        );
-        return emit_domain_error(err, json_output);
-    }
-
-    let legacy_args = resolution.legacy_args;
     let exec = catch_unwind(AssertUnwindSafe(|| {
-        lico::ffi::commands::native_rpc::normalize(legacy_args)
+        lico::ffi::commands::native_rpc::normalize(operation.args)
             .and_then(|args| materialize_private_stdin_json(args, io::stdin().lock()))
             .and_then(execute_local_cli)
     }));
@@ -439,12 +431,13 @@ fn execute_local_cli(args: Vec<String>) -> Result<lico::ffi::commands::CliExecut
             native_rpc::HostOutput::Result,
         );
     }
+    let operation = lico_contracts::routes::CommandId::for_args(&args);
     let command = admit_cli_command(args)?;
     if command.path() == ["agent", "conversation", "steer"]
         && let Some(params) = command.option_json("stdin-json")
         && (params.get("adapterCallbackTokenRef").is_some()
             || params.get("interactionResponse").is_some())
-        && let Ok(stream) = lico::platform::conversation_host_transport::connect_existing()
+        && let Ok(stream) = conversation_host::connect_for_cli(true)
     {
         let request = native_rpc::host_steer_request(params)?;
         let response = native_rpc::execute_host_call(
@@ -468,11 +461,12 @@ fn execute_local_cli(args: Vec<String>) -> Result<lico::ffi::commands::CliExecut
             conversation_host::connect_for_cli(command.option_flag("require-running-host"))?;
         return native_rpc::execute_host_call(stream, request, io::stdout().lock(), output);
     }
-    let requires_host = matches!(
-        command.path(),
-        ["subagents", "execute"] | ["conversation", "list"] | ["mcp", "start" | "reload"]
-    ) || (command.path() == ["conversation", "execute"]
-        && command.option_flag("ensure-host"))
+    let requires_host = operation == lico_contracts::routes::CommandId::SubagentExecute
+        || matches!(
+            command.path(),
+            ["conversation", "list"] | ["mcp", "start" | "reload"]
+        )
+        || (command.path() == ["conversation", "execute"] && command.option_flag("ensure-host"))
         || (command.path() == ["conversation", "get"]
             && command
                 .option_text("conversation-id")

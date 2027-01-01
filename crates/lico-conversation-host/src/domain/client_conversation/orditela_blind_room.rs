@@ -1349,7 +1349,7 @@ pub(super) fn promote_room_to_blind(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    // If already bound in place, refresh incrementally past `last_synced_seq`.
+    // If already bound in place, refresh incrementally past the local export cursor.
     let (room_id_hex, epoch, mut state_root_hex, created_new, prior_synced_seq) =
         if let Some(existing) = store.get_blind_room_binding(conversation_id)? {
             (
@@ -1357,7 +1357,7 @@ pub(super) fn promote_room_to_blind(
                 existing.epoch,
                 existing.last_state_root,
                 false,
-                existing.last_synced_seq,
+                existing.last_exported_seq,
             )
         } else {
             let mut create_params = Value::Object(object.clone());
@@ -1384,6 +1384,11 @@ pub(super) fn promote_room_to_blind(
     let room_cwd = store.conversation_primary_working_directory(conversation_id);
     let workspace_coord = room_cwd.as_deref().and_then(derive_workspace_coordinate);
     let mut pushed_events = 0_usize;
+    let already_exported_ids = lico_network::blind_rooms::known_conversation_event_ids_in(
+        &data_home,
+        &room_id_hex,
+        !offline,
+    )?;
     let mut max_seq = prior_synced_seq;
     let mut cursor_seq: i64 = i64::try_from(prior_synced_seq).unwrap_or(0);
     loop {
@@ -1400,6 +1405,18 @@ pub(super) fn promote_room_to_blind(
             advanced = true;
             let ev_seq = u64::try_from(ev.sequence.max(0)).unwrap_or(0);
             max_seq = max_seq.max(ev_seq);
+            // Skip events originally imported from blind-room sync or snapshot,
+            // or already exported into this blind room.
+            if ev.correlation_id.as_deref().is_some_and(|c| {
+                c.starts_with("blind:")
+                    || c.starts_with("blind-snap:")
+                    || c.starts_with("blind-snap-digest:")
+                    || c.starts_with("blind-event:")
+            }) || already_exported_ids.contains(&ev.id)
+            {
+                continue;
+            }
+
             let payload = serialize_event_for_blind_room(
                 &conversation,
                 room_cwd.as_deref(),

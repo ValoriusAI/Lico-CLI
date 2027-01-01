@@ -91,6 +91,10 @@ impl RuntimeAdapterHostPort for HostRuntimeAdapters {
         crate::platform::runtime_adapters::remove_prism_approval(key, expected_token);
     }
 
+    fn has_pending_prism_approvals(&self) -> bool {
+        crate::platform::runtime_adapters::has_pending_prism_approvals()
+    }
+
     fn pending_prism_approvals(&self, room: &str, seat: &str, run: &str) -> Vec<Value> {
         crate::platform::runtime_adapters::pending_prism_approvals(room, seat, run)
     }

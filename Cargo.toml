@@ -36,7 +36,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.6.3"
+version = "0.6.4"
 edition = "2024"
 rust-version = "1.95.0"
 repository = "https://github.com/ValoriusAI/Lico-CLI.git"
@@ -44,36 +44,36 @@ license = "AGPL-3.0-or-later"
 
 [workspace.dependencies]
 # Internal publishable crates, pinned to the workspace version.
-lico-catalog-convergence = { path = "crates/lico-catalog-convergence", version = "=0.6.3" }
-lico-contracts = { path = "crates/lico-contracts", version = "=0.6.3" }
-lico-sandbox = { path = "crates/lico-sandbox", version = "=0.6.3" }
-lico-custody = { path = "crates/lico-custody", version = "=0.6.3" }
-lico-llm-gateway = { path = "crates/lico-llm-gateway", version = "=0.6.3" }
-lico-network = { path = "crates/lico-network", version = "=0.6.3" }
-lico-a4aa-bridge = { path = "crates/lico-a4aa-bridge", version = "=0.6.3" }
-lico-agent-adapter-sdk = { path = "crates/lico-agent-adapter-sdk", version = "=0.6.3" }
-lico-agent-drivers = { path = "crates/lico-agent-drivers", version = "=0.6.3" }
-lico-agent-lico-core = { path = "crates/lico-agent-lico-core", version = "=0.6.3" }
-lico-agent-lico-agent = { path = "crates/lico-agent-lico-agent", version = "=0.6.3" }
-lico-agent-runtime = { path = "crates/lico-agent-runtime", version = "=0.6.3" }
-lico-agent-targets = { path = "crates/lico-agent-targets", version = "=0.6.3" }
-lico-application = { path = "crates/lico-application", version = "=0.6.3" }
-lico-client-state = { path = "crates/lico-client-state", version = "=0.6.3" }
-lico-conversation = { path = "crates/lico-conversation", version = "=0.6.3" }
-lico-conversation-host = { path = "crates/lico-conversation-host", version = "=0.6.3" }
-lico-extension-contracts = { path = "crates/lico-extension-contracts", version = "=0.6.3" }
-lico-extensions-host = { path = "crates/lico-extensions-host", version = "=0.6.3" }
-lico-foundation = { path = "crates/lico-foundation", version = "=0.6.3" }
-lico-mcp = { path = "crates/lico-mcp", version = "=0.6.3" }
-lico-model-catalog = { path = "crates/lico-model-catalog", version = "=0.6.3" }
-lico-private-gateway = { path = "crates/lico-private-gateway", version = "=0.6.3" }
-lico-project = { path = "crates/lico-project", version = "=0.6.3" }
-lico-public-gateway = { path = "crates/lico-public-gateway", version = "=0.6.3", default-features = false }
-lico-runtime-adapters = { path = "crates/lico-runtime-adapters", version = "=0.6.3" }
-lico-state-machine-codegen = { path = "crates/lico-state-machine-codegen", version = "=0.6.3" }
-lico-workflow = { path = "crates/lico-workflow", version = "=0.6.3" }
-lico-workflow-runtime = { path = "crates/lico-workflow-runtime", version = "=0.6.3" }
-lico-workflow-store = { path = "crates/lico-workflow-store", version = "=0.6.3" }
+lico-catalog-convergence = { path = "crates/lico-catalog-convergence", version = "=0.6.4" }
+lico-contracts = { path = "crates/lico-contracts", version = "=0.6.4" }
+lico-sandbox = { path = "crates/lico-sandbox", version = "=0.6.4" }
+lico-custody = { path = "crates/lico-custody", version = "=0.6.4" }
+lico-llm-gateway = { path = "crates/lico-llm-gateway", version = "=0.6.4" }
+lico-network = { path = "crates/lico-network", version = "=0.6.4" }
+lico-a4aa-bridge = { path = "crates/lico-a4aa-bridge", version = "=0.6.4" }
+lico-agent-adapter-sdk = { path = "crates/lico-agent-adapter-sdk", version = "=0.6.4" }
+lico-agent-drivers = { path = "crates/lico-agent-drivers", version = "=0.6.4" }
+lico-agent-lico-core = { path = "crates/lico-agent-lico-core", version = "=0.6.4" }
+lico-agent-lico-agent = { path = "crates/lico-agent-lico-agent", version = "=0.6.4" }
+lico-agent-runtime = { path = "crates/lico-agent-runtime", version = "=0.6.4" }
+lico-agent-targets = { path = "crates/lico-agent-targets", version = "=0.6.4" }
+lico-application = { path = "crates/lico-application", version = "=0.6.4" }
+lico-client-state = { path = "crates/lico-client-state", version = "=0.6.4" }
+lico-conversation = { path = "crates/lico-conversation", version = "=0.6.4" }
+lico-conversation-host = { path = "crates/lico-conversation-host", version = "=0.6.4" }
+lico-extension-contracts = { path = "crates/lico-extension-contracts", version = "=0.6.4" }
+lico-extensions-host = { path = "crates/lico-extensions-host", version = "=0.6.4" }
+lico-foundation = { path = "crates/lico-foundation", version = "=0.6.4" }
+lico-mcp = { path = "crates/lico-mcp", version = "=0.6.4" }
+lico-model-catalog = { path = "crates/lico-model-catalog", version = "=0.6.4" }
+lico-private-gateway = { path = "crates/lico-private-gateway", version = "=0.6.4" }
+lico-project = { path = "crates/lico-project", version = "=0.6.4" }
+lico-public-gateway = { path = "crates/lico-public-gateway", version = "=0.6.4", default-features = false }
+lico-runtime-adapters = { path = "crates/lico-runtime-adapters", version = "=0.6.4" }
+lico-state-machine-codegen = { path = "crates/lico-state-machine-codegen", version = "=0.6.4" }
+lico-workflow = { path = "crates/lico-workflow", version = "=0.6.4" }
+lico-workflow-runtime = { path = "crates/lico-workflow-runtime", version = "=0.6.4" }
+lico-workflow-store = { path = "crates/lico-workflow-store", version = "=0.6.4" }
 # One canonical version per shared dependency. Members reference these via
 # `workspace = true`; keep direct-dependency generations in one place.
 #
@@ -99,17 +99,17 @@ a4aa-opencode = "=0.6.0"
 a4aa-pi = "=0.6.0"
 agents-with-profiles = { version = "=0.3.0", default-features = false, features = ["dialects", "presets"] }
 virtual-agent = "=0.2.0"
-telostate = "0.3.0"
-aor = "0.5.0"
-aor-close = "0.5.0"
-aor-decision = "0.5.0"
-aor-defense = "0.5.0"
-aor-dispatch = "0.5.0"
-aor-handoff = "0.5.0"
-aor-payload = "0.5.0"
-aor-resource = "0.5.0"
-aor-verify = "0.5.0"
-aor-wait = "0.5.0"
+telostate = "0.3.1"
+aor = "0.5.1"
+aor-close = "0.5.1"
+aor-decision = "0.5.1"
+aor-defense = "0.5.1"
+aor-dispatch = "0.5.1"
+aor-handoff = "0.5.1"
+aor-payload = "0.5.1"
+aor-resource = "0.5.1"
+aor-verify = "0.5.1"
+aor-wait = "0.5.1"
 # The hook domain engine consumes the A4AA hook operators.
 ahe = "0.3.1"
 # Pin a4mp to the exact release fairliny-gateway binds so adapter, wire, and
@@ -161,8 +161,8 @@ cordinary = { git = "https://github.com/Sublica/Cordinary.git", rev = "83c2a66d7
 # Layer 2: Async Cordinary endpoint client & BadTower.js mailbox/blind-room carrier.
 cordinary-client = { git = "https://github.com/Sublica/Cordinary.git", rev = "83c2a66d711059dc5d2236e6e317963d850b3e9f" }
 # Host-neutral local Orditela execution SDK (terminal-full profile: core-runner + agentops + terminal-ipc + immutable defense).
-orditela-sandbox = "0.2.0"
-orditela-sdk = { version = "0.2.0", features = ["terminal-full"] }
+orditela-sandbox = "0.2.1"
+orditela-sdk = { version = "0.2.1", features = ["terminal-full"] }
 log = "0.4"
 mime_guess = "2.0"
 ml-dsa = { version = "=0.1.1", default-features = false, features = ["alloc", "zeroize"] }

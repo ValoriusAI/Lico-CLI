@@ -98,6 +98,16 @@ impl CliClient {
     }
 
     fn execute(&mut self, args: Vec<String>) -> Result<Value> {
+        use lico_contracts::routes::{CommandId, admit_rpc_operation};
+        let operation = admit_rpc_operation(args)?;
+        anyhow::ensure!(
+            matches!(
+                operation.id,
+                CommandId::SubagentCatalog | CommandId::SubagentExecute
+            ),
+            "mcp_cli_operation_invalid"
+        );
+        let args = operation.args;
         self.sequence += 1;
         let id = self.sequence.to_string();
         let input = self

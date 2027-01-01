@@ -899,6 +899,15 @@ impl ConversationStore {
     }
 
     pub fn admit_prism_run(&self, input: &PrismAdmission<'_>) -> StoreResult<PrismStart> {
+        self.admit_prism_run_with_scope(input, None)
+    }
+
+    pub fn admit_prism_run_with_scope(
+        &self,
+        input: &PrismAdmission<'_>,
+        scope: Option<(&[String], &str)>,
+    ) -> StoreResult<PrismStart> {
+        let cwd = scope.and_then(|_| self.conversation_primary_working_directory(input.room));
         let _arrival = self.admit_arrival()?;
         self.ensure_continuity_migrated()?;
         self.with_connection(|db|{
@@ -951,6 +960,14 @@ impl ConversationStore {
             tx.execute("INSERT INTO prism_runs(id,conversation_id,root_id,parent_id,actor_id,assistant_id,designation_epoch,seat_id,agent_id,session_handle,request_id,request_hash,posture,mode,state,remaining_calls,resume_key,group_id,notice_event_id,created_at,updated_at,lineage_digest,dry_run,contract_json,capability_json,depends_on_json)
                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?24,?15,?16,?17,?18,?19,?19,?20,?21,?22,?23,?25)",
                 params![run_id,room,root,auth.parent,auth.id,auth.assistant,auth.epoch,seat,agent,session_id,input.request_id,input.request_hash,input.posture,input.mode,budget,reserve_binding.then_some("binding"),input.group_id,notice_id,now,input.lineage_digest,input.dry_run,contract.to_string(),input.capabilities.to_string(),if deferred {"deferred"} else {"queued"},serde_json::to_string(input.depends_on)?])?;
+            if let Some((paths,deliverable))=scope {
+                Self::save_claim(&tx,room,&WriteScopeClaim {
+                    task_id:input.handoff.map_or_else(||run_id.clone(),|link|link.task_id.clone()),
+                    owner:agent.into(),
+                    scope:paths.iter().map(|p|normalize_scope_for_workspace(p,cwd.as_deref())).collect(),
+                    deliverable:deliverable.into(),parent_id:None,claimed_at_ms:now,
+                })?;
+            }
             tx.commit()?;
             Ok(PrismStart{deferred,source_ids,receipt:PrismReceipt{run_id,seat_id:seat,session_id},prior,handoff:input.handoff.cloned(),reused:false,assistant_id:auth.assistant,designation_epoch:auth.epoch})
         })
@@ -986,12 +1003,6 @@ impl ConversationStore {
         })
         .and_then(|event| {
             self.release_prism_claims(None)?;
-            if let Some(id) = &event {
-                match self.with_connection(|db| event_by_id(db, id)) {
-                    Ok(entry) => self.sync_telostate_event(&entry, None),
-                    Err(error) => log::warn!("Prism result projection failed: {error}"),
-                }
-            }
             Ok(event)
         })
     }
@@ -1246,28 +1257,18 @@ impl ConversationStore {
         self.release_prism_claims(None)
     }
 
-    // SQLite and Telostate commit independently. Keep cleanup_pending set until
-    // both releases succeed so an interrupted cleanup is retried at host boot.
+    // A settled run and its scope may survive a crash before cleanup.
+    // Clear the retry marker only in the transaction that removes the claim.
     pub(super) fn release_prism_claims(&self, run: Option<&str>) -> StoreResult<()> {
-        let pending = self.with_connection(|db| {
-            let mut q = db.prepare("SELECT conversation_id,id,json_extract(contract_json,'$.handoff.taskId'),
-                json_type(contract_json,'$.writeScope')='array'
-                FROM prism_runs WHERE settled_at IS NOT NULL AND cleanup_pending=1 AND (?1 IS NULL OR id=?1)")?;
-            Ok(q.query_map([run], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,
-                r.get::<_,Option<String>>(2)?,r.get::<_,Option<bool>>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
-        })?;
-        for (room, id, handoff, claimed) in pending {
-            if let Some(task) = handoff {
-                self.release_write_scope(&room, &task)?;
-            } else if claimed == Some(true) {
-                self.release_write_scope(&room, &id)?;
-            }
-            self.with_connection(|db| {
-                db.execute("UPDATE prism_runs SET cleanup_pending=0 WHERE id=?", [&id])?;
-                Ok(())
-            })?;
-        }
-        Ok(())
+        self.with_connection(|db|{
+            let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute("DELETE FROM room_scope_claims WHERE (conversation_id,task_id) IN (
+                SELECT conversation_id,COALESCE(json_extract(contract_json,'$.handoff.taskId'),id)
+                FROM prism_runs WHERE settled_at IS NOT NULL AND cleanup_pending=1 AND (?1 IS NULL OR id=?1))",[run])?;
+            tx.execute("UPDATE prism_runs SET cleanup_pending=0 WHERE settled_at IS NOT NULL AND cleanup_pending=1 AND (?1 IS NULL OR id=?1)",[run])?;
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     pub fn prism_model_changed(
@@ -1289,27 +1290,56 @@ impl ConversationStore {
         root: &Path,
         paths: &[String],
     ) -> StoreResult<()> {
+        self.with_connection(|db| Self::reserve_writer_in(db, dispatch, root, paths))
+    }
+
+    fn reserve_writer_in(
+        db: &Connection,
+        dispatch: &str,
+        root: &Path,
+        paths: &[String],
+    ) -> StoreResult<()> {
+        db.execute(
+            "INSERT INTO direct_workspace_writers(dispatch_id,repo_root,paths) VALUES(?,?,?)",
+            params![
+                dispatch,
+                root.to_str()
+                    .ok_or_else(|| anyhow!("invalid_working_directory"))?,
+                serde_json::to_string(paths)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn reserve_scoped_direct_writer(
+        &self,
+        room: &str,
+        root: &Path,
+        paths: &[String],
+        mut claim: WriteScopeClaim,
+    ) -> StoreResult<()> {
+        self.normalize_claim(room, &mut claim);
         self.with_connection(|db| {
-            db.execute(
-                "INSERT INTO direct_workspace_writers(dispatch_id,repo_root,paths) VALUES(?,?,?)",
-                params![
-                    dispatch,
-                    root.to_str()
-                        .ok_or_else(|| anyhow!("invalid_working_directory"))?,
-                    serde_json::to_string(paths)?
-                ],
-            )?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            Self::reserve_writer_in(&tx, &claim.task_id, root, paths)?;
+            Self::save_claim(&tx, room, &claim)?;
+            tx.commit()?;
             Ok(())
         })
     }
 
     pub fn release_direct_writer(&self, room: &str, id: &str) -> StoreResult<()> {
-        self.release_write_scope(room, id)?;
         self.with_connection(|db| {
-            db.execute(
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM room_scope_claims WHERE conversation_id=?1 AND task_id=?2",
+                params![room, id],
+            )?;
+            tx.execute(
                 "DELETE FROM direct_workspace_writers WHERE dispatch_id=?",
                 [id],
             )?;
+            tx.commit()?;
             Ok(())
         })
     }
@@ -1659,6 +1689,40 @@ mod tests {
             admit("late", &[a]).err().unwrap().to_string(),
             "prism_dependency_failed"
         );
+    }
+
+    #[test]
+    fn live_handoff_waits_for_prism_but_not_for_replayable_wakes() {
+        let (store, room) = fixture();
+        assert!(!store.has_live_host_work().unwrap());
+        let id = start(&store, &room, &PrismActor::Owner, "specialist", 1)
+            .unwrap()
+            .receipt
+            .run_id;
+        for state in [
+            "queued",
+            "deferred",
+            "running",
+            "waiting-approval",
+            "verifying",
+            "reviewing",
+        ] {
+            store
+                .with_connection(|db| {
+                    assert_eq!(
+                        db.execute(
+                            "UPDATE prism_runs SET state=?1 WHERE id=?2",
+                            params![state, id]
+                        )?,
+                        1
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            assert!(store.has_live_host_work().unwrap(), "{state}");
+        }
+        store.fail_prism_run(&id, "fixture").unwrap();
+        assert!(!store.has_live_host_work().unwrap());
     }
 
     #[test]

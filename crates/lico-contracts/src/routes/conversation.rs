@@ -20,11 +20,9 @@ pub const ISOLATED_NON_CONVERSATION_DOMAINS: &[&str] = &[
 /// Returns the offending non-conversation domain name if `args` attempts to
 /// invoke one of the 6 isolated domains over the conversation stdio RPC pipe.
 pub fn is_isolated_non_conversation_cli_args(args: &[String]) -> Option<&'static str> {
-    let first = args.first()?.as_str();
-    ISOLATED_NON_CONVERSATION_DOMAINS
-        .iter()
-        .copied()
-        .find(|domain| *domain == first)
+    let domain = DomainId::from_prefix(args.first()?)?;
+    (super::find_domain_descriptor(domain).channel == DomainChannel::OneShot)
+        .then_some(domain.as_str())
 }
 
 const fn route(

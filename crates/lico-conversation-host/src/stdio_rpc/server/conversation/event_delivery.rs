@@ -200,6 +200,7 @@ impl PersistentConversationRuntime {
         turn: &Arc<PersistentTurn>,
         mut terminal: PersistentTerminal,
     ) -> Result<()> {
+        let _job = turn.runtime.upgrade().map(RuntimeJob::begin);
         Self::record_native_provenance(turn, &terminal.payload, true)?;
         // Terminal settlement is one write: serialize persistence and the
         // in-memory projection so a later observer/transport closure cannot
@@ -660,6 +661,7 @@ impl PersistentConversationRuntime {
     }
 
     pub(super) fn force_terminal(turn: &Arc<PersistentTurn>, terminal: PersistentTerminal) {
+        let _job = turn.runtime.upgrade().map(RuntimeJob::begin);
         let settlement = turn.settlement.lock().unwrap_or_else(|p| p.into_inner());
         let mut state = turn.state.lock().unwrap_or_else(|p| p.into_inner());
         if state.terminal.is_none() {

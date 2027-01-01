@@ -187,8 +187,7 @@ pub(super) fn handle_rpc_call(command: AdmittedCommand) -> Result<CliExecution> 
         .option_json("stdin-json")
         .ok_or_else(|| anyhow!("invalid_params"))?;
     let request = conversation_host_client::request_for_wire_method(method.as_str(), params)?;
-    let stream = crate::platform::conversation_host_transport::connect_existing()
-        .map_err(|_| anyhow!("persistent_conversation_transport_required"))?;
+    let stream = lico_conversation_host::conversation_host::connect_for_cli(true)?;
     execute_host_call(stream, request, io::stdout().lock(), HostOutput::Frames)
 }
 

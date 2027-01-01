@@ -8,7 +8,19 @@ pub(super) fn enqueue(
     suspended: bool,
     cause: &str,
 ) -> StoreResult<()> {
-    let inserted=tx.execute("INSERT OR IGNORE INTO prism_wakes(run_id,conversation_id,assistant_id,designation_epoch,source_event_id,status,created_at)
+    // A suspended review and its eventual answer share the same run ID.
+    // Retire an unaccepted card turn before replacing its notification,
+    // otherwise a restart could deliver that old turn as a normal mention.
+    if !suspended {
+        tx.execute(
+            "UPDATE direct_turns SET state='cancelled'
+            WHERE id=(SELECT turn_id FROM prism_wakes WHERE run_id=?1 AND status='assigned')
+              AND state IN ('pending','claimed','running')
+              AND NOT EXISTS (SELECT 1 FROM conversation_dispatches d WHERE d.id=direct_turns.id)",
+            [id],
+        )?;
+    }
+    let inserted=tx.execute("INSERT INTO prism_wakes(run_id,conversation_id,assistant_id,designation_epoch,source_event_id,status,created_at)
         SELECT r.id,r.conversation_id,r.assistant_id,r.designation_epoch,?2,'pending',?3 FROM prism_runs r
         WHERE r.id=?1 AND r.mode='async' AND r.assistant_id<>'' AND r.dry_run=0
         AND COALESCE(json_extract(r.contract_json,'$.notifyAssistant'),1) != 0
@@ -16,7 +28,11 @@ pub(super) fn enqueue(
             SELECT 1 FROM prism_runs other WHERE other.conversation_id=r.conversation_id
             AND other.group_id=r.group_id AND other.settled_at IS NULL
             AND other.state NOT IN ('suspended','waiting-approval')
-        ))",params![id,event,now_ms(),suspended])?;
+        ))
+        ON CONFLICT(run_id) DO UPDATE SET source_event_id=excluded.source_event_id,
+            turn_id=NULL,status='pending',created_at=excluded.created_at
+        WHERE NOT ?4 AND prism_wakes.source_event_id<>excluded.source_event_id
+          AND prism_wakes.status NOT IN ('obsolete','unknown')",params![id,event,now_ms(),suspended])?;
     if inserted == 1 {
         tx.execute("UPDATE prism_runs SET contract_json=json_set(COALESCE(contract_json,'{}'),'$.kickPending',?2) WHERE id=?1",params![id,cause])?;
     }

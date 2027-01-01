@@ -155,6 +155,20 @@ pub fn read_unfinished_local_work(portable_root: &Path) -> StoreResult<Unfinishe
 }
 
 impl ConversationStore {
+    /// Only work that needs this live host pins a generation. Durable wakes,
+    /// suspended runs and historical events are replayable after handoff.
+    pub fn has_live_host_work(&self) -> StoreResult<bool> {
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM conversation_dispatches WHERE state IN ({UNFINISHED_DISPATCH_STATES}))
+                OR EXISTS(SELECT 1 FROM direct_turns WHERE state IN ({UNFINISHED_DIRECT_TURN_STATES}))
+                OR EXISTS(SELECT 1 FROM subagent_dispatch_claims WHERE state IN ('claimed','running','cancel-requested'))
+                OR EXISTS(SELECT 1 FROM prism_runs WHERE settled_at IS NULL AND state IN
+                    ('deferred','queued','running','waiting-approval','verifying','reviewing'))
+                OR EXISTS(SELECT 1 FROM room_decisions WHERE response_event IS NULL)"
+        );
+        self.with_connection(|db| Ok(db.query_row(&sql, [], |row| row.get(0))?))
+    }
+
     /// Every unfinished locally owned task this host records, across all
     /// Conversations, in a deterministic order (kind, conversation id,
     /// identity).

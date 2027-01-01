@@ -262,7 +262,9 @@ pub fn validate_domain_args(
 
     let mut legacy_args = Vec::with_capacity(route.legacy_path.len() + tail.len());
     legacy_args.extend(route.legacy_path.iter().map(|s| (*s).to_owned()));
-    legacy_args.extend(tail.iter().cloned());
+    if !route.legacy_path.is_empty() {
+        legacy_args.extend(tail.iter().cloned());
+    }
 
     Ok(RouteResolution {
         domain: descriptor.id,

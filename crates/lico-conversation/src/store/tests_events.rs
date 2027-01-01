@@ -700,3 +700,195 @@ fn page_and_search_query_counts_do_not_grow_with_page_size() {
     assert_eq!(page_delta, Some(7));
     assert_eq!(search_delta, Some(5));
 }
+
+#[test]
+fn consolidation_preserves_rotation_children_blind_binding_and_session() -> StoreResult<()> {
+    let store = ConversationStore::open_in_memory()?;
+    let target = store.ensure_default_local_group()?;
+    let source = store.create_group_with_id("old-prism", "Prism", owner())?;
+    let member = membership_of(&source, PrincipalKind::Human);
+    let event = store.append_event(
+        &source.id,
+        Some(&member.id),
+        EventKind::Message,
+        &[NewEventPart {
+            id: String::new(),
+            kind: EventPartKind::Text,
+            content: "test".into(),
+        }],
+        None,
+        None,
+        true,
+    )?;
+    store.upsert_blind_room_binding(&source.id, "https://example.invalid", "ab", 1, "cd", 42)?;
+    store.update_blind_room_binding_sync(&source.id, 2, "ef", 7)?;
+    store.with_connection(|db|{
+        db.execute("INSERT INTO rotation_sessions(id,conversation_id,member,agent,native,directory,settled,tokens,profile,prefix,sources,seen,receipt)
+            VALUES(1,?1,?2,'codex','native','',1,0,'','','[]','[]','{}')",params![source.id,member.id])?;
+        db.execute("INSERT INTO rotation_turns VALUES(?1,1)",[&event.id])?;
+        db.execute("INSERT INTO modified_files VALUES(?1,'lib.rs')",[&event.id])?;
+        db.execute("INSERT INTO agent_state_cards VALUES(1,2,'digest','body')",[])?;
+        Ok(())
+    })?;
+    let merged = store.ensure_default_local_group()?;
+    assert_eq!(merged.id, target.id);
+    assert_eq!(merged.prism_session_id, source.prism_session_id);
+    assert!(store.get(&source.id).is_err());
+    let binding = store.get_blind_room_binding(&merged.id)?.unwrap();
+    assert_eq!(
+        (binding.last_exported_seq, binding.last_synced_seq),
+        (42, 7)
+    );
+    assert_eq!(
+        store
+            .telostate_document(&merged.id, DOC_BLIND_ROOM_BINDING)?
+            .unwrap()
+            .snapshot,
+        serde_json::to_value(&binding)?
+    );
+    store.with_connection(|db|{
+        let count:i64=db.query_row("SELECT count(*) FROM rotation_sessions s JOIN rotation_turns t ON t.session=s.id
+            JOIN modified_files f ON f.event_id=t.event_id JOIN agent_state_cards c ON c.session=s.id
+            WHERE s.conversation_id=?1 AND c.digest='digest' AND t.event_id=?2",params![merged.id,event.id],|r|r.get(0))?;
+        assert_eq!(count,1);
+        assert_eq!(db.query_row("SELECT count(*) FROM conversation_projections",[],|r|r.get::<_,i64>(0))?,0);
+        Ok(())
+    })
+}
+
+#[test]
+fn decision_replays_after_failed_suspend_and_wake_without_duplicate_events() -> StoreResult<()> {
+    let root = tempfile::tempdir()?;
+    let store = ConversationStore::open(root.path())?;
+    let room = store.ensure_default_local_group()?.id;
+    let request = DecisionRequest {
+        task_id: "task".into(),
+        question: "Proceed?".into(),
+        options: vec![DecisionOption {
+            id: "yes".into(),
+            label: "Yes".into(),
+            recommended: true,
+            impact: None,
+            rationale: None,
+        }],
+        impact_scope: None,
+    };
+    let db = Connection::open(store.db_path())?;
+    db.execute_batch("CREATE TRIGGER block_suspend BEFORE UPDATE ON telostate_tasks WHEN NEW.phase='suspended' BEGIN SELECT RAISE(ABORT,'injected'); END;")?;
+    assert!(store.request_decision(&room, None, &request).is_err());
+    assert_eq!(store.suspended_decision_count(&room)?, 1);
+    assert!(store.has_live_host_work()?);
+    db.execute_batch("DROP TRIGGER block_suspend")?;
+    drop(store);
+    let store = ConversationStore::open(root.path())?;
+    let (_, task) = store.request_decision(&room, None, &request)?;
+    assert_eq!(task.phase, telostate::dialogue::TaskPhase::Suspended);
+    db.execute_batch("CREATE TRIGGER block_wake BEFORE UPDATE ON telostate_tasks WHEN NEW.phase='pending' BEGIN SELECT RAISE(ABORT,'injected'); END;")?;
+    assert!(
+        store
+            .resolve_decision(&room, None, "task", "yes", None)
+            .is_err()
+    );
+    assert_eq!(store.suspended_decision_count(&room)?, 0);
+    assert!(!store.has_live_host_work()?);
+    db.execute_batch("DROP TRIGGER block_wake")?;
+    let (_, task) = store.resolve_decision(&room, None, "task", "yes", None)?;
+    assert_eq!(task.phase, telostate::dialogue::TaskPhase::Pending);
+    assert!(
+        store
+            .resolve_decision(&room, None, "task", "no", None)
+            .is_err()
+    );
+    assert_eq!(store.page_events(&room, None, 10)?.events.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn restoring_user_archive_preserves_replaced_sessions() -> StoreResult<()> {
+    let store = ConversationStore::open_in_memory()?;
+    let room = store.ensure_default_local_group()?.id;
+    store.with_connection(|db|{
+        db.execute("INSERT INTO archived_native_sessions VALUES ('codex','old',?1,1,'rotation'), ('codex','current',?1,2,'user')",[&room])?;
+        clear_native_sessions_archived(db,&room)?;
+        let remaining=db.query_row("SELECT group_concat(native_session_id) FROM archived_native_sessions",[],|r|r.get::<_,String>(0))?;
+        assert_eq!(remaining,"old");
+        Ok(())
+    })
+}
+
+#[test]
+fn duplicate_admission_repairs_submission_and_latest_snapshot() -> StoreResult<()> {
+    let store = ConversationStore::open_in_memory()?;
+    let room = store.ensure_default_local_group()?.id;
+    let db = Connection::open(store.db_path())?;
+    db.execute_batch("CREATE TRIGGER block_document BEFORE INSERT ON telostate_documents WHEN NEW.doc_id='blackboard'
+        BEGIN SELECT RAISE(ABORT,'injected'); END;
+        CREATE TRIGGER block_submission BEFORE UPDATE ON telostate_submissions
+        BEGIN SELECT RAISE(ABORT,'injected'); END;")?;
+    let append = || {
+        store.append_event_once(
+            &room,
+            None,
+            EventKind::Message,
+            &[NewEventPart {
+                id: String::new(),
+                kind: EventPartKind::Text,
+                content: "once".into(),
+            }],
+            None,
+            None,
+            true,
+            "admission",
+        )
+    };
+    let original = append()?.appended().unwrap().id.clone();
+    store.write_room_blackboard(&room, "first", None, None)?;
+    let latest = store.write_room_blackboard(&room, "second", None, None)?;
+    assert!(store.telostate_document(&room, DOC_BLACKBOARD)?.is_none());
+    db.execute_batch("DROP TRIGGER block_document; DROP TRIGGER block_submission;")?;
+    assert!(!append()?.is_appended());
+    assert_eq!(
+        db.query_row(
+            "SELECT placed_entry_id FROM telostate_submissions WHERE status='done'",
+            [],
+            |r| r.get::<_, String>(0)
+        )?,
+        original
+    );
+    let doc = store.telostate_document(&room, DOC_BLACKBOARD)?.unwrap();
+    assert_eq!(doc.snapshot, serde_json::to_value(latest)?);
+    assert_eq!(doc.revision, 1);
+    assert_eq!(store.page_events(&room, None, 10)?.events.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn direct_writer_and_claim_rollback_together() -> StoreResult<()> {
+    let store = ConversationStore::open_in_memory()?;
+    let scope =
+        store.prepare_runtime_dispatch("codex", "native", "test", None, None, None, None)?;
+    let db = Connection::open(store.db_path())?;
+    db.execute_batch("CREATE TRIGGER block_claim BEFORE INSERT ON room_scope_claims BEGIN SELECT RAISE(ABORT,'injected'); END;")?;
+    let paths = vec!["src".to_owned()];
+    let claim = WriteScopeClaim {
+        task_id: scope.dispatch_id,
+        owner: "codex".into(),
+        scope: paths.clone(),
+        deliverable: String::new(),
+        parent_id: None,
+        claimed_at_ms: 1,
+    };
+    assert!(
+        store
+            .reserve_scoped_direct_writer(&scope.conversation_id, Path::new("."), &paths, claim)
+            .is_err()
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM direct_workspace_writers", [], |r| r
+            .get::<_, i64>(
+            0
+        ))?,
+        0
+    );
+    Ok(())
+}

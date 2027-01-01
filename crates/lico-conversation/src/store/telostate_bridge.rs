@@ -11,6 +11,7 @@
 //!   (`0` CPU, `0` polling) and `wake_task`.
 
 use super::*;
+pub(super) mod projection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -18,9 +19,9 @@ use telostate::dialogue::{
     AppendEntryRequest, BeginTaskRequest, BindTaskExternalSessionRequest, BlobRef,
     BootRecoveryReport, CancelTaskRequest, CreateDialogueRequest, Dialogue, DialogueStatus,
     Document, EnqueueSubmissionRequest, Entry, FailTaskRequest, INLINE_PAYLOAD_LIMIT,
-    ListEntriesRequest, ListTasksRequest, MarkTaskInFlightRequest, PatchDialogueRequest,
-    PutDocumentRequest, ReplayPolicy, SettleTaskRequest, SubmissionStatus, SuspendTaskRequest,
-    Task, TaskPhase, UpdateEntryRequest, UpdateSubmissionStatusRequest, WakeTaskRequest,
+    ListEntriesRequest, ListTasksRequest, PatchDialogueRequest, PutDocumentRequest, ReplayPolicy,
+    SettleTaskRequest, SubmissionStatus, SuspendTaskRequest, Task, TaskPhase, UpdateEntryRequest,
+    UpdateSubmissionStatusRequest, WakeTaskRequest,
 };
 
 pub const DOC_ROSTER: &str = "roster";
@@ -41,7 +42,7 @@ pub struct HandoffCard {
     pub parent_id: Option<String>,
 }
 
-/// Active write-scope reservation persisted inside `Telostate` `Document("write_scopes")`.
+/// Active SQL reservation projected into the write_scopes document.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WriteScopeClaim {
@@ -416,6 +417,27 @@ fn make_concise_preview(text: &str, max_chars: usize) -> String {
     out
 }
 
+pub(super) fn open_projections(root: &Path) -> StoreResult<telostate::Store> {
+    use telostate::TelostateError;
+    let mirror = root.join("schemas.json");
+    let mut store = match telostate::Store::open_root(root) {
+        Ok(store) => store,
+        Err(TelostateError::Serialization(_) | TelostateError::InvalidArgument(_))
+            if mirror.is_file() =>
+        {
+            // A cold import may bootstrap from a legacy, unversioned mirror.
+            // Preserve it alongside the new registry for offline recovery.
+            let backup = root.join(format!("schemas-{}.quarantine", uuid::Uuid::new_v4()));
+            std::fs::rename(mirror, backup)?;
+            eprintln!("Lico warning: isolated invalid Telostate schema mirror");
+            telostate::Store::open_root(root)?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    register_schemas(&mut store)?;
+    Ok(store)
+}
+
 // Agreements reference source events in continuity_agreements. Handoffs and
 // run receipts share the message envelope, including compacted CAS parts.
 pub(super) fn register_schemas(custodian: &mut telostate::Store) -> StoreResult<()> {
@@ -513,6 +535,7 @@ pub(super) fn register_schemas(custodian: &mut telostate::Store) -> StoreResult<
 impl ConversationStore {
     pub fn telostate_blobs_dir(&self) -> Option<PathBuf> {
         self.telostate
+            .as_ref()?
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .blobs_dir()
@@ -530,6 +553,8 @@ impl ConversationStore {
     ) -> StoreResult<T> {
         let mut guard = self
             .telostate
+            .as_ref()
+            .ok_or_else(|| anyhow!("telostate_projections_unavailable"))?
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         f(&mut guard)
@@ -576,7 +601,7 @@ impl ConversationStore {
 
     /// Ensure the `Telostate` `Dialogue` row exists for `conversation_id` and
     /// sync its title, archived status, metadata, and `roster` `Document`.
-    pub(super) fn sync_telostate_conversation(&self, conversation: &Conversation) {
+    fn project_conversation(&self, conversation: &Conversation) -> StoreResult<()> {
         let status = if conversation.archived {
             DialogueStatus::Archived
         } else {
@@ -588,38 +613,51 @@ impl ConversationStore {
             "strategyRevision": conversation.strategy_revision,
             "assistantMembershipId": conversation.assistant_membership_id,
         });
-        let roster_snapshot =
-            serde_json::to_value(&conversation.memberships).unwrap_or(Value::Null);
-        let _ = self.with_telostate(|ts| {
-            let _ = ts.upsert_dialogue(CreateDialogueRequest {
+        self.with_telostate(|ts| {
+            match ts.get_dialogue(&conversation.id) {
+                Ok(old)
+                    if old.title == conversation.title
+                        && old.status == status
+                        && meta.as_object().is_some_and(|fields| {
+                            fields.iter().all(|(key, v)| old.meta.get(key) == Some(v))
+                        }) =>
+                {
+                    return Ok(());
+                }
+                Ok(_) | Err(telostate::TelostateError::NotFound(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+            ts.upsert_dialogue(CreateDialogueRequest {
                 dialogue_id: conversation.id.clone(),
                 title: conversation.title.clone(),
                 status: Some(status),
                 telos_id: None,
                 meta: Some(meta),
                 created_at_ms: Some(conversation.created_at_unix_ms),
-            });
-            let _ = ts.put_document(PutDocumentRequest {
-                dialogue_id: conversation.id.clone(),
-                doc_id: DOC_ROSTER.to_owned(),
-                doc_kind: DOC_ROSTER.to_owned(),
-                snapshot: roster_snapshot,
-                delta: None,
-                expected_revision: None,
-                updated_at_ms: Some(conversation.updated_at_unix_ms),
-            });
+            })?;
             Ok(())
-        });
+        })?;
+        self.project_document(
+            &conversation.id,
+            DOC_ROSTER,
+            serde_json::to_value(&conversation.memberships)?,
+        )
     }
 
     pub(super) fn ensure_telostate_dialogue(&self, conversation_id: &str) -> StoreResult<()> {
-        let already = self.with_telostate(|ts| Ok(ts.get_dialogue(conversation_id).is_ok()))?;
-        if already {
+        if self.with_telostate(|ts| match ts.get_dialogue(conversation_id) {
+            Ok(_) => Ok(true),
+            Err(telostate::TelostateError::NotFound(_)) => Ok(false),
+            Err(err) => Err(err.into()),
+        })? {
             return Ok(());
         }
-        if let Ok(conversation) = self.get(conversation_id) {
-            self.sync_telostate_conversation(&conversation);
-            return Ok(());
+        if self.pool.acquire()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversations WHERE id=?1)",
+            [conversation_id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return self.project_conversation(&get_inner(&*self.pool.acquire()?, conversation_id)?);
         }
         self.with_telostate(|ts| {
             ts.upsert_dialogue(CreateDialogueRequest {
@@ -639,18 +677,13 @@ impl ConversationStore {
     /// `entries/*.jsonl` + `telostate_entries` + FTS5 + CAS `blobs/` (Law 2).
     /// Oversized parts (> `16 KiB`) are automatically offloaded to CAS `blobs/`
     /// with concise preview + `blob:<blake3>` handles kept on the main timeline.
-    pub(super) fn sync_telostate_event(
+    fn project_event(
         &self,
         event: &ConversationEvent,
         idempotency_key: Option<&str>,
-    ) {
-        if self
-            .ensure_telostate_dialogue(&event.conversation_id)
-            .is_err()
-        {
-            return;
-        }
-        if let Err(error) = self.with_telostate(|ts| {
+    ) -> StoreResult<()> {
+        self.ensure_telostate_dialogue(&event.conversation_id)?;
+        self.with_telostate(|ts| {
             let kind_str = enum_wire(event.kind)?;
             let mut blobs = Vec::new();
             let mut compact_parts = Vec::with_capacity(event.parts.len());
@@ -665,7 +698,8 @@ impl ConversationStore {
                         EventPartKind::Metadata | EventPartKind::Diagnostic => "application/json",
                         _ => "text/plain; charset=utf-8",
                     };
-                    if let Ok(mut blob_ref) = ts.put_blob(part.content.as_bytes(), media_type) {
+                    {
+                        let mut blob_ref = ts.put_blob(part.content.as_bytes(), media_type)?;
                         blob_ref.role = Some("artifact".to_owned());
                         let handle = format_blob_handle(&blob_ref.digest);
                         compact_parts.push(json!({
@@ -723,8 +757,8 @@ impl ConversationStore {
                 }
             }
 
-            let submission_id = if let Some(key) = idempotency_key {
-                ts.enqueue_submission(EnqueueSubmissionRequest {
+            let submission = if let Some(key) = idempotency_key {
+                Some(ts.enqueue_submission(EnqueueSubmissionRequest {
                     submission_id: None,
                     dialogue_id: event.conversation_id.clone(),
                     idempotency_key: key.to_owned(),
@@ -732,14 +766,17 @@ impl ConversationStore {
                     kind: kind_str.clone(),
                     payload: payload.clone(),
                     created_at_ms: Some(event.created_at_unix_ms),
-                })
-                .ok()
-                .map(|sub| sub.submission_id)
+                })?)
             } else {
                 None
             };
 
             match ts.get_entry(&event.id) {
+                Ok(entry)
+                    if entry.dialogue_id == event.conversation_id
+                        && entry.finalized == event.finalized
+                        && entry.payload == payload
+                        && entry.search_text == search_text => {}
                 Ok(_) => {
                     ts.update_entry(UpdateEntryRequest {
                         dialogue_id: event.conversation_id.clone(),
@@ -774,89 +811,27 @@ impl ConversationStore {
                 Err(e) => return Err(e.into()),
             }
 
-            if let Some(sub_id) = submission_id {
-                let _ = ts.update_submission_status(UpdateSubmissionStatusRequest {
-                    submission_id: sub_id.clone(),
-                    status: SubmissionStatus::Placed,
-                    placed_entry_id: Some(Some(event.id.clone())),
-                    updated_at_ms: Some(now_ms()),
-                });
-                if event.finalized {
-                    let _ = ts.update_submission_status(UpdateSubmissionStatusRequest {
-                        submission_id: sub_id,
-                        status: SubmissionStatus::Done,
-                        placed_entry_id: None,
+            if let Some(sub) = submission {
+                let status = if event.finalized {
+                    SubmissionStatus::Done
+                } else {
+                    SubmissionStatus::Placed
+                };
+                if sub.status != status || sub.placed_entry_id.as_deref() != Some(&event.id) {
+                    ts.update_submission_status(UpdateSubmissionStatusRequest {
+                        submission_id: sub.submission_id,
+                        status,
+                        placed_entry_id: Some(Some(event.id.clone())),
                         updated_at_ms: Some(now_ms()),
-                    });
+                    })?;
                 }
             }
             Ok(())
-        }) {
-            log::warn!("Telostate event projection failed: {error}");
-        }
+        })
     }
 
-    pub(super) fn sync_telostate_finalize_event(&self, event_id: &str) {
-        if let Ok(Some(conversation_id)) = self.with_connection(|conn| {
-            conn.query_row(
-                "SELECT conversation_id FROM events WHERE id=?1",
-                params![event_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(Into::into)
-        }) {
-            let _ = self.with_telostate(|ts| {
-                if ts.get_entry(event_id).is_ok() {
-                    let _ = ts.update_entry(UpdateEntryRequest {
-                        dialogue_id: conversation_id,
-                        entry_id: event_id.to_owned(),
-                        finalized: Some(true),
-                        updated_at_ms: Some(now_ms()),
-                        ..Default::default()
-                    });
-                }
-                Ok(())
-            });
-        }
-    }
-
-    pub(super) fn sync_telostate_blackboard(&self, board: &RoomBlackboard) {
-        let _ = self.ensure_telostate_dialogue(&board.conversation_id);
-        let snapshot = serde_json::to_value(board).unwrap_or(Value::Null);
-        let _ = self.with_telostate(|ts| {
-            let _ = ts.put_document(PutDocumentRequest {
-                dialogue_id: board.conversation_id.clone(),
-                doc_id: DOC_BLACKBOARD.to_owned(),
-                doc_kind: DOC_BLACKBOARD.to_owned(),
-                snapshot,
-                delta: None,
-                expected_revision: None,
-                updated_at_ms: board.updated_at_unix_ms.or_else(|| Some(now_ms())),
-            });
-            Ok(())
-        });
-    }
-
-    pub(super) fn sync_telostate_blind_room(&self, binding: &ConversationBlindRoomBinding) {
-        let _ = self.ensure_telostate_dialogue(&binding.conversation_id);
-        let snapshot = serde_json::to_value(binding).unwrap_or(Value::Null);
-        let _ = self.with_telostate(|ts| {
-            let _ = ts.put_document(PutDocumentRequest {
-                dialogue_id: binding.conversation_id.clone(),
-                doc_id: DOC_BLIND_ROOM_BINDING.to_owned(),
-                doc_kind: DOC_BLIND_ROOM_BINDING.to_owned(),
-                snapshot,
-                delta: None,
-                expected_revision: None,
-                updated_at_ms: Some(binding.updated_at_unix_ms),
-            });
-            Ok(())
-        });
-    }
-
-    pub(super) fn sync_telostate_runtime_binding(&self, conversation_id: &str) {
-        let Ok(bindings) = self.with_connection(|conn| {
+    fn project_bindings(&self, conversation_id: &str) -> StoreResult<()> {
+        let bindings = self.with_connection(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, membership_id, lane, availability, safe_reason,
                         runtime_session_id, runtime_conversation_path, working_directory
@@ -879,126 +854,12 @@ impl ConversationStore {
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
-        }) else {
-            return;
-        };
-        let _ = self.ensure_telostate_dialogue(conversation_id);
-        let snapshot = Value::Array(bindings);
-        let _ = self.with_telostate(|ts| {
-            let _ = ts.put_document(PutDocumentRequest {
-                dialogue_id: conversation_id.to_owned(),
-                doc_id: DOC_RUNTIME_BINDINGS.to_owned(),
-                doc_kind: DOC_RUNTIME_BINDINGS.to_owned(),
-                snapshot,
-                delta: None,
-                expected_revision: None,
-                updated_at_ms: Some(now_ms()),
-            });
-            Ok(())
-        });
-    }
-
-    pub(super) fn sync_telostate_begin_task(
-        &self,
-        scope: &ConversationRuntimeScope,
-        agent_id: &str,
-        kind: &str,
-        replay_policy: ReplayPolicy,
-        intent: Value,
-    ) {
-        let _ = self.ensure_telostate_dialogue(&scope.conversation_id);
-        let _ = self.with_telostate(|ts| {
-            if ts.get_task(&scope.dispatch_id).is_err() {
-                let _ = ts.begin_task(BeginTaskRequest {
-                    task_id: Some(scope.dispatch_id.clone()),
-                    dialogue_id: scope.conversation_id.clone(),
-                    parent_task_id: None,
-                    submission_id: None,
-                    kind: kind.to_owned(),
-                    actor_id: Some(format!("agent:{agent_id}")),
-                    initial_phase: Some(TaskPhase::InFlight),
-                    replay_policy,
-                    max_attempts: Some(3),
-                    external_session_id: None,
-                    workspace_commit: None,
-                    watchdog_deadline_ms: None,
-                    intent,
-                    created_at_ms: Some(now_ms()),
-                });
-            } else {
-                let _ = ts.mark_task_in_flight(MarkTaskInFlightRequest {
-                    task_id: scope.dispatch_id.clone(),
-                    watchdog_deadline_ms: None,
-                    updated_at_ms: Some(now_ms()),
-                });
-            }
-            Ok(())
-        });
-    }
-
-    pub(super) fn sync_telostate_bind_task_session(
-        &self,
-        task_id: &str,
-        external_session_id: &str,
-    ) {
-        if external_session_id.trim().is_empty() {
-            return;
-        }
-        let _ = self.with_telostate(|ts| {
-            if ts.get_task(task_id).is_ok() {
-                let _ = ts.bind_task_external_session(BindTaskExternalSessionRequest {
-                    task_id: task_id.to_owned(),
-                    external_session_id: external_session_id.to_owned(),
-                    workspace_commit: None,
-                    updated_at_ms: Some(now_ms()),
-                });
-            }
-            Ok(())
-        });
-    }
-
-    pub(super) fn sync_telostate_finish_task(
-        &self,
-        task_id: &str,
-        state: DispatchState,
-        terminal: &Value,
-        error_code: Option<&str>,
-    ) {
-        let _ = self.with_telostate(|ts| {
-            let Ok(task) = ts.get_task(task_id) else {
-                return Ok(());
-            };
-            if task.phase.is_terminal() {
-                return Ok(());
-            }
-            match state {
-                DispatchState::Completed => {
-                    let _ = ts.settle_task(SettleTaskRequest {
-                        task_id: task_id.to_owned(),
-                        outcome: Some(terminal.clone()),
-                        workspace_commit: None,
-                        updated_at_ms: Some(now_ms()),
-                    });
-                }
-                DispatchState::Cancelled => {
-                    let _ = ts.cancel_task(CancelTaskRequest {
-                        task_id: task_id.to_owned(),
-                        reason: error_code.map(str::to_owned),
-                        updated_at_ms: Some(now_ms()),
-                    });
-                }
-                DispatchState::Failed => {
-                    let _ = ts.fail_task(FailTaskRequest {
-                        task_id: task_id.to_owned(),
-                        error_code: error_code.unwrap_or("runtime_dispatch_failed").to_owned(),
-                        outcome: Some(terminal.clone()),
-                        updated_at_ms: Some(now_ms()),
-                    });
-                }
-                _ => {}
-            }
-            Ok(())
-        });
+        })?;
+        self.project_document(
+            conversation_id,
+            DOC_RUNTIME_BINDINGS,
+            Value::Array(bindings),
+        )
     }
 
     pub(super) fn recover_telostate_tasks_on_boot(&self) -> StoreResult<BootRecoveryReport> {
@@ -1010,24 +871,7 @@ impl ConversationStore {
 
     /// Law 3: List all active write-scope claims in `conversation_id`.
     pub fn list_write_scopes(&self, conversation_id: &str) -> StoreResult<Vec<WriteScopeClaim>> {
-        self.with_telostate(|ts| {
-            let doc = match ts.get_document(conversation_id, DOC_WRITE_SCOPES) {
-                Ok(doc) => doc,
-                Err(telostate::TelostateError::NotFound(_)) => return Ok(Vec::new()),
-                Err(e) => return Err(anyhow!("telostate_get_write_scopes_failed: {e}")),
-            };
-            Ok(serde_json::from_value(doc.snapshot)?)
-        })
-    }
-
-    // Claims and releases both replace the scope document. Serialize the whole
-    // read/modify/write across resident and one-shot callers to avoid lost paths.
-    fn lock_write_scopes(&self) -> StoreResult<std::fs::File> {
-        let lock = lico_foundation::platform::file_security::open_private_lock_file(
-            &self.db_path().with_extension("scopes.lock"),
-        )?;
-        lock.lock()?;
-        Ok(lock)
+        self.with_connection(|db| read_scopes(db, conversation_id))
     }
 
     /// Law 3: Detect path overlaps against active write-scope claims in the same room.
@@ -1038,6 +882,13 @@ impl ConversationStore {
         scope: &[String],
     ) -> StoreResult<Vec<ScopeCollision>> {
         let existing = self.list_write_scopes(conversation_id)?;
+        Ok(Self::scope_collisions(existing, task_id, scope))
+    }
+    fn scope_collisions(
+        existing: Vec<WriteScopeClaim>,
+        task_id: &str,
+        scope: &[String],
+    ) -> Vec<ScopeCollision> {
         let mut collisions = Vec::new();
         for claim in existing {
             if claim.task_id == task_id {
@@ -1056,7 +907,7 @@ impl ConversationStore {
                 }
             }
         }
-        Ok(collisions)
+        collisions
     }
 
     /// Law 3: Claim write scopes for an active task/handoff. If `block_on_collision`
@@ -1068,68 +919,54 @@ impl ConversationStore {
         mut claim: WriteScopeClaim,
         block_on_collision: bool,
     ) -> StoreResult<Vec<ScopeCollision>> {
-        self.ensure_telostate_dialogue(conversation_id)?;
-        let room_cwd = self.conversation_primary_working_directory(conversation_id);
-        claim.scope = claim
-            .scope
-            .iter()
-            .map(|s| normalize_scope_for_workspace(s, room_cwd.as_deref()))
-            .collect();
-        let _lock = self.lock_write_scopes()?;
-        let collisions =
-            self.check_write_scope_collisions(conversation_id, &claim.task_id, &claim.scope)?;
-        if block_on_collision && !collisions.is_empty() {
-            return Err(anyhow!(
-                "write_scope_collision: {} overlaps active claim by {}",
-                collisions[0].claimed_path,
-                collisions[0].conflicting_owner
-            ));
-        }
-        let mut claims = self.list_write_scopes(conversation_id)?;
-        claims.retain(|existing| existing.task_id != claim.task_id);
-        let delta = serde_json::to_value(&claim)?;
-        claims.push(claim);
-        let snapshot = serde_json::to_value(&claims)?;
-        self.with_telostate(|ts| {
-            ts.put_document(PutDocumentRequest {
-                dialogue_id: conversation_id.to_owned(),
-                doc_id: DOC_WRITE_SCOPES.to_owned(),
-                doc_kind: DOC_WRITE_SCOPES.to_owned(),
-                snapshot,
-                delta: Some(json!({"op": "claim", "claim": delta})),
-                expected_revision: None,
-                updated_at_ms: Some(now_ms()),
-            })
-            .map_err(|e| anyhow!("telostate_put_write_scopes_failed: {e}"))?;
-            Ok(())
-        })?;
-        Ok(collisions)
+        self.normalize_claim(conversation_id, &mut claim);
+        self.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let collisions = Self::scope_collisions(
+                read_scopes(&tx, conversation_id)?,
+                &claim.task_id,
+                &claim.scope,
+            );
+            if block_on_collision && let Some(first) = collisions.first() {
+                return Err(anyhow!(
+                    "write_scope_collision: {} overlaps active claim by {}",
+                    first.claimed_path,
+                    first.conflicting_owner
+                ));
+            }
+            Self::save_claim(&tx, conversation_id, &claim)?;
+            tx.commit()?;
+            Ok(collisions)
+        })
     }
 
-    /// Law 3: Release a completed or cancelled task's write-scope claim.
-    pub fn release_write_scope(&self, conversation_id: &str, task_id: &str) -> StoreResult<bool> {
-        let _lock = self.lock_write_scopes()?;
-        let mut claims = self.list_write_scopes(conversation_id)?;
-        let before = claims.len();
-        claims.retain(|existing| existing.task_id != task_id);
-        if claims.len() == before {
-            return Ok(false);
+    pub(super) fn normalize_claim(&self, room: &str, claim: &mut WriteScopeClaim) {
+        let cwd = self.conversation_primary_working_directory(room);
+        for path in &mut claim.scope {
+            *path = normalize_scope_for_workspace(path, cwd.as_deref());
         }
-        let snapshot = serde_json::to_value(&claims)?;
-        self.with_telostate(|ts| {
-            ts.put_document(PutDocumentRequest {
-                dialogue_id: conversation_id.to_owned(),
-                doc_id: DOC_WRITE_SCOPES.to_owned(),
-                doc_kind: DOC_WRITE_SCOPES.to_owned(),
-                snapshot,
-                delta: Some(json!({"op": "release", "taskId": task_id})),
-                expected_revision: None,
-                updated_at_ms: Some(now_ms()),
-            })
-            .map_err(|e| anyhow!("telostate_release_write_scopes_failed: {e}"))?;
-            Ok(())
-        })?;
-        Ok(true)
+    }
+
+    pub(super) fn save_claim(
+        db: &Connection,
+        room: &str,
+        claim: &WriteScopeClaim,
+    ) -> StoreResult<()> {
+        db.execute(
+            "INSERT INTO room_scope_claims(conversation_id,task_id,claim) VALUES(?1,?2,?3)
+            ON CONFLICT(conversation_id,task_id) DO UPDATE SET claim=excluded.claim",
+            params![room, claim.task_id, serde_json::to_string(claim)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn release_write_scope(&self, conversation_id: &str, task_id: &str) -> StoreResult<bool> {
+        self.with_connection(|db| {
+            Ok(db.execute(
+                "DELETE FROM room_scope_claims WHERE conversation_id=?1 AND task_id=?2",
+                params![conversation_id, task_id],
+            )? != 0)
+        })
     }
 
     /// Law 5: Emit a native one-click HITL decision card and park the `Telostate`
@@ -1144,8 +981,6 @@ impl ConversationStore {
         validate_required_text(&request.task_id, "task_id")?;
         validate_required_text(&request.question, "question")?;
         anyhow::ensure!(!request.options.is_empty(), "decision_options_required");
-        self.ensure_telostate_dialogue(conversation_id)?;
-
         let card_json = json!({
             "kind": "decision_request",
             "taskId": request.task_id,
@@ -1172,76 +1007,19 @@ impl ConversationStore {
             request.question,
             summary_lines.join("\n")
         );
-        let event = self.append_event(
+        self.commit_decision(
             conversation_id,
             author_membership_id,
-            EventKind::Message,
-            &[
-                NewEventPart {
-                    id: String::new(),
-                    kind: EventPartKind::Text,
-                    content: readable,
-                },
-                NewEventPart {
-                    id: String::new(),
-                    kind: EventPartKind::Metadata,
-                    content: card_json.to_string(),
-                },
-            ],
-            None,
-            Some(&request.task_id),
-            true,
-        )?;
-
-        let task = self.with_telostate(|ts| {
-            if ts.get_task(&request.task_id).is_err() {
-                ts.begin_task(BeginTaskRequest {
-                    task_id: Some(request.task_id.clone()),
-                    dialogue_id: conversation_id.to_owned(),
-                    parent_task_id: None,
-                    submission_id: None,
-                    kind: "decision".to_owned(),
-                    actor_id: author_membership_id.map(str::to_owned),
-                    initial_phase: Some(TaskPhase::InFlight),
-                    replay_policy: ReplayPolicy::ReplaySafe,
-                    max_attempts: Some(3),
-                    external_session_id: None,
-                    workspace_commit: None,
-                    watchdog_deadline_ms: None,
-                    intent: card_json.clone(),
-                    created_at_ms: Some(now_ms()),
-                })
-                .map_err(|e| anyhow!("telostate_begin_decision_task_failed: {e}"))?;
-            }
-            ts.suspend_task(SuspendTaskRequest {
-                task_id: request.task_id.clone(),
-                reason: Some(card_json),
-                updated_at_ms: Some(now_ms()),
-            })
-            .map_err(|e| anyhow!("telostate_suspend_task_failed: {e}"))
-        })?;
-        Ok((event, task))
+            &request.task_id,
+            readable,
+            card_json,
+            false,
+        )
     }
 
-    /// Count unresolved (`Suspended`) HITL decision cards in `conversation_id`.
     pub fn suspended_decision_count(&self, conversation_id: &str) -> StoreResult<usize> {
         validate_identifier(conversation_id, "conversation_id")?;
-        self.with_connection(|db| {
-            let exists: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='telostate_tasks')",
-                [],
-                |r| r.get(0),
-            )?;
-            if !exists {
-                return Ok(0);
-            }
-            let count: i64 = db.query_row(
-                "SELECT COUNT(*) FROM telostate_tasks WHERE dialogue_id = ?1 AND kind = 'decision' AND phase = 'suspended'",
-                [conversation_id],
-                |r| r.get(0),
-            )?;
-            Ok(count.max(0) as usize)
-        })
+        self.with_connection(|db|Ok(db.query_row("SELECT count(*) FROM room_decisions WHERE conversation_id=?1 AND response_event IS NULL",[conversation_id],|r|r.get(0))?))
     }
 
     fn recent_decision_batch_lines(&self, conversation_id: &str) -> StoreResult<Vec<String>> {
@@ -1300,14 +1078,9 @@ impl ConversationStore {
         validate_identifier(conversation_id, "conversation_id")?;
         validate_required_text(task_id, "task_id")?;
         validate_required_text(chosen_option_id, "chosen_option_id")?;
-        let task = self.with_telostate(|ts| {
-            ts.wake_task(WakeTaskRequest {
-                task_id: task_id.to_owned(),
-                updated_at_ms: Some(now_ms()),
-            })
-            .map_err(|e| anyhow!("telostate_wake_task_failed: {e}"))
-        })?;
-        let remaining = self.suspended_decision_count(conversation_id).unwrap_or(0);
+        let remaining = self
+            .suspended_decision_count(conversation_id)?
+            .saturating_sub(1);
         let response_json = json!({
             "kind": "decision_response",
             "taskId": task_id,
@@ -1327,27 +1100,14 @@ impl ConversationStore {
         } else {
             single_line
         };
-        let event = self.append_event(
+        self.commit_decision(
             conversation_id,
             actor_membership_id,
-            EventKind::Message,
-            &[
-                NewEventPart {
-                    id: String::new(),
-                    kind: EventPartKind::Text,
-                    content: readable,
-                },
-                NewEventPart {
-                    id: String::new(),
-                    kind: EventPartKind::Metadata,
-                    content: response_json.to_string(),
-                },
-            ],
-            None,
-            Some(task_id),
+            task_id,
+            readable,
+            response_json,
             true,
-        )?;
-        Ok((event, task))
+        )
     }
 
     /// Law 2: Compose a concise, bounded wake context for an Agent joining or
@@ -1360,7 +1120,7 @@ impl ConversationStore {
         recent_limit: usize,
     ) -> StoreResult<AgentWakeContext> {
         let blackboard = self.room_blackboard(conversation_id).ok();
-        let active_write_scopes = self.list_write_scopes(conversation_id).unwrap_or_default();
+        let active_write_scopes = self.list_write_scopes(conversation_id)?;
         let limit = recent_limit.clamp(1, 100);
         let (telos_id, telos_anchor, entries, tasks) = self.with_telostate(|ts| {
             let dialogue = ts.get_dialogue(conversation_id).ok();
@@ -1502,6 +1262,14 @@ impl ConversationStore {
             .map_err(|e| anyhow!("telostate_list_entries_failed: {e}"))
         })
     }
+}
+
+fn read_scopes(db: &Connection, room: &str) -> StoreResult<Vec<WriteScopeClaim>> {
+    let mut q =
+        db.prepare("SELECT claim FROM room_scope_claims WHERE conversation_id=?1 ORDER BY rowid")?;
+    q.query_map([room], |r| r.get::<_, String>(0))?
+        .map(|row| Ok(serde_json::from_str(&row?)?))
+        .collect()
 }
 
 fn entry_to_concise_timeline(entry: Entry) -> ConciseTimelineEntry {

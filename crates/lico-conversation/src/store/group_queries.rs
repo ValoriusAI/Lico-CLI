@@ -276,7 +276,20 @@ fn prism_source(connection: &Connection) -> StoreResult<Option<String>> {
 fn move_group_rows(connection: &Connection, source: &str) -> StoreResult<()> {
     let target = DEFAULT_LOCAL_AGENT_GROUP_ID;
     prism::refuse_active(connection, source)?;
+    // Replace only an empty bootstrap session. A conflicting handoff must
+    // roll back the merge instead of silently discarding either identity.
+    connection.execute(
+        "DELETE FROM prism_room_sessions WHERE conversation_id=?2
+        AND handoff_seq=0 AND handoff_mode IS NULL AND handoff_session_id IS NULL
+        AND EXISTS(SELECT 1 FROM prism_room_sessions WHERE conversation_id=?1)",
+        params![source, target],
+    )?;
     for table in [
+        "prism_room_sessions",
+        "room_decisions",
+        "room_scope_claims",
+        "rotation_sessions",
+        "conversation_blind_room_bindings",
         "memberships",
         "events",
         "direct_turns",
@@ -294,10 +307,16 @@ fn move_group_rows(connection: &Connection, source: &str) -> StoreResult<()> {
         "conversation_native_sessions",
         "archived_native_sessions",
     ] {
-        connection.execute(
+        let expected: usize = connection.query_row(
+            &format!("SELECT count(*) FROM {table} WHERE conversation_id=?1"),
+            [source],
+            |r| r.get(0),
+        )?;
+        let moved = connection.execute(
             &format!("UPDATE {table} SET conversation_id=?2 WHERE conversation_id=?1"),
             params![source, target],
         )?;
+        anyhow::ensure!(moved == expected, "incomplete room migration in {table}");
     }
     if table_exists(connection, "continuity_scope")? {
         connection.execute("INSERT INTO continuity_scope SELECT ?2,revocation_generation,acl_generation
@@ -348,21 +367,44 @@ fn move_group_rows(connection: &Connection, source: &str) -> StoreResult<()> {
             }
         }
     }
-    if table_exists(connection, "prism_room_sessions")? {
+    // Entry and task IDs are global in Telostate. Move their existing keys in
+    // the same SQLite transaction so replay can update them in the new room.
+    if table_exists(connection, "telostate_dialogues")? {
+        connection.execute("INSERT OR IGNORE INTO telostate_dialogues(dialogue_id,title,status,revision,created_at_ms,updated_at_ms,meta_json)
+            SELECT ?2,title,status,revision,created_at_ms,updated_at_ms,meta_json FROM telostate_dialogues WHERE dialogue_id=?1",params![source,target])?;
         connection.execute(
-            "INSERT OR IGNORE INTO prism_room_sessions(
-               conversation_id, prism_session_id, handoff_mode, handoff_agent_id,
-               handoff_session_id, handoff_source_path, handoff_cwd, handoff_seq, updated_at
-             )
-             SELECT ?2, prism_session_id, handoff_mode, handoff_agent_id,
-                    handoff_session_id, handoff_source_path, handoff_cwd, handoff_seq, updated_at
-             FROM prism_room_sessions WHERE conversation_id=?1",
-            params![source, target],
+            "UPDATE telostate_entries SET seq=-seq-1 WHERE dialogue_id=?1",
+            [target],
         )?;
-        connection.execute(
-            "DELETE FROM prism_room_sessions WHERE conversation_id=?1",
-            [source],
-        )?;
+        connection.execute("UPDATE telostate_entries SET seq=(SELECT coalesce(max(seq),0) FROM telostate_entries WHERE dialogue_id=?2)-seq WHERE dialogue_id=?1",params![target,source])?;
+        for table in [
+            "telostate_entries",
+            "telostate_entries_fts",
+            "telostate_tasks",
+            "telostate_submissions",
+        ] {
+            connection.execute(
+                &format!("UPDATE {table} SET dialogue_id=?2 WHERE dialogue_id=?1"),
+                params![source, target],
+            )?;
+        }
+        connection.execute("UPDATE telostate_dialogues SET active_leaf_id=(SELECT entry_id FROM telostate_entries WHERE dialogue_id=?1 ORDER BY seq DESC LIMIT 1) WHERE dialogue_id=?1",[target])?;
+        connection.execute("UPDATE telostate_dialogues SET active_leaf_id=NULL,status='archived' WHERE dialogue_id=?1",[source])?;
+    }
+    // Fail closed if a future FK is missing from the migration above.
+    let mut children = connection.prepare(
+        r#"SELECT m.name, fk."from" FROM sqlite_schema m, pragma_foreign_key_list(m.name) fk
+           WHERE m.type='table' AND fk."table"='conversations'"#,
+    )?;
+    for row in children.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (table, column) = row?;
+        let sql = format!(
+            r#"SELECT EXISTS(SELECT 1 FROM "{}" WHERE "{}"=?1)"#,
+            table.replace('"', "\"\""),
+            column.replace('"', "\"\"")
+        );
+        let remains: bool = connection.query_row(&sql, [source], |r| r.get(0))?;
+        anyhow::ensure!(!remains, "unmigrated room references in {table}");
     }
     connection.execute("DELETE FROM conversations WHERE id=?1", [source])?;
     Ok(())
@@ -433,6 +475,10 @@ fn consolidate_prism(connection: &Connection, source: &str) -> StoreResult<()> {
             params![old, kept],
         )?;
         connection.execute("UPDATE subagent_dispatch_deliveries SET recipient_membership_id=?2 WHERE recipient_membership_id=?1",params![old,kept])?;
+        connection.execute(
+            "UPDATE rotation_sessions SET member=?2 WHERE member=?1",
+            params![old, kept],
+        )?;
         retarget_membership_id(connection, &old, &kept)?;
         connection.execute("DELETE FROM memberships WHERE id=?1", [old])?;
     }

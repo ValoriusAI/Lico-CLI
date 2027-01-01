@@ -79,9 +79,10 @@ pub(crate) fn prepare_direct(
     let Some(writer) = Writer::plan(store, cwd, &paths, None)? else {
         return Ok(None);
     };
-    store.reserve_direct_writer(&scope.dispatch_id, &writer.root, &writer.paths)?;
-    store.claim_write_scope(
+    store.reserve_scoped_direct_writer(
         &scope.conversation_id,
+        &writer.root,
+        &writer.paths,
         lico_conversation::store::WriteScopeClaim {
             task_id: scope.dispatch_id.clone(),
             owner: agent.to_owned(),
@@ -90,7 +91,6 @@ pub(crate) fn prepare_direct(
             parent_id: None,
             claimed_at_ms: super::runs::now_unix_ms(),
         },
-        false,
     )?;
     drop(lock);
     writer

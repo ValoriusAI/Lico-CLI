@@ -27,7 +27,13 @@ fn client_update_native_runner_rejects_unsigned_macos_candidate_before_replaceme
     let current_app = install_root.join("LicoUp.app");
     fs::create_dir_all(current_app.join("Contents")).unwrap();
     fs::write(current_app.join("Contents/Info.plist"), b"current").unwrap();
-    params["dataRoot"] = json!(fixture.root.join("data"));
+    let data_root = fixture.root.join("data");
+    lico_foundation::platform::file_security::ensure_private_dir(&data_root).unwrap();
+    let store = lico_conversation::ConversationStore::open(&data_root).unwrap();
+    store
+        .prepare_runtime_dispatch("fixture", "", "in flight", None, None, None, None)
+        .unwrap();
+    params["dataRoot"] = json!(data_root);
     params["installRoot"] = json!(install_root);
     params["guiPid"] = json!("4242");
     params["waitForScript"] = json!(true);
@@ -43,6 +49,13 @@ fn client_update_native_runner_rejects_unsigned_macos_candidate_before_replaceme
         b"current"
     );
     assert!(!fixture.staging.join(".scripts").exists());
+    assert!(store.has_live_host_work().unwrap());
+    assert!(
+        crate::domain::work_admission::WorkAdmission::open(data_root)
+            .barrier()
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

@@ -21,7 +21,10 @@ pub struct ConversationBlindRoomBinding {
     pub room_id_hex: String,
     pub epoch: u64,
     pub last_state_root: String,
+    /// Station delivery sequence only.
     pub last_synced_seq: u64,
+    #[serde(default)]
+    pub last_exported_seq: u64,
     pub created_at_unix_ms: i64,
     pub updated_at_unix_ms: i64,
 }
@@ -34,7 +37,7 @@ impl ConversationStore {
         room_id_hex: &str,
         epoch: u64,
         last_state_root: &str,
-        last_synced_seq: u64,
+        last_exported_seq: u64,
     ) -> StoreResult<ConversationBlindRoomBinding> {
         let now = now_ms();
         let room_hex = room_id_hex.trim().to_ascii_lowercase();
@@ -45,14 +48,15 @@ impl ConversationStore {
             tx.execute(
                 "INSERT INTO conversation_blind_room_bindings(
                     conversation_id, station_url, room_id_hex, epoch,
-                    last_state_root, last_synced_seq, created_at, updated_at
+                    last_state_root, last_exported_seq, created_at, updated_at
                  ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
                  ON CONFLICT(conversation_id) DO UPDATE SET
                     station_url = excluded.station_url,
                     room_id_hex = excluded.room_id_hex,
                     epoch = excluded.epoch,
                     last_state_root = excluded.last_state_root,
-                    last_synced_seq = MAX(conversation_blind_room_bindings.last_synced_seq, excluded.last_synced_seq),
+                    last_exported_seq = CASE WHEN room_id_hex=excluded.room_id_hex THEN MAX(last_exported_seq, excluded.last_exported_seq) ELSE excluded.last_exported_seq END,
+                    last_synced_seq = CASE WHEN room_id_hex=excluded.room_id_hex THEN last_synced_seq ELSE 0 END,
                     updated_at = excluded.updated_at",
                 params![
                     conversation_id,
@@ -60,7 +64,7 @@ impl ConversationStore {
                     room_hex,
                     i64::try_from(epoch).unwrap_or(i64::MAX),
                     state_root,
-                    i64::try_from(last_synced_seq).unwrap_or(i64::MAX),
+                    i64::try_from(last_exported_seq).unwrap_or(i64::MAX),
                     now,
                 ],
             )?;
@@ -68,9 +72,6 @@ impl ConversationStore {
                 .ok_or_else(|| anyhow!("blind_room_binding_missing"))?;
             tx.commit()?;
             Ok(row)
-        })
-        .inspect(|row| {
-            self.sync_telostate_blind_room(row);
         })
     }
 
@@ -85,7 +86,7 @@ impl ConversationStore {
         self.with_connection(|db| {
             let mut stmt = db.prepare(
                 "SELECT conversation_id, station_url, room_id_hex, epoch,
-                        last_state_root, last_synced_seq, created_at, updated_at
+                        last_state_root, last_synced_seq, created_at, updated_at, last_exported_seq
                  FROM conversation_blind_room_bindings
                  ORDER BY updated_at DESC, conversation_id ASC",
             )?;
@@ -154,7 +155,7 @@ fn read_binding_in(
 ) -> StoreResult<Option<ConversationBlindRoomBinding>> {
     db.query_row(
         "SELECT conversation_id, station_url, room_id_hex, epoch,
-                last_state_root, last_synced_seq, created_at, updated_at
+                last_state_root, last_synced_seq, created_at, updated_at, last_exported_seq
          FROM conversation_blind_room_bindings
          WHERE conversation_id = ?1",
         [conversation_id],
@@ -174,5 +175,6 @@ fn map_binding_row(row: &Row<'_>) -> rusqlite::Result<ConversationBlindRoomBindi
         last_synced_seq: u64::try_from(row.get::<_, i64>(5)?.max(0)).unwrap_or(0),
         created_at_unix_ms: row.get(6)?,
         updated_at_unix_ms: row.get(7)?,
+        last_exported_seq: row.get(8)?,
     })
 }

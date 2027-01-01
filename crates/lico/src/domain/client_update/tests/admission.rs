@@ -57,7 +57,7 @@ fn status_of(fixture: &UpdateFixture) -> Value {
 }
 
 #[test]
-fn client_update_status_reports_idle_only_while_the_host_owns_no_unfinished_work() {
+fn client_update_status_allows_live_conversation_work() {
     let fixture = UpdateFixture::new();
     let host = HostDataRoot::new(fixture.root.join("data"));
 
@@ -82,28 +82,20 @@ fn client_update_status_reports_idle_only_while_the_host_owns_no_unfinished_work
     assert_eq!(idle["admission"]["blockers"], json!([]));
     assert_redacted(&idle, &fixture.root);
 
-    // One admitted dispatch this host has not settled: a maintenance switch
-    // would replace installed state underneath it.
     let (store, dispatch_id, event_id) = host.admit_unfinished_dispatch();
-    let blocked = status_of(&fixture);
-    assert_ne!(
-        blocked["phase"], "idle",
-        "unfinished local work is never reported idle"
+    assert_eq!(
+        WorkAdmission::open(&host.root)
+            .admission()
+            .unwrap()
+            .decision,
+        AdmissionDecision::Blocked
     );
-    assert_eq!(blocked["phase"], "blocked");
-    assert_eq!(blocked["productionReady"], false);
-    assert_eq!(blocked["admission"]["decision"], "blocked");
-    let blockers = blocked["admission"]["blockers"].as_array().unwrap();
-    let dispatch = blockers
-        .iter()
-        .find(|blocker| blocker["identity"] == json!(dispatch_id))
-        .expect("the admitted dispatch is reported as the blocker it is");
-    assert_eq!(dispatch["owner"], "canonical-conversation");
-    assert_eq!(dispatch["kind"], "conversation-dispatch");
-    assert_eq!(dispatch["state"], "accepted");
-    assert_redacted(&blocked, &fixture.root);
+    let live = status_of(&fixture);
+    assert_eq!(live["phase"], "idle");
+    assert_eq!(live["productionReady"], true);
+    assert_eq!(live["admission"]["blockers"], json!([]));
+    assert_redacted(&live, &fixture.root);
 
-    // Settling that work reopens the gate: the answer tracks the work itself.
     store.finalize_event(&event_id).unwrap();
     store
         .update_dispatch(&dispatch_id, DispatchState::Running, None, None)
@@ -141,12 +133,12 @@ fn client_update_verify_projects_live_host_maintenance_admission() {
     alternate["dataRoot"] = json!("relative");
     assert!(status(&alternate).is_err());
     assert!(verify(&alternate).is_err());
-    let verified_blocked = verify(&params).unwrap();
-    assert_eq!(verified_blocked["phase"], "verified");
-    assert_eq!(verified_blocked["productionReady"], false);
-    assert_eq!(verified_blocked["allowsMaintenance"], false);
-    assert_eq!(verified_blocked["admission"]["decision"], "blocked");
-    assert_redacted(&verified_blocked, &fixture.root);
+    let verified_live = verify(&params).unwrap();
+    assert_eq!(verified_live["phase"], "verified");
+    assert_eq!(verified_live["productionReady"], true);
+    assert_eq!(verified_live["allowsMaintenance"], true);
+    assert_eq!(verified_live["admission"]["decision"], "idle");
+    assert_redacted(&verified_live, &fixture.root);
 
     store.finalize_event(&event_id).unwrap();
     store
@@ -172,12 +164,12 @@ fn client_update_status_reports_a_held_barrier_as_locked() {
             other => panic!("expected the barrier, got {other:?}"),
         };
     assert_eq!(barrier.state, "claimed");
+    assert!(crate::admits_agent_execution());
     let root = fixture.root.join("data");
     let store = ConversationStore::open(&root).unwrap();
-    let error = store
+    store
         .prepare_runtime_dispatch("synthetic", "session", "test", None, None, None, None)
-        .unwrap_err();
-    assert_eq!(error.to_string(), "maintenance_in_progress");
+        .expect("a room can continue during client replacement");
     let workflow = lico_workflow_store::StrategyStore::open(&root).unwrap();
     let error = workflow
         .start_run("revision", json!({}), "key", None, None)

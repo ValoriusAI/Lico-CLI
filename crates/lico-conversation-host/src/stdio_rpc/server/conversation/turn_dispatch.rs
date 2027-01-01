@@ -145,6 +145,9 @@ impl PersistentConversationRuntime {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let mut turns = self.inner.turns.lock().expect("turn registry lock");
+        if self.is_host_stop_requested() {
+            return Err(stdio_rpc_client_error("conversation_host_shutting_down"));
+        }
         if turns.len() >= MAX_TRACKED_TURNS {
             let completed = turns
                 .iter()
@@ -859,15 +862,13 @@ impl PersistentConversationRuntime {
                 return json!({"turns": active});
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let (next, timed_out) = self
+            // Registration may commit while a timed-out waiter reacquires
+            // the registry lock. Always sample it again before returning.
+            (turns, _) = self
                 .inner
                 .turns_changed
                 .wait_timeout(turns, remaining)
                 .expect("turn registry lock");
-            turns = next;
-            if timed_out.timed_out() {
-                return json!({"turns": []});
-            }
         }
     }
 

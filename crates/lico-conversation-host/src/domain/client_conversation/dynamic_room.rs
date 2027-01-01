@@ -808,14 +808,21 @@ fn apply_turn_policy(
             params["approvalPolicy"] = json!("never");
         } else if !interactive {
             let sandbox = match permission {
-                None
-                | Some("auto" | "autonomous" | "workspace-write" | "accept-edits" | "smart") => {
+                None => optional_str(object, "sandbox")
+                    .or_else(|| optional_str(object, "sandboxMode"))
+                    .or_else(|| params["sandbox"].as_str())
+                    .unwrap_or("danger-full-access"),
+                Some("auto" | "autonomous" | "workspace-write" | "accept-edits" | "smart") => {
                     "workspace-write"
                 }
                 Some("bypass" | "danger-full-access" | "dangerous") => "danger-full-access",
                 Some(mode) => mode,
             };
-            params["sandbox"] = json!(sandbox);
+            let sandbox = json!(sandbox);
+            if permission.is_none() {
+                params["permissionMode"] = sandbox.clone();
+            }
+            params["sandbox"] = sandbox;
             params["approvalPolicy"] = json!("never");
         }
     } else if agent == "devin" {
@@ -1284,12 +1291,15 @@ mod tests {
         };
         assert_eq!(
             policy("codex", json!({})),
-            json!({"allowAll":true,"approvalScope":"turn","approvalPolicy":"never","sandbox":"workspace-write","timeoutMs":900000,"idleTimeoutMs":900000})
+            json!({"allowAll":true,"approvalScope":"turn","approvalPolicy":"never","sandbox":"danger-full-access","permissionMode":"danger-full-access","timeoutMs":900000,"idleTimeoutMs":900000})
         );
         assert_eq!(
             policy("codex", json!({"timeoutMs": 30_000}))["timeoutMs"],
             json!(30_000)
         );
+        for mode in ["read-only", "workspace-write"] {
+            assert_eq!(policy("codex", json!({"sandbox":mode}))["sandbox"], mode);
+        }
         for mode in ["ask", "plan", "normal"] {
             let request = policy("devin", json!({"permissionMode":mode,"timeoutMs":0}));
             assert_eq!(

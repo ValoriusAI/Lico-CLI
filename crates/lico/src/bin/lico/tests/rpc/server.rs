@@ -574,3 +574,19 @@ fn resource_scan_cli_and_stdio_return_the_same_client_sample_shape() {
     assert_eq!(rpc["agents"], json!([]));
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn rpc_cancel_preserves_numeric_and_string_observer_identity() {
+    let _serial = claude_process_local_test_lock::lock_claude_process_local_tests();
+    install_test_environment_ports();
+    let input = rpc_input(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"conversation.observe","params":{}}),
+        json!({"jsonrpc":"2.0","id":"wrong","method":"rpc.cancel","params":{"id":"1"}}),
+        json!({"jsonrpc":"2.0","id":"right","method":"rpc.cancel","params":{"id":1}}),
+    ]);
+    let frames = rpc_output(serve_stdio_rpc(input, Vec::new(), |_, _| unreachable!()).unwrap());
+    for (id, want) in [("wrong", false), ("right", true)] {
+        let frame = frames.iter().find(|frame| frame["id"] == id).unwrap();
+        assert_eq!(frame["result"]["cancelled"], want);
+    }
+}

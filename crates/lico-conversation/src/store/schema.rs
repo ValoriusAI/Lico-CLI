@@ -191,6 +191,23 @@ fn ensure_current_layout(connection: &Connection) -> StoreResult<()> {
     connection.execute_batch(native_sessions::TABLE)?;
     connection.execute_batch(rotation::TABLES)?;
     connection.execute_batch(admission_keys::TABLE)?;
+    if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversation_blind_room_bindings') WHERE name='last_exported_seq')", [], |r|r.get::<_,bool>(0))? {
+        // Historical cursors mixed station and local sequences. Rebuild from event IDs.
+        connection.execute_batch("ALTER TABLE conversation_blind_room_bindings ADD COLUMN last_exported_seq INTEGER NOT NULL DEFAULT 0;
+            UPDATE conversation_blind_room_bindings SET last_synced_seq=0;")?;
+    }
+    if !connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('archived_native_sessions') WHERE name='reason')", [], |r|r.get::<_,bool>(0))? {
+        connection.execute_batch("ALTER TABLE archived_native_sessions ADD COLUMN reason TEXT NOT NULL DEFAULT 'user' CHECK(reason IN ('user','rotation'));
+            UPDATE archived_native_sessions AS a SET reason='rotation' WHERE EXISTS(
+                SELECT 1 FROM rotation_sessions s WHERE s.agent=a.agent_id AND s.native=a.native_session_id AND s.replaced_by IS NOT NULL);")?;
+    }
+    ensure_column(
+        connection,
+        "conversation_dispatches",
+        "external_session_id",
+        "TEXT",
+    )?;
+    telostate_bridge::projection::install(connection)?;
     ensure_column(connection, "event_parts", "execution_kind", "TEXT")?;
     ensure_column(
         connection,

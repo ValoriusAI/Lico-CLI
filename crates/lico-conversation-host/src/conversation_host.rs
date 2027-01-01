@@ -2,11 +2,9 @@
 //!
 //! The Flutter process owns a replaceable stdio proxy. The listener and every
 //! accepted Agent turn live in this CLI host, scoped to the client-owned
-//! portable data root. The host belongs to that LicoUp process: when the
-//! client pid in `--owner-pid` is gone, the host observes that on its
-//! next owner check. Explicit shutdown closes admission and drains accepted
-//! turns and sessions before releasing root ownership. A five-minute idle exit
-//! applies only when that owner pid is unset (CLI and tests).
+//! portable data root. GUI exit and a new executable generation request an
+//! idle handoff. Explicit shutdown closes admission and drains accepted work
+//! before releasing root ownership.
 
 use crate::domain::client_conversation::ConversationService;
 use anyhow::{Context, Result, anyhow};
@@ -23,7 +21,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -104,41 +102,6 @@ fn wait_for_owner_lock_release(timeout: Duration) -> Result<()> {
         }
         thread::sleep(CONNECT_RETRY);
     }
-}
-
-/// Gracefully drain and retire a superseded older-generation `conversation-host`
-/// that still holds `host-owner.lock` after an in-place client upgrade.
-///
-/// Only targets `recorded_gen` when `recorded_gen != current_gen`, so a
-/// concurrent startup of the new generation is never interrupted.
-fn retire_superseded_generation_host() -> Result<()> {
-    if let Some(owner) = HostOwnerLock::acquire()? {
-        drop(owner);
-        return Ok(());
-    }
-    let current_gen = executable_generation().context("conversation host unavailable")?;
-    let Some((recorded_gen, recorded_pid, _)) = read_host_generation_record() else {
-        return Ok(());
-    };
-    if recorded_gen == current_gen {
-        return Ok(());
-    }
-    let params = serde_json::json!({ "host": true });
-    let rpc_ok = crate::platform::conversation_host_client::execute_existing_generation(
-        &recorded_gen,
-        "shutdown",
-        &params,
-    )
-    .is_ok();
-    if rpc_ok && wait_for_owner_lock_release(Duration::from_secs(5)).is_ok() {
-        return Ok(());
-    }
-    if let Some(host_pid) = recorded_pid
-        && signal_verified_licoup_host(host_pid)
-    {
-        let _ = wait_for_owner_lock_release(Duration::from_secs(3));
-    }
-    Ok(())
 }
 
 fn signal_verified_licoup_host(pid: u32) -> bool {
@@ -418,9 +381,20 @@ fn wait_for_current_or_released_endpoint_within(window: Duration) -> Option<Stre
     None
 }
 
+/// Never retry a submitted one-shot operation. If the old owner explicitly
+/// retires during the handshake we still have the entire request to send.
+pub(crate) fn connect_one_shot() -> io::Result<Stream> {
+    match crate::platform::conversation_host_transport::connect_any_existing() {
+        Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => {
+            connect_or_start().map_err(io::Error::other)
+        }
+        result => result,
+    }
+}
+
 pub fn connect_for_cli(require_running: bool) -> Result<Stream> {
     if require_running {
-        return try_connect(crate::platform::conversation_host_transport::connect_existing)
+        return run_with_timeout(connect_one_shot, Duration::from_secs(8))
             .ok_or_else(|| anyhow!("persistent_conversation_transport_required"));
     }
     connect_or_start()
@@ -436,18 +410,23 @@ fn connect_or_start() -> Result<Stream> {
             return Ok(stream);
         }
     } else if HostOwnerLock::acquire()?.is_none() {
-        // A live host holds `host-owner.lock` while `host-generation` does not
-        // match our executable generation. Allow a brief window in case a
-        // sibling startup of our own generation is publishing its record; if
-        // ownership remains Absent (an older version's host survived an app
-        // upgrade), drain and retire the superseded generation cleanly.
-        if let Some(stream) =
-            wait_for_current_or_released_endpoint_within(Duration::from_millis(200))
-        {
-            return Ok(stream);
-        }
-        if host_ownership() == HostOwnership::Absent {
-            let _ = retire_superseded_generation_host();
+        // Negotiate on the authenticated socket before sending any caller
+        // bytes. A retiring host closes its listener and releases ownership.
+        // Never signal a PID or fall back to a second writer on probe failure.
+        let deadline = Instant::now() + STALE_HOST_WAIT;
+        loop {
+            if let Some(stream) =
+                try_connect(crate::platform::conversation_host_transport::connect_any_existing)
+            {
+                return Ok(stream);
+            }
+            if HostOwnerLock::acquire()?.is_some() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(anyhow!("conversation host unavailable"));
+            }
+            thread::sleep(CONNECT_RETRY);
         }
     } else if endpoint_accepts_connections() {
         if let Some(stream) = wait_for_current_or_released_endpoint() {
@@ -580,7 +559,7 @@ fn spawn_host() -> Result<()> {
         .context("conversation host start failed")
 }
 
-/// Ensure the current-generation `conversation-host` is listening and return
+/// Ensure the serving `conversation-host` is listening and return
 /// connection metadata so desktop clients on Unix can connect directly to the
 /// host's Unix domain socket without keeping a resident `conversation serve --stdio`
 /// byte-relay proxy process alive.
@@ -768,7 +747,6 @@ fn open_conversation(root: &Path) -> Result<(ConversationService, PersistentConv
 /// loop and returns immediately so a held cognition cannot pin the listener.
 struct AttendanceOwner {
     stop: Arc<AtomicBool>,
-    #[allow(dead_code)]
     active: Arc<AtomicBool>,
     wake: Arc<(Mutex<()>, Condvar)>,
     join: Option<thread::JoinHandle<()>>,
@@ -826,7 +804,6 @@ impl AttendanceOwner {
         })
     }
 
-    #[allow(dead_code)]
     fn active(&self) -> bool {
         self.active.load(Ordering::Acquire)
     }
@@ -879,6 +856,18 @@ impl BoundConversation {
 pub struct HostConversations {
     bound: Mutex<Option<BoundConversation>>,
     stop_requested: AtomicBool,
+    drain_on_idle: AtomicBool,
+    requests: Arc<AtomicUsize>,
+}
+
+/// Covers the gap before an RPC publishes a turn or a Prism run. Never
+/// count an idle proxy or a long-lived event subscription as work.
+pub(crate) struct HostRequest(Arc<AtomicUsize>);
+
+impl Drop for HostRequest {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
 }
 
 impl HostConversations {
@@ -886,11 +875,48 @@ impl HostConversations {
         Self {
             bound: Mutex::new(bound),
             stop_requested: AtomicBool::new(false),
+            drain_on_idle: AtomicBool::new(false),
+            requests: Arc::default(),
         }
     }
 
     fn is_stop_requested(&self) -> bool {
         self.stop_requested.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn begin_request(&self) -> Result<HostRequest> {
+        let _slot = self.bound.lock().unwrap_or_else(|p| p.into_inner());
+        if self.is_stop_requested() {
+            return Err(anyhow!("conversation host stopping"));
+        }
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        Ok(HostRequest(Arc::clone(&self.requests)))
+    }
+
+    pub(crate) fn request_drain(&self) -> bool {
+        self.drain_on_idle.store(true, Ordering::Release);
+        self.retire_if_idle()
+    }
+
+    fn retire_if_idle(&self) -> bool {
+        if !self.drain_on_idle.load(Ordering::Acquire) {
+            return false;
+        }
+        let slot = self.bound.lock().unwrap_or_else(|p| p.into_inner());
+        // Parked native callbacks belong to the process, outside the
+        // conversation runtime and its durable room decisions.
+        if self.requests.load(Ordering::Acquire) != 0
+            || lico_foundation::platform::native_agent_interaction::has_pending_interactions()
+            || crate::ports::runtime_adapter_host()
+                .is_some_and(|port| port.has_pending_prism_approvals())
+            || slot
+                .as_ref()
+                .is_some_and(|bound| bound.attendance.active() || !bound.runtime.stop_if_idle())
+        {
+            return false;
+        }
+        self.stop_requested.store(true, Ordering::Release);
+        true
     }
 
     pub(super) fn request_stop(&self) {
@@ -1007,6 +1033,7 @@ fn serve_listener(
             .is_some_and(|flag| flag.load(Ordering::Acquire))
             || (observe_process_signals && SIGNAL_STOP_REQUESTED.load(Ordering::Acquire))
             || host.is_stop_requested()
+            || host.retire_if_idle()
             || host.bound.try_lock().is_ok_and(|slot| {
                 slot.as_ref()
                     .is_some_and(|bound| bound.runtime.is_host_stop_requested())
@@ -1033,6 +1060,15 @@ fn serve_listener(
                 if stream.set_nonblocking(false).is_err() {
                     continue;
                 }
+                #[cfg(unix)]
+                let reader = {
+                    use std::os::fd::AsFd;
+                    let Stream::UdSocket(uds) = &stream;
+                    match uds.as_fd().try_clone_to_owned() {
+                        Ok(fd) => std::os::unix::net::UnixStream::from(fd),
+                        Err(error) => break Err(error.into()),
+                    }
+                };
                 let session = Arc::clone(&host);
                 match thread::Builder::new()
                     .name("conversation-rpc".into())
@@ -1045,7 +1081,11 @@ fn serve_listener(
                             session,
                         );
                     }) {
-                    Ok(session) => sessions.push(session),
+                    Ok(worker) => sessions.push(HostSession {
+                        worker,
+                        #[cfg(unix)]
+                        reader,
+                    }),
                     Err(_) => {
                         break Err(anyhow!("conversation host session worker failed"));
                     }
@@ -1061,7 +1101,7 @@ fn serve_listener(
                     continue;
                 }
                 // When `--owner-pid` is set on macOS, the kernel kqueue
-                // watcher immediately requests stop and wakes this poll pipe on
+                // watcher requests an idle handoff and wakes this poll pipe on
                 // parent exit. When unset (CLI and tests), the host remains
                 // alive until explicit shutdown, SIGTERM, or removed root.
                 #[cfg(unix)]
@@ -1073,7 +1113,19 @@ fn serve_listener(
                             PollFd::new(&listener_fd, PollFlags::POLLIN),
                             PollFd::new(&read_fd, PollFlags::POLLIN),
                         ];
-                        let _ = poll(&mut fds, 200);
+                        if poll(&mut fds, 200).is_ok_and(|n| n > 0)
+                            && fds
+                                .last()
+                                .and_then(|fd| fd.revents())
+                                .is_some_and(|flags| flags.contains(PollFlags::POLLIN))
+                        {
+                            // The one-shot parent notification must not keep
+                            // poll readable while an active room drains.
+                            let mut byte = [0u8];
+                            if let Err(error) = nix::unistd::read(pipe.read_fd, &mut byte) {
+                                log::warn!("Parent exit wake read failed: {error}");
+                            }
+                        }
                     } else {
                         let mut fds = [PollFd::new(&listener_fd, PollFlags::POLLIN)];
                         let _ = poll(&mut fds, 200);
@@ -1089,6 +1141,7 @@ fn serve_listener(
     };
     #[cfg(target_os = "macos")]
     drop(parent_exit_watcher);
+    drop(listener);
     if let Some(root) = resident_supervisor
         && let Some(reconciler) = crate::ports::resident_plugin_reconciler()
     {
@@ -1098,6 +1151,11 @@ fn serve_listener(
     // to finish before checkpointing and releasing host ownership. No elapsed
     // time or endpoint probe is used as evidence that writers are quiescent.
     host.request_stop();
+    // Wake idle read_line calls without closing the write side of admitted replies.
+    #[cfg(unix)]
+    for session in &sessions {
+        let _ = session.reader.shutdown(std::net::Shutdown::Read);
+    }
     let conversation = host
         .bound
         .lock()
@@ -1109,30 +1167,36 @@ fn serve_listener(
     }
     let session_result = sessions.into_iter().try_for_each(|session| {
         session
+            .worker
             .join()
             .map_err(|_| anyhow!("conversation host session worker failed"))
     });
-    let checkpoint_result = conversation
-        .as_ref()
-        .map(|bound| bound.service.store().checkpoint())
-        .transpose()
-        .map_err(|_| anyhow!("conversation host checkpoint failed"));
-    let attendance_result = conversation
-        .map(|bound| bound.attendance.shutdown())
-        .transpose();
+    if let Some(bound) = conversation {
+        bound.attendance.shutdown()?;
+        bound
+            .service
+            .store()
+            .checkpoint()
+            .context("conversation host checkpoint failed")?;
+    }
     result?;
     session_result?;
-    checkpoint_result?;
-    attendance_result?;
     Ok(())
 }
 
-fn reap_finished_conversation_sessions(sessions: &mut Vec<thread::JoinHandle<()>>) -> Result<()> {
+struct HostSession {
+    worker: thread::JoinHandle<()>,
+    #[cfg(unix)]
+    reader: std::os::unix::net::UnixStream,
+}
+
+fn reap_finished_conversation_sessions(sessions: &mut Vec<HostSession>) -> Result<()> {
     let mut index = 0;
     while index < sessions.len() {
-        if sessions[index].is_finished() {
+        if sessions[index].worker.is_finished() {
             let session = sessions.swap_remove(index);
             session
+                .worker
                 .join()
                 .map_err(|_| anyhow!("conversation host session worker failed"))?;
         } else {
@@ -1199,7 +1263,7 @@ impl Drop for WakePipe {
 /// Kernel-level parent process exit binding on macOS using `kqueue(EVFILT_PROC, NOTE_EXIT)`.
 ///
 /// The instant `client_pid` exits (or if it already exited before registration,
-/// returning `ESRCH`), this watcher invokes `host.request_stop()` and writes a
+/// returning `ESRCH`), this watcher requests an idle handoff and writes a
 /// byte to the wake pipe so `serve_listener` drains turns, checkpoints SQLite,
 /// and releases its lock immediately without polling.
 #[cfg(target_os = "macos")]
@@ -1249,7 +1313,7 @@ impl ParentExitWatcher {
         }
 
         let trigger_stop = move || {
-            host.request_stop();
+            host.drain_on_idle.store(true, Ordering::Release);
             if let Some(fd) = wake_write_fd {
                 let byte = [1_u8; 1];
                 // SAFETY: non-blocking 1-byte write to wake the accept loop pipe.
@@ -2459,7 +2523,7 @@ mod tests {
     }
 
     #[test]
-    fn retire_superseded_generation_host_drains_and_releases_owner_lock() {
+    fn idle_generation_releases_owner_lock_even_with_open_proxy() {
         let root = std::env::temp_dir().join(format!(
             "lico-ca-superseded-handover-{}",
             uuid::Uuid::new_v4()
@@ -2503,7 +2567,17 @@ mod tests {
         );
         assert_eq!(host_ownership(), HostOwnership::Absent);
 
-        retire_superseded_generation_host().expect("superseded host retires cleanly");
+        let _idle = crate::platform::conversation_host_transport::connect_existing_generation(
+            stale_generation,
+        )
+        .unwrap();
+        let result = crate::platform::conversation_host_transport::connect_any_existing();
+        // Startup attendance may still be finishing when the request lands.
+        // Even a negotiated session left open cannot pin the host after that.
+        if let Err(error) = &result {
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        }
+        wait_for_owner_lock_release(Duration::from_secs(5)).unwrap();
 
         stale_host_thread
             .join()

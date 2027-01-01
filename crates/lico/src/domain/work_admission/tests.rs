@@ -497,7 +497,7 @@ fn unfinished_work_refuses_the_barrier_and_holds_no_barrier_record() {
         .expect("dispatch");
     drop(store);
     match WorkAdmission::open(&root)
-        .begin_maintenance(MaintenanceOperation::ClientReplacement)
+        .begin_maintenance(MaintenanceOperation::PackageActivation)
         .expect("begin")
     {
         MaintenanceAdmission::Blocked { blockers, .. } => {

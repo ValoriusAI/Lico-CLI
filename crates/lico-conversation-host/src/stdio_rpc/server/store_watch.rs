@@ -249,7 +249,7 @@ pub(super) fn spawn_conversation_store_observation<W: Write + Send + 'static>(
                 cancellations
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .remove(&request_id);
+                    .remove(&RequestKey::from_worker(&request_id, &workflow_id));
                 return;
             }
 
@@ -278,7 +278,7 @@ pub(super) fn spawn_conversation_store_observation<W: Write + Send + 'static>(
             cancellations
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .remove(&request_id);
+                .remove(&RequestKey::from_worker(&request_id, &workflow_id));
         })
         .map_err(Into::into)
 }

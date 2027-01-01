@@ -154,7 +154,6 @@ impl ConversationStore {
             transaction.commit()?;
             Ok(())
         })?;
-        self.sync_telostate_finalize_event(event_id);
         Ok(())
     }
 

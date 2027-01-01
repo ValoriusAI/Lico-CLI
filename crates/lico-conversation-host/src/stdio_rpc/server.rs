@@ -30,7 +30,7 @@ impl CancellationEntry {
     }
 }
 
-type CancelRegistry = Arc<Mutex<HashMap<String, Arc<CancellationEntry>>>>;
+type CancelRegistry = Arc<Mutex<HashMap<RequestKey, Arc<CancellationEntry>>>>;
 
 /// Process-wide catalog mutation generation. Every refresh/invalidate/purge/
 /// reconnect dispatched in this process bumps it, so catalog.observe
@@ -279,8 +279,13 @@ where
                 | StdioRpcMethod::DataHomeRecover { .. }
                 | StdioRpcMethod::DataHomeCleanup { .. }
         );
-        let data_home_status = matches!(&request.method, StdioRpcMethod::DataHomeStatus);
-        if (data_home_rpc_enabled && (!data_home_mutation || data_home_status))
+        let uninstall = matches!(&request.method, StdioRpcMethod::SystemUninstall { .. });
+        let data_home_mutation = data_home_mutation
+            || matches!(
+                &request.method,
+                StdioRpcMethod::SystemUninstall { apply: true, .. }
+            );
+        if (data_home_rpc_enabled && !data_home_mutation && !uninstall)
             || (!data_home_rpc_enabled && data_home_mutation)
         {
             write_stdio_rpc_error_shared(
@@ -302,14 +307,20 @@ where
         // shutdown acknowledgment may end the loop.
         let json_id = request.json_id.clone();
         let dispatch = catch_unwind(AssertUnwindSafe(|| -> Result<bool> {
-            if conversation_runtime.is_none()
+            let uses_conversation = matches!(
+                &request.method,
+                StdioRpcMethod::ClientConversation { .. }
+                    | StdioRpcMethod::Conversation { .. }
+                    | StdioRpcMethod::StrategyExecute { .. }
+            );
+            let request_guard = if uses_conversation {
+                host.as_ref().map(|host| host.begin_request()).transpose()?
+            } else {
+                None
+            };
+            if uses_conversation
+                && conversation_runtime.is_none()
                 && let Some(host) = &host
-                && matches!(
-                    &request.method,
-                    StdioRpcMethod::ClientConversation { .. }
-                        | StdioRpcMethod::Conversation { .. }
-                        | StdioRpcMethod::StrategyExecute { .. }
-                )
             {
                 match host.connect() {
                     Ok((service, client)) => {
@@ -365,6 +376,26 @@ where
                         state_request,
                         portable_data_dir,
                     )?;
+                }
+                StdioRpcMethod::DrainWhenIdle => {
+                    // This connection becomes the application session if the
+                    // old generation still owns work. Never close it on busy.
+                    if let Some(host) = &host {
+                        let retiring = host.request_drain();
+                        write_json_success(
+                            &writer,
+                            request.lane,
+                            &json_id,
+                            json!({"drainOnIdle":true,"retiring":retiring}),
+                        )?;
+                    } else {
+                        write_json_client_error(
+                            &writer,
+                            request.lane,
+                            &json_id,
+                            &stdio_rpc_client_error("persistent_conversation_transport_required"),
+                        )?;
+                    }
                 }
                 StdioRpcMethod::Shutdown { params } => {
                     let stop_host = params
@@ -436,17 +467,16 @@ where
                     )?;
                 }
                 StdioRpcMethod::RpcCancel { params } => {
-                    let cancel_id = params.get("id").cloned().unwrap_or(Value::Null);
-                    let key = match &cancel_id {
-                        Value::String(text) => text.clone(),
-                        Value::Number(number) => number.to_string(),
-                        _ => String::new(),
-                    };
-                    let entry = cancellations
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner())
-                        .get(&key)
-                        .cloned();
+                    let entry = params
+                        .get("id")
+                        .and_then(RequestKey::from_json)
+                        .and_then(|key| {
+                            cancellations
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner())
+                                .get(&key)
+                                .cloned()
+                        });
                     let cancelled = if let Some(entry) = entry {
                         entry.flag.store(true, Ordering::Release);
                         {
@@ -478,6 +508,17 @@ where
                         &json_id,
                         json!({"cancelled": cancelled}),
                     )?;
+                }
+                StdioRpcMethod::SystemUninstall { args, .. } => {
+                    match crate::ports::cli_bridge().and_then(|bridge| bridge.execute_cli(args)) {
+                        Ok(crate::ports::HostCliOutcome::Json(value)) => {
+                            write_json_success(&writer, request.lane, &json_id, value)?
+                        }
+                        _ => {
+                            write_json_failure(&writer, request.lane, &json_id, "uninstall_failed")?
+                        }
+                    }
+                    return Ok(data_home_rpc_enabled);
                 }
                 StdioRpcMethod::UpdateCommand { args } => {
                     dispatch_admitted_cli(
@@ -641,7 +682,10 @@ where
                         cancellations
                             .lock()
                             .unwrap_or_else(|poison| poison.into_inner())
-                            .insert(request.id.clone(), Arc::clone(&entry));
+                            .insert(
+                                RequestKey::from_worker(&request.id, &request.workflow_id),
+                                Arc::clone(&entry),
+                            );
                         match conversation::spawn_send_cancellable(
                             Arc::clone(&writer),
                             request.id.clone(),
@@ -868,6 +912,7 @@ where
                             request.workflow_id.clone(),
                             params,
                             service,
+                            request_guard,
                             portable_data_dir,
                         ) {
                             Ok(worker) => conversation_workers.push(worker),
@@ -1060,7 +1105,10 @@ where
                     cancellations
                         .lock()
                         .unwrap_or_else(|poison| poison.into_inner())
-                        .insert(request.id.clone(), Arc::clone(&entry));
+                        .insert(
+                            RequestKey::from_worker(&request.id, &request.workflow_id),
+                            Arc::clone(&entry),
+                        );
                     match store_watch::spawn_conversation_store_observation(
                         Arc::clone(&writer),
                         request.id.clone(),
@@ -1094,7 +1142,10 @@ where
                         cancellations
                             .lock()
                             .unwrap_or_else(|poison| poison.into_inner())
-                            .insert(request.id.clone(), Arc::clone(&entry));
+                            .insert(
+                                RequestKey::from_worker(&request.id, &request.workflow_id),
+                                Arc::clone(&entry),
+                            );
                         match spawn_catalog_observation(
                             Arc::clone(&writer),
                             request.id.clone(),
@@ -1148,20 +1199,24 @@ where
                     args,
                     portable_data_dir,
                 } => {
-                    if lico_contracts::routes::conversation::is_isolated_non_conversation_cli_args(
-                        &args,
-                    )
-                    .is_some()
-                    {
-                        write_stdio_rpc_error_shared(
-                            writer.lane_target(request.lane),
-                            Some(&request.id),
-                            Some(&request.workflow_id),
-                            "domain_channel_isolated",
-                        )?;
-                        return Ok(false);
-                    }
-                    if rpc_args_dispatch_conversation(&args) {
+                    let operation = match lico_contracts::routes::admit_rpc_operation(args) {
+                        Ok(op) => op,
+                        Err(err) => {
+                            if err.code == "domain_channel_isolated" {
+                                write_json_failure(&writer, request.lane, &json_id, &err.code)?;
+                            } else {
+                                write_json_client_error(
+                                    &writer,
+                                    request.lane,
+                                    &json_id,
+                                    &stdio_rpc_client_error(&err.code),
+                                )?;
+                            }
+                            return Ok(false);
+                        }
+                    };
+                    let args = operation.args;
+                    if operation.id == lico_contracts::routes::CommandId::PersistentDispatch {
                         match crate::ports::cli_bridge().and_then(|b| b.admit_cli_path(args)) {
                             Ok(_) => write_json_success(
                                 &writer,
@@ -1300,7 +1355,7 @@ fn spawn_catalog_observation<W: Write + Send + 'static>(
                     cancellations
                         .lock()
                         .unwrap_or_else(|poison| poison.into_inner())
-                        .remove(&request_id);
+                        .remove(&RequestKey::from_worker(&request_id, &workflow_id));
                     return;
                 }
             }
@@ -1348,7 +1403,7 @@ fn spawn_catalog_observation<W: Write + Send + 'static>(
             cancellations
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
-                .remove(&request_id);
+                .remove(&RequestKey::from_worker(&request_id, &workflow_id));
         })?;
     Ok(worker)
 }
@@ -1536,23 +1591,6 @@ fn persistent_runtime_rejection() -> Value {
     })
 }
 
-fn rpc_args_dispatch_conversation(args: &[String]) -> bool {
-    matches!(
-        args,
-        [domain, conversation, operation, ..]
-            if domain == "agent"
-                && conversation == "conversation"
-                && matches!(operation.as_str(), "send" | "stream" | "steer" | "cancel")
-    ) || matches!(
-        args,
-        [conversation, execute, ..]
-            if conversation == "conversation" && execute == "execute"
-    ) || matches!(
-        args,
-        [strategy, execute, ..] if strategy == "strategy" && execute == "execute"
-    )
-}
-
 pub fn strategy_requires_persistent_runtime(params: &Value) -> bool {
     params
         .get("action")
@@ -1671,24 +1709,9 @@ struct PrismHost {
     hub: Arc<crate::domain::client_conversation::PrismEventHub>,
 }
 
-struct PrismWorker(PersistentConversationRuntime);
-impl Drop for PrismWorker {
-    fn drop(&mut self) {
-        self.0.client_disconnected();
-    }
-}
-
 impl crate::domain::client_conversation::PrismRuntime for PrismHost {
     fn submit(&self, job: crate::domain::client_conversation::PrismJob) -> Result<()> {
-        if self.runtime.is_host_stop_requested() {
-            return Err(anyhow::anyhow!(
-                "persistent_conversation_transport_required"
-            ));
-        }
-        // Count independently of the submitting client so shutdown drains
-        // the accepted job even if the client closes its pipe immediately.
-        self.runtime.client_connected();
-        let worker = PrismWorker(self.runtime.clone());
+        let worker = self.runtime.admit_prism_job()?;
         let root = self.root.clone();
         std::thread::Builder::new()
             .name("prism-specialist".into())

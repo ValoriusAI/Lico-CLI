@@ -124,6 +124,10 @@ fn evaluate_approval_fanout(params: &Value) -> Result<Value, String> {
 // interaction registry remains the only authority that can consume a token.
 static LIVE_CARDS: std::sync::Mutex<Vec<(ApprovalKey, Value)>> = std::sync::Mutex::new(Vec::new());
 
+pub fn has_pending_prism_approvals() -> bool {
+    !LIVE_CARDS.lock().is_ok_and(|cards| cards.is_empty())
+}
+
 pub fn publish_prism_approval(key: &ApprovalKey, payload: Value) -> bool {
     let Ok(mut cards) = LIVE_CARDS.lock() else {
         return false;
