@@ -9,6 +9,13 @@ use lico_conversation::room_verbs::{
 use lico_conversation::store::{ConversationStore, DecisionRequest, HandoffCard};
 
 use super::print_json;
+use lico_conversation_host::{
+    conversation_host,
+    domain::client_conversation::say_target,
+    platform::{conversation_host_client, conversation_host_transport},
+};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::json;
 
 pub(super) fn try_dispatch(args: &[String], json_output: bool) -> Option<Result<()>> {
     let verb = args.first()?.as_str();
@@ -24,9 +31,31 @@ pub(super) fn try_dispatch(args: &[String], json_output: bool) -> Option<Result<
     })
 }
 
-fn open_store() -> Result<ConversationStore> {
-    let root = lico_foundation::platform::paths::portable_data_dir()?;
-    ConversationStore::open(&root)
+fn dispatch<P: Serialize, T: DeserializeOwned>(
+    action: &str,
+    params: &P,
+    start_host: bool,
+    local: impl FnOnce(&ConversationStore, &P) -> Result<T>,
+) -> Result<T> {
+    let mut request = serde_json::to_value(params)?;
+    request["action"] = json!(action);
+    let method = "client.conversation.execute";
+    let mut reply = if start_host {
+        drop(conversation_host::connect_for_cli(false)?);
+        conversation_host_client::execute(method, &request)?
+    } else {
+        match conversation_host_client::execute_existing(method, &request) {
+            Ok(reply) => reply,
+            Err(error) if error.is::<conversation_host_client::HostConnectFailed>() => {
+                let root = lico_foundation::platform::paths::portable_data_dir()?;
+                let _owner = conversation_host_transport::try_acquire_host_owner_lock(&root)?
+                    .ok_or(error)?;
+                return local(&ConversationStore::open(&root)?, params);
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    Ok(serde_json::from_value(reply["result"].take())?)
 }
 
 fn next_flag_value(args: &[String], idx: &mut usize, flag: &str) -> Result<String> {
@@ -68,8 +97,7 @@ fn run_tail(args: &[String], json_output: bool) -> Result<()> {
         }
         i += 1;
     }
-    let store = open_store()?;
-    let result = room_tail(&store, &params)?;
+    let result = dispatch("room.tail", &params, false, room_tail)?;
     if json_output {
         print_json(&serde_json::to_value(&result)?);
     } else {
@@ -85,7 +113,7 @@ fn run_say(args: &[String], json_output: bool) -> Result<()> {
             .is_some_and(|a| matches!(a.as_str(), "-h" | "--help" | "help"))
     {
         println!(
-            "Usage: lico say [--room <id>] [<message>] [--owner <id> --deliverable <text> [--scope <path>...] [--parent <id>] [--block-on-collision]] [--artifact <text>] [--decision-question <q> --option <label[::rationale]>... [--task-id <id>] [--impact <scope>]] [--resolve-task <id> --choice <opt> [--note <text>]] [--json]"
+            "Usage: lico say [--room <id>] [<message>] [--agent <id>] [--cwd <dir>] [--model <id>] [--effort <level>] [--posture <workcard|speech|backstage>] [--await] [--no-summon] [--scope <path>...] [--owner <id> --deliverable <text> [--parent <id>] [--block-on-collision]] [--artifact <text>] [--decision-question <q> --option <label[::rationale]>... [--task-id <id>] [--impact <scope>]] [--resolve-task <id> --choice <opt> [--note <text>]] [--json]"
         );
         return Ok(());
     }
@@ -107,6 +135,15 @@ fn run_say(args: &[String], json_output: bool) -> Result<()> {
             "--author" => {
                 params.author_membership_id = Some(next_flag_value(args, &mut i, "--author")?)
             }
+            "--agent" => params.agent = Some(next_flag_value(args, &mut i, "--agent")?),
+            "--cwd" => params.cwd = Some(next_flag_value(args, &mut i, "--cwd")?),
+            "--model" => params.model = Some(next_flag_value(args, &mut i, "--model")?),
+            "--effort" => {
+                params.reasoning_effort = Some(next_flag_value(args, &mut i, "--effort")?)
+            }
+            "--posture" => params.posture = Some(next_flag_value(args, &mut i, "--posture")?),
+            "--await" => params.mode = Some("await".into()),
+            "--no-summon" => params.summon = Some(false),
             "--owner" => owner = Some(next_flag_value(args, &mut i, "--owner")?),
             "--scope" => scope.push(next_flag_value(args, &mut i, "--scope")?),
             "--deliverable" => deliverable = Some(next_flag_value(args, &mut i, "--deliverable")?),
@@ -141,15 +178,19 @@ fn run_say(args: &[String], json_output: bool) -> Result<()> {
     if !positional.is_empty() {
         params.message = Some(positional.join(" "));
     }
-    if owner.is_some() || deliverable.is_some() || !scope.is_empty() {
+    if owner.is_some() || deliverable.is_some() || parent_id.is_some() {
         params.handoff = Some(HandoffCard {
-            owner: owner.unwrap_or_else(|| "unassigned".to_owned()),
+            owner: owner
+                .or_else(|| params.agent.clone())
+                .unwrap_or_else(|| "unassigned".to_owned()),
             scope,
             deliverable: deliverable
                 .or_else(|| params.message.clone())
                 .unwrap_or_default(),
             parent_id,
         });
+    } else {
+        params.scope = scope;
     }
     if let Some(question) = decision_question {
         params.decision_request = Some(DecisionRequest {
@@ -160,8 +201,7 @@ fn run_say(args: &[String], json_output: bool) -> Result<()> {
         });
     }
 
-    let store = open_store()?;
-    let result = room_say(&store, &params)?;
+    let result = dispatch("room.say", &params, say_target(&params).is_some(), room_say)?;
     if json_output {
         print_json(&serde_json::to_value(&result)?);
     } else {
@@ -207,8 +247,7 @@ fn run_board(args: &[String], json_output: bool) -> Result<()> {
         i += 1;
     }
 
-    let store = open_store()?;
-    let result = room_board(&store, &params)?;
+    let result = dispatch("room.board", &params, false, room_board)?;
     if json_output {
         print_json(&serde_json::to_value(&result)?);
     } else {

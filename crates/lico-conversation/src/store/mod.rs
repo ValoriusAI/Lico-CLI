@@ -39,6 +39,7 @@ mod prism;
 mod prism_wakes;
 pub use prism::*;
 mod recovery;
+pub mod rotation;
 mod schema;
 mod specialists;
 mod telostate_bridge;
@@ -106,6 +107,7 @@ pub fn resolve_portable_root_from_db_path(db_path: &Path) -> Option<PathBuf> {
 #[derive(Clone)]
 pub struct ConversationStore {
     data_root: Option<PathBuf>,
+    structure_provider: Option<Arc<dyn lico_project::WorkspaceStructureProvider>>,
     pool: Arc<ConversationPool>,
     telostate: Arc<Mutex<telostate::store::Store>>,
     governance: Arc<OnceLock<Arc<crate::governance::GovernanceHub>>>,
@@ -599,10 +601,12 @@ impl ConversationStore {
         )?;
         lock.lock()?;
         preflight_database_path(&db_path)?;
-        let telostate_store = telostate::store::Store::open_root(&store_root)
+        let mut telostate_store = telostate::store::Store::open_root(&store_root)
             .map_err(|error| anyhow!("telostate_open_root_failed: {error}"))?;
+        telostate_bridge::register_schemas(&mut telostate_store)?;
         let store = Self {
             data_root: Some(portable_root.to_path_buf()),
+            structure_provider: None,
             pool: ConversationPool::new(db_path),
             telostate: Arc::new(Mutex::new(telostate_store)),
             governance: Arc::new(OnceLock::new()),
@@ -621,10 +625,12 @@ impl ConversationStore {
             path_security::ensure_private_dir(parent)?;
         }
         preflight_database_path(db_path)?;
-        let telostate_store = telostate::store::Store::open(db_path)
+        let mut telostate_store = telostate::store::Store::open(db_path)
             .map_err(|error| anyhow!("telostate_open_failed: {error}"))?;
+        telostate_bridge::register_schemas(&mut telostate_store)?;
         let store = Self {
             data_root: None,
+            structure_provider: None,
             pool: ConversationPool::new(db_path.to_path_buf()),
             telostate: Arc::new(Mutex::new(telostate_store)),
             governance: Arc::new(OnceLock::new()),
@@ -638,11 +644,13 @@ impl ConversationStore {
     pub fn open_in_memory() -> StoreResult<Self> {
         let dir = std::env::temp_dir().join(format!("lico-telostate-{}", Uuid::new_v4()));
         path_security::ensure_private_dir(&dir)?;
-        let telostate_store = telostate::store::Store::open_in_memory()
+        let mut telostate_store = telostate::store::Store::open_in_memory()
             .map_err(|error| anyhow!("telostate_open_in_memory_failed: {error}"))?;
         let path = dir.join(DATABASE_FILE);
+        telostate_bridge::register_schemas(&mut telostate_store)?;
         let store = Self {
             data_root: None,
+            structure_provider: None,
             pool: ConversationPool::new(path),
             telostate: Arc::new(Mutex::new(telostate_store)),
             governance: Arc::new(OnceLock::new()),
@@ -700,6 +708,21 @@ impl ConversationStore {
         let conversation = self.with_connection(ensure_default_local_group_inner)?;
         self.sync_telostate_conversation(&conversation);
         Ok(conversation)
+    }
+
+    /// A room operation must never re-run startup consolidation. Another
+    /// active room can gain Prism events while the default group is empty.
+    pub(crate) fn ensure_default_room(&self) -> StoreResult<()> {
+        let exists: bool = self.with_connection(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM conversations WHERE id=?1 AND is_group=1 AND archived=0)",
+                [DEFAULT_LOCAL_AGENT_GROUP_ID], |row| row.get(0),
+            )?)
+        })?;
+        if !exists {
+            self.ensure_default_local_group()?;
+        }
+        Ok(())
     }
 
     pub fn db_path(&self) -> &Path {

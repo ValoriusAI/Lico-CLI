@@ -13,11 +13,12 @@ use anyhow::{Result, anyhow, ensure};
 use fs2::FileExt;
 use lico_foundation::platform::file_security::{ensure_private_dir, harden_private_path};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::Read;
+use std::net::{IpAddr, ToSocketAddrs};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -34,10 +35,10 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 static HTTP_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static OAUTH_REFRESH_LOCK: Mutex<()> = Mutex::new(());
-static OAUTH_REFRESH_CACHE: OnceLock<Mutex<BTreeMap<(String, String), McpOAuthCredential>>> =
+static OAUTH_REFRESH_CACHE: OnceLock<Mutex<BTreeMap<[u8; 32], McpOAuthCredential>>> =
     OnceLock::new();
 
-fn refresh_cache() -> &'static Mutex<BTreeMap<(String, String), McpOAuthCredential>> {
+fn refresh_cache() -> &'static Mutex<BTreeMap<[u8; 32], McpOAuthCredential>> {
     OAUTH_REFRESH_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
@@ -73,6 +74,14 @@ pub struct McpOAuthCredential {
     pub token_endpoint: Option<String>,
     #[serde(default, alias = "client_id", skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
+    #[serde(
+        default,
+        alias = "client_secret",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -90,7 +99,7 @@ impl fmt::Debug for McpOAuthCredential {
             .field("access_token", &"<redacted>")
             .field("expires_at_unix_ms", &self.expires_at_unix_ms)
             .field("has_refresh_token", &self.refresh_token.is_some())
-            .field("token_endpoint", &self.token_endpoint)
+            .field("has_client_secret", &self.client_secret.is_some())
             .finish()
     }
 }
@@ -151,7 +160,7 @@ pub fn canonical_origin(raw_url: &str) -> Result<String> {
 #[derive(Clone, Eq, PartialEq)]
 pub enum McpHttpAuth {
     Bearer(String),
-    OAuth(McpOAuthCredential),
+    OAuth(Box<McpOAuthCredential>),
 }
 
 impl fmt::Debug for McpHttpAuth {
@@ -178,7 +187,7 @@ impl McpHttpAuth {
 
     pub fn oauth(credential: McpOAuthCredential) -> Result<Self> {
         credential.validate()?;
-        Ok(Self::OAuth(credential))
+        Ok(Self::OAuth(Box::new(credential)))
     }
 
     pub fn origin(&self) -> Option<&str> {
@@ -193,7 +202,7 @@ impl McpHttpAuth {
     }
 
     /// Parse secret bytes stored in shared `host.custody` (either a raw UTF-8
-    /// Bearer token such as `oat_...` / `mxak1...`, or a JSON `McpOAuthCredential`).
+    /// Bearer token or a JSON `McpOAuthCredential`).
     pub fn parse_custody_secret(secret_bytes: &[u8]) -> Result<Self> {
         let text = std::str::from_utf8(secret_bytes)
             .map_err(|_| anyhow!("mcp_http_auth_token_invalid"))?
@@ -264,7 +273,7 @@ pub fn exchange_with_auth(
     )
 }
 
-/// Direct Streamable HTTP POST exchange for registered remote MCP servers and CLI presets.
+/// Direct Streamable HTTP POST exchange for registered remote MCP servers .
 pub fn exchange_bytes_with_auth(
     destination: &str,
     body: &[u8],
@@ -302,6 +311,18 @@ pub fn exchange_bytes_with_auth_and_reloader(
         "mcp_message_too_large"
     );
 
+    if let Some(McpHttpAuth::OAuth(cred)) = auth {
+        cred.validate()?;
+        if let Some(origin) = auth.and_then(McpHttpAuth::origin) {
+            ensure!(
+                canonical_origin(origin)? == endpoint.origin().ascii_serialization(),
+                "mcp_http_auth_origin_mismatch"
+            );
+        }
+        if let Some(token) = &cred.token_endpoint {
+            validate_token_endpoint(&endpoint, &validate_endpoint(token)?)?;
+        }
+    }
     let mut active_auth = auth.cloned();
     let mut refreshed_once = false;
 
@@ -310,12 +331,13 @@ pub fn exchange_bytes_with_auth_and_reloader(
     {
         ensure!(cred.can_refresh(), "mcp_http_oauth_token_expired");
         let updated = refresh_oauth_single_flight(
+            &endpoint,
             cred,
             reload_current,
             on_refreshed.take(),
             refresh_lock_path,
         )?;
-        active_auth = Some(McpHttpAuth::OAuth(updated));
+        active_auth = Some(McpHttpAuth::OAuth(Box::new(updated)));
         refreshed_once = true;
     }
 
@@ -331,12 +353,13 @@ pub fn exchange_bytes_with_auth_and_reloader(
                 && cred.can_refresh()
             {
                 let updated = refresh_oauth_single_flight(
+                    &endpoint,
                     cred,
                     reload_current,
                     on_refreshed.take(),
                     refresh_lock_path,
                 )?;
-                let retry_auth = McpHttpAuth::OAuth(updated);
+                let retry_auth = McpHttpAuth::OAuth(Box::new(updated));
                 return match send_once(&agent, &endpoint, body, session_id, Some(&retry_auth)) {
                     Ok(resp) => Ok(resp),
                     Err(HttpAttemptError::Status(401)) => Err(anyhow!("mcp_http_unauthorized")),
@@ -372,13 +395,81 @@ enum HttpAttemptError {
     Other(anyhow::Error),
 }
 
+#[derive(Debug)]
+pub(super) struct SessionExpired;
+impl fmt::Display for SessionExpired {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("mcp_session_expired")
+    }
+}
+impl std::error::Error for SessionExpired {}
+
+fn public_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(a) => {
+            !(a.is_private()
+                || a.is_loopback()
+                || a.is_link_local()
+                || a.is_unspecified()
+                || a.is_multicast()
+                || a.is_broadcast()
+                || matches!(a.octets(), [0, ..] | [100, 64..=127, ..]))
+        }
+        IpAddr::V6(a) => {
+            !(a.is_loopback()
+                || a.is_unique_local()
+                || a.is_unicast_link_local()
+                || a.is_unspecified()
+                || a.is_multicast())
+        }
+    }
+}
+fn validate_token_endpoint(mcp: &Url, token: &Url) -> Result<bool> {
+    let local = match mcp.host() {
+        Some(Host::Domain("localhost")) => true,
+        Some(Host::Ipv4(a)) => a.is_loopback(),
+        Some(Host::Ipv6(a)) => a.is_loopback(),
+        _ => false,
+    };
+    if local {
+        return Ok(false);
+    }
+    ensure!(
+        token.scheme() == "https"
+            && match token.host() {
+                Some(Host::Domain(d)) => !d.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
+                Some(Host::Ipv4(a)) => public_ip(a.into()),
+                Some(Host::Ipv6(a)) => public_ip(a.into()),
+                None => false,
+            },
+        "mcp_http_oauth_endpoint_unsafe"
+    );
+    Ok(true)
+}
+fn token_agent(mcp: &Url, token: &Url) -> Result<ureq::Agent> {
+    if !validate_token_endpoint(mcp, token)? {
+        return Ok(build_no_redirect_agent());
+    }
+    // Check the addresses returned to the connector itself to prevent DNS rebinding.
+    Ok(http_builder()
+        .resolver(|addr: &str| {
+            let ips: Vec<_> = addr.to_socket_addrs()?.collect();
+            if ips.is_empty() || ips.iter().any(|a| !public_ip(a.ip())) {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(ips)
+        })
+        .build())
+}
 fn build_no_redirect_agent() -> ureq::Agent {
+    http_builder().build()
+}
+fn http_builder() -> ureq::AgentBuilder {
     ureq::AgentBuilder::new()
         .redirects(0)
         .timeout_connect(Duration::from_secs(3))
         .timeout_read(HTTP_TIMEOUT)
         .timeout_write(HTTP_TIMEOUT)
-        .build()
 }
 
 fn send_once(
@@ -404,6 +495,9 @@ fn send_once(
     }
     let response = match request.send_bytes(body) {
         Ok(response) => response,
+        Err(ureq::Error::Status(404, _)) if session_id.is_some() => {
+            return Err(HttpAttemptError::Other(SessionExpired.into()));
+        }
         Err(ureq::Error::Status(code, _)) => return Err(HttpAttemptError::Status(code)),
         Err(ureq::Error::Transport(_)) => {
             return Err(HttpAttemptError::Other(anyhow!(
@@ -421,14 +515,27 @@ fn send_once(
         .map(|value| value.to_ascii_lowercase());
     let resp_session_id = response.header("mcp-session-id").map(str::to_owned);
     validate_session_id(resp_session_id.as_deref()).map_err(HttpAttemptError::Other)?;
+    let mut reader = response.into_reader().take(
+        u64::try_from(DEFAULT_MAX_MESSAGE_BYTES)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1),
+    );
     let mut resp_body = Vec::new();
-    response
-        .into_reader()
-        .take((DEFAULT_MAX_MESSAGE_BYTES as u64).saturating_add(1))
-        .read_to_end(&mut resp_body)
-        .map_err(|_| HttpAttemptError::Other(anyhow!("mcp_http_response_read_failed")))?;
-    if resp_body.len() > DEFAULT_MAX_MESSAGE_BYTES {
-        return Err(HttpAttemptError::Other(anyhow!("mcp_message_too_large")));
+    let mut content_type = content_type;
+    if content_type.as_deref().is_some_and(|s| {
+        s.split(';')
+            .next()
+            .is_some_and(|t| t.trim() == "text/event-stream")
+    }) {
+        resp_body = read_sse(&mut reader, body).map_err(HttpAttemptError::Other)?;
+        content_type = Some("application/json".into());
+    } else {
+        reader
+            .read_to_end(&mut resp_body)
+            .map_err(|_| HttpAttemptError::Other(anyhow!("mcp_http_response_read_failed")))?;
+        if resp_body.len() > DEFAULT_MAX_MESSAGE_BYTES {
+            return Err(HttpAttemptError::Other(anyhow!("mcp_message_too_large")));
+        }
     }
     Ok(McpStreamableHttpResponse {
         status,
@@ -436,6 +543,41 @@ fn send_once(
         session_id: resp_session_id,
         body: resp_body,
     })
+}
+
+fn read_sse(reader: impl Read, body: &[u8]) -> Result<Vec<u8>> {
+    use std::io::{BufRead, BufReader};
+    let request: Value = serde_json::from_slice(body)?;
+    let Some(id) = request.get("id") else {
+        return Ok(Vec::new());
+    };
+    let mut reader = BufReader::new(reader);
+    let mut event = String::new();
+    let mut total = 0;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        total += n;
+        ensure!(total <= DEFAULT_MAX_MESSAGE_BYTES, "mcp_message_too_large");
+        ensure!(n > 0, "mcp_http_response_id_missing");
+        let field = line.trim_end_matches(['\r', '\n']);
+        if field.is_empty() {
+            if !event.trim().is_empty() {
+                let msg: Value = serde_json::from_str(&event)?;
+                if msg.get("id") == Some(id)
+                    && msg["jsonrpc"] == "2.0"
+                    && (msg.get("result").is_some() || msg.get("error").is_some())
+                {
+                    return Ok(event.into_bytes());
+                }
+            }
+            event.clear();
+        } else if let Some(data) = field.strip_prefix("data:") {
+            event.push_str(data.strip_prefix(' ').unwrap_or(data));
+            event.push('\n');
+        }
+    }
 }
 
 struct CrossProcessLockGuard(std::fs::File);
@@ -464,6 +606,7 @@ fn acquire_cross_process_refresh_lock(lock_path: &Path) -> Result<CrossProcessLo
 }
 
 fn refresh_oauth_single_flight(
+    mcp: &Url,
     cred: &McpOAuthCredential,
     reload_current: Option<OAuthReloadCurrentFn<'_>>,
     on_refreshed: Option<OAuthRefreshPersistFn<'_>>,
@@ -486,7 +629,7 @@ fn refresh_oauth_single_flight(
         && current.access_token != cred.access_token
         && !current.is_expired_at(now)
     {
-        return Ok(current);
+        return Ok(*current);
     }
 
     let refresh_token = cred
@@ -501,8 +644,13 @@ fn refresh_oauth_single_flight(
         .ok_or_else(|| anyhow!("mcp_http_oauth_token_expired"))?;
     let token_url = validate_endpoint(raw_endpoint)?;
 
-    // 2. Re-check in-process single-flight cache keyed by (token_endpoint, stale_access_token).
-    let cache_key = (token_url.as_str().to_owned(), cred.access_token.clone());
+    // Isolate clients, resources, origins and credential generations.
+    use sha2::{Digest, Sha256};
+    let cache_key: [u8; 32] = Sha256::digest(serde_json::to_vec(&(
+        mcp.origin().ascii_serialization(),
+        cred,
+    ))?)
+    .into();
     if let Some(cached) = refresh_cache()
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
@@ -514,29 +662,24 @@ fn refresh_oauth_single_flight(
         return Ok(cached);
     }
 
-    let mut payload = json!({
-        "grant_type": "refresh_token",
-        "refresh_token": refresh_token,
-    });
-    if let Some(ref client_id) = cred.client_id
-        && let Some(obj) = payload.as_object_mut()
-    {
-        obj.insert("client_id".to_owned(), json!(client_id));
+    let mut form = vec![
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token),
+    ];
+    for (key, val) in [
+        ("client_id", &cred.client_id),
+        ("client_secret", &cred.client_secret),
+        ("resource", &cred.resource),
+        ("scope", &cred.scope),
+    ] {
+        if let Some(val) = val {
+            form.push((key, val.as_str()));
+        }
     }
-    if let Some(ref scope) = cred.scope
-        && let Some(obj) = payload.as_object_mut()
-    {
-        obj.insert("scope".to_owned(), json!(scope));
-    }
-
-    let encoded =
-        serde_json::to_vec(&payload).map_err(|_| anyhow!("mcp_http_oauth_refresh_failed"))?;
-    let agent = build_no_redirect_agent();
-    let response = agent
+    let response = token_agent(mcp, &token_url)?
         .post(token_url.as_str())
         .set("accept", "application/json")
-        .set("content-type", "application/json")
-        .send_bytes(&encoded)
+        .send_form(&form)
         .map_err(|_| anyhow!("mcp_http_oauth_refresh_failed"))?;
 
     ensure!(response.status() == 200, "mcp_http_oauth_refresh_failed");
@@ -590,7 +733,13 @@ fn refresh_oauth_single_flight(
         refresh_token: new_refresh,
         token_endpoint: cred.token_endpoint.clone(),
         client_id: cred.client_id.clone(),
-        scope: cred.scope.clone(),
+        client_secret: cred.client_secret.clone(),
+        resource: cred.resource.clone(),
+        scope: parsed
+            .get("scope")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| cred.scope.clone()),
         origin: cred.origin.clone(),
     };
     updated.validate()?;
@@ -601,7 +750,7 @@ fn refresh_oauth_single_flight(
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
     if cache.len() >= MAX_REFRESH_CACHE_ENTRIES
-        && let Some(oldest_key) = cache.keys().next().cloned()
+        && let Some(oldest_key) = cache.keys().next().copied()
     {
         cache.remove(&oldest_key);
     }
@@ -815,6 +964,26 @@ mod tests {
     }
 
     #[test]
+    fn token_destination_and_sse_boundaries() {
+        let mcp = Url::parse("https://mcp.example.test").unwrap();
+        for url in [
+            "http://localhost",
+            "https://10.0.0.1",
+            "https://[::ffff:127.0.0.1]",
+            "https://[fe80::1]",
+            "https://169.254.169.254",
+        ] {
+            assert!(token_agent(&mcp, &Url::parse(url).unwrap()).is_err());
+        }
+        let data=b": ping\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":0}\n\ndata: {\"jsonrpc\":\"2.0\",\r\ndata: \"id\":1,\"result\":9}\r\n\r\ndata: invalid\n\n";
+        let frame = read_sse(&data[..], br#"{"id":1}"#).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame).unwrap()["result"],
+            9
+        );
+    }
+
+    #[test]
     fn single_flight_401_oauth_refresh_succeeds_once_and_403_never_loops() {
         let token_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let token_addr = token_listener.local_addr().unwrap();
@@ -824,7 +993,10 @@ mod tests {
             let (mut stream, _) = token_listener.accept().unwrap();
             refresh_calls_srv.fetch_add(1, Ordering::SeqCst);
             let req = read_test_http_request(&mut stream);
-            assert!(req.contains("\"refresh_token\":\"rt_valid_1\""));
+            assert!(req.contains("application/x-www-form-urlencoded"));
+            assert!(req.contains("refresh_token=rt_valid_1"));
+            assert!(req.contains("client_secret=s%26x"));
+            assert!(req.contains("resource=https%3A%2F%2Fexample.test"));
             let body =
                 r#"{"access_token":"oat_fresh_2","refresh_token":"rt_valid_2","expires_in":3600}"#;
             let reply = format!(
@@ -881,6 +1053,8 @@ mod tests {
             refresh_token: Some("rt_valid_1".to_owned()),
             token_endpoint: Some(format!("http://{token_addr}/oauth/token")),
             client_id: Some("lico-client".to_owned()),
+            client_secret: Some("s&x".into()),
+            resource: Some("https://example.test".into()),
             scope: None,
             origin: None,
         })
@@ -977,6 +1151,8 @@ mod tests {
             refresh_token: Some("rt_sf_1".to_owned()),
             token_endpoint: Some(format!("http://{token_addr}/oauth/token")),
             client_id: Some("lico-client".to_owned()),
+            client_secret: Some("s&x".into()),
+            resource: Some("https://example.test".into()),
             scope: None,
             origin: None,
         })
@@ -1040,6 +1216,8 @@ mod tests {
             refresh_token: Some("rt_sf_err".to_owned()),
             token_endpoint: Some(format!("http://{mcp_err_addr}/oauth/token")),
             client_id: None,
+            client_secret: Some("s&x".into()),
+            resource: Some("https://example.test".into()),
             scope: None,
             origin: None,
         })

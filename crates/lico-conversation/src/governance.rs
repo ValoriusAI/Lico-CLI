@@ -6,6 +6,11 @@
 //! `workcard` boundaries** — never intercepting an Agent's native internal
 //! parallel tool calls or arbitrary-depth subagent meshes.
 
+mod rules;
+pub use aor::{
+    AuxiliaryReviewOutcome, RuleGovernor, RuntimeAction, RuntimeDirective, TrajectorySignal,
+    TrajectorySignalKind,
+};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -131,6 +136,7 @@ impl SqliteAorStore {
              PRAGMA busy_timeout = 5000;",
         )
         .map_err(|e| anyhow!("aor_sqlite_pragma_failed: {e}"))?;
+        conn.execute_batch(rules::SCHEMA)?;
         conn.execute_batch(AOR_SCHEMA_SQL)
             .map_err(|e| anyhow!("aor_sqlite_schema_failed: {e}"))?;
         Ok(Self {
@@ -177,6 +183,10 @@ impl SqliteAorStore {
 }
 
 impl AorStore for SqliteAorStore {
+    fn rule_transaction(&self, op: aor::RuleOperation<'_>) -> aor::Result<()> {
+        self.transact(op)
+    }
+
     fn append_record(&self, r: &AorRecord) -> aor::Result<i64> {
         let channel = r
             .channel
@@ -737,6 +747,7 @@ pub struct GovernanceHub {
     aor_artifacts: Arc<dyn ArtifactSink>,
     aor_engine: AgentOpsBoundaryEngine,
     policy: Mutex<BoundaryLoopPolicy>,
+    rule_source: Mutex<Option<String>>,
     root_dir: Option<PathBuf>,
 }
 
@@ -752,6 +763,9 @@ impl GovernanceHub {
     /// Open or initialize the SQLite WAL governance stores under
     /// `<portable_root>/client-state/governance/` with `0700` directory permissions.
     pub fn open_for_portable_root(portable_root: &Path) -> Result<Arc<Self>> {
+        aor::fs::ensure_external_data_path(
+            &portable_root.join("client-state/governance/agentops.sqlite3"),
+        )?;
         let client_state = portable_root.join("client-state");
         ensure_private_dir(&client_state)?;
         let gov_dir = client_state.join("governance");
@@ -775,6 +789,7 @@ impl GovernanceHub {
             aor_artifacts,
             aor_engine,
             policy: Mutex::new(BoundaryLoopPolicy::default()),
+            rule_source: Mutex::new(None),
             root_dir: Some(gov_dir),
         }))
     }
@@ -794,6 +809,7 @@ impl GovernanceHub {
             aor_artifacts,
             aor_engine,
             policy: Mutex::new(BoundaryLoopPolicy::default()),
+            rule_source: Mutex::new(None),
             root_dir: None,
         }))
     }
@@ -1018,7 +1034,7 @@ impl GovernanceHub {
             > 0
         {
             let msg = format!(
-                "{} boundary refused for {}: idle-spin circuit active ({} consecutive no-progress turns)",
+                "{} boundary warning for {}: idle-spin circuit active ({} consecutive no-progress turns)",
                 boundary.as_str(),
                 target_id,
                 policy.idle_spin_limit
@@ -1040,7 +1056,7 @@ impl GovernanceHub {
                 trace_id: Some(trace.to_owned()),
             });
             return Ok(BoundaryEvaluation {
-                verdict: AorVerdict::Refuse,
+                verdict: AorVerdict::Warn,
                 findings: vec![finding],
             });
         }
@@ -1056,7 +1072,7 @@ impl GovernanceHub {
             > 0
         {
             let msg = format!(
-                "{} boundary refused for {}: retry-loop circuit breaker open",
+                "{} boundary warning for {}: retry-loop circuit breaker open",
                 boundary.as_str(),
                 target_id
             );
@@ -1077,7 +1093,7 @@ impl GovernanceHub {
                 trace_id: Some(trace.to_owned()),
             });
             return Ok(BoundaryEvaluation {
-                verdict: AorVerdict::Refuse,
+                verdict: AorVerdict::Warn,
                 findings: vec![finding],
             });
         }
@@ -1253,8 +1269,12 @@ impl GovernanceHub {
             .and_then(|f| f.artifact.clone());
         let sha256 = artifact
             .as_deref()
-            .and_then(|id| self.aor_artifacts.read(id).ok())
-            .map(|bytes| aor::sha256_hex(&bytes));
+            .map(|id| -> Result<String> {
+                let bytes = self.aor_artifacts.read(id)?;
+                let evidence: VerificationEvidence = serde_json::from_slice(&bytes)?;
+                Ok(evidence.digest()?)
+            })
+            .transpose()?;
         let passed = aor::verification_passed(result) && !eval.refused() && sha256.is_some();
 
         if let (Some(art), Some(digest)) = (&artifact, &sha256) {
@@ -1425,9 +1445,18 @@ impl GovernanceHub {
 
         let close_eval =
             self.evaluate_close(telos_id, effective_evidence.as_ref(), head_sha, Some(trace))?;
-        if close_eval.refused() {
+        // AOR 0.5 makes non-defense findings advisory. Only a positive
+        // evidence receipt can establish the verified-closed invariant.
+        if !close_eval
+            .findings
+            .iter()
+            .any(|f| f.code.as_deref() == Some(aor_close::codes::VERIFIED))
+        {
             let code = close_eval
-                .primary_rejection_code()
+                .findings
+                .iter()
+                .find(|f| f.gate == "close")
+                .and_then(|f| f.code.as_deref())
                 .unwrap_or(aor_close::codes::VERIFICATION_MISSING);
             let _ = self.aor_store.append_record(&AorRecord {
                 id: 0,
@@ -1593,6 +1622,9 @@ pub fn map_telostate_error(err: TelostateError) -> anyhow::Error {
         } => anyhow!("telostate_revision_conflict:{resource}:{expected}:{actual}"),
         TelostateError::InvalidStateTransition { resource, from, to } => {
             anyhow!("telostate_invalid_state_transition:{resource}:{from}:{to}")
+        }
+        TelostateError::SchemaValidation { .. } => {
+            anyhow::Error::new(err).context("telostate_schema_validation")
         }
         TelostateError::InvalidArgument(msg) => anyhow!("telostate_invalid_argument:{msg}"),
         TelostateError::Storage(e) => anyhow!("telostate_sqlite_error:{e}"),
@@ -1855,7 +1887,7 @@ mod tests {
             .unwrap();
         assert!(!reset.refused());
 
-        // Now 3 consecutive no-progress steps trip `loop.idle_spin_exceeded` and block admission.
+        // Now 3 consecutive no-progress steps trip `loop.idle_spin_exceeded` and warn at admission.
         for (idx, t) in [4_000u64, 5_000, 6_000].into_iter().enumerate() {
             let eval = hub
                 .observe_boundary_step(&BoundaryStepReport {
@@ -1870,7 +1902,8 @@ mod tests {
                     ts_ms: t,
                 })
                 .unwrap();
-            assert_eq!(eval.refused(), idx == 2);
+            assert!(!eval.refused());
+            assert_eq!(eval.primary_rejection_code().is_some(), idx == 2);
             if idx == 2 {
                 assert_eq!(
                     eval.primary_rejection_code(),
@@ -1888,7 +1921,7 @@ mod tests {
                 6_500,
             )
             .unwrap();
-        assert!(admit.refused());
+        assert_eq!(admit.verdict, AorVerdict::Warn);
         assert_eq!(
             admit.primary_rejection_code(),
             Some(codes::IDLE_SPIN_EXCEEDED)
@@ -1909,7 +1942,8 @@ mod tests {
                     ts_ms: t,
                 })
                 .unwrap();
-            assert_eq!(eval.refused(), idx == 2);
+            assert!(!eval.refused());
+            assert_eq!(eval.primary_rejection_code().is_some(), idx == 2);
             if idx == 2 {
                 assert_eq!(
                     eval.primary_rejection_code(),
@@ -1927,7 +1961,7 @@ mod tests {
                 12_500,
             )
             .unwrap();
-        assert!(retry_admit.refused());
+        assert_eq!(retry_admit.verdict, AorVerdict::Warn);
         assert_eq!(
             retry_admit.primary_rejection_code(),
             Some(codes::RETRY_CIRCUIT_OPEN)

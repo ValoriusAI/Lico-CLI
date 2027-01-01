@@ -416,7 +416,109 @@ fn make_concise_preview(text: &str, max_chars: usize) -> String {
     out
 }
 
+// Agreements reference source events in continuity_agreements. Handoffs and
+// run receipts share the message envelope, including compacted CAS parts.
+pub(super) fn register_schemas(custodian: &mut telostate::Store) -> StoreResult<()> {
+    use telostate::{
+        IndexFieldSpec,
+        IndexValueKind::{Int, Text},
+        SchemaSpec,
+        SchemaTarget::{DocumentNamespace, EntryKind},
+    };
+    let index = |name: &str, path: &str, value_kind| IndexFieldSpec {
+        field_name: name.into(),
+        path: path.into(),
+        value_kind,
+    };
+    let string = json!({"type":"string"});
+    let integer = json!({"type":"integer"});
+    let lico_schemas = [
+        SchemaSpec {
+            schema_id: "lico.blackboard".into(),
+            target: DocumentNamespace(DOC_BLACKBOARD.into()),
+            validation: serde_json::from_value(json!({
+                "type":"object","required":["conversationId","revision","content"],
+                "properties":{"conversationId":string,"revision":integer,"content":string,
+                    "updatedAtUnixMs":{"type":"integer","nullable":true},
+                    "updatedByMembershipId":{"type":"string","nullable":true},
+                    "sections":{"type":"array","items":{"type":"object","required":["key","revision","content"],
+                        "properties":{"key":string,"revision":integer,"content":{"type":"string","nullable":true}}}}}
+            }))?,
+            indexes: vec![
+                index("conversationId", "conversationId", Text),
+                index("revision", "revision", Int),
+                index("section", "sections[].key", Text),
+            ],
+        },
+        SchemaSpec {
+            schema_id: "lico.write_scopes".into(),
+            target: DocumentNamespace(DOC_WRITE_SCOPES.into()),
+            validation: serde_json::from_value(json!({"type":"array","items":{
+                "type":"object","required":["taskId","owner","scope","deliverable","claimedAtMs"],
+                "properties":{"taskId":string,"owner":string,"scope":{"type":"array","items":string},
+                    "deliverable":string,"parentId":{"type":"string","nullable":true},"claimedAtMs":integer}
+            }}))?,
+            indexes: vec![
+                index("taskId", "[].taskId", Text),
+                index("owner", "[].owner", Text),
+                index("scope", "[].scope", Text),
+            ],
+        },
+        SchemaSpec {
+            schema_id: "lico.runtime_bindings".into(),
+            target: DocumentNamespace(DOC_RUNTIME_BINDINGS.into()),
+            validation: serde_json::from_value(json!({"type":"array","items":{
+                "type":"object","required":["id","membershipId","lane","availability"],
+                "properties":{"id":string,"membershipId":string,"lane":string,"availability":string,
+                    "runtimeSessionId":{"type":"string","nullable":true},"workingDirectory":{"type":"string","nullable":true}}
+            }}))?,
+            indexes: vec![
+                index("membershipId", "[].membershipId", Text),
+                index("lane", "[].lane", Text),
+            ],
+        },
+        SchemaSpec {
+            schema_id: "lico.message".into(),
+            target: EntryKind(enum_wire(EventKind::Message)?),
+            validation: serde_json::from_value(
+                json!({"type":"object","required":["sequence","parts"],
+                    "properties":{"sequence":integer,
+                        "runId":string,"opId":string,"taskId":string,
+                        "handoff":{"type":"object","required":["owner","deliverable"],
+                            "properties":{"owner":string,"deliverable":string,"scope":{"type":"array","items":string},
+                                "parentId":{"type":"string","nullable":true}}},
+                        "parts":{"type":"array","items":{
+                        "type":"object","required":["id","ordinal","kind"],
+                        "properties":{"id":string,"ordinal":integer,"kind":string,"content":string,
+                            "preview":string,"blobHandle":string,"sizeBytes":integer}
+                    }}}
+                }),
+            )?,
+            indexes: vec![
+                index("sequence", "sequence", Int),
+                index("partKind", "parts[].kind", Text),
+                index("partId", "parts[].id", Text),
+                index("owner", "handoff.owner", Text),
+                index("taskId", "taskId", Text),
+                index("runId", "runId", Text),
+                index("opId", "opId", Text),
+                index("blobHandle", "parts[].blobHandle", Text),
+            ],
+        },
+    ];
+    custodian.register_schemas(&lico_schemas)?;
+    Ok(())
+}
+
 impl ConversationStore {
+    pub fn telostate_blobs_dir(&self) -> Option<PathBuf> {
+        self.telostate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .blobs_dir()
+            .map(Path::to_path_buf)
+    }
+
     /// Run a closure with exclusive access to the unified `Telostate` store
     /// (`<portable_root>/stores/telostate/telostate.sqlite3` + `entries/` + `blobs/`).
     ///
@@ -548,8 +650,8 @@ impl ConversationStore {
         {
             return;
         }
-        let kind_str = enum_wire(event.kind).unwrap_or_else(|_| "message".to_owned());
-        let _ = self.with_telostate(|ts| {
+        if let Err(error) = self.with_telostate(|ts| {
+            let kind_str = enum_wire(event.kind)?;
             let mut blobs = Vec::new();
             let mut compact_parts = Vec::with_capacity(event.parts.len());
             let mut search_chunks = Vec::new();
@@ -586,10 +688,40 @@ impl ConversationStore {
                 }));
             }
             let search_text = search_chunks.join("\n");
-            let payload = json!({
+            let mut payload = json!({
                 "sequence": event.sequence,
                 "parts": compact_parts,
             });
+
+            // Only project host metadata. Immutable source parts remain the
+            // authority for continuity agreement references and blob previews.
+            for part in event
+                .parts
+                .iter()
+                .filter(|part| part.kind == EventPartKind::Metadata)
+            {
+                let Ok(meta) = serde_json::from_str::<Value>(&part.content) else {
+                    continue;
+                };
+                match meta["kind"].as_str() {
+                    Some("handoff") => {
+                        if let Some(id) = meta["taskId"].as_str() {
+                            payload["taskId"] = json!(id);
+                        }
+                        if let Some(card) = meta.get("handoff") {
+                            payload["handoff"] = card.clone();
+                        }
+                    }
+                    Some("dynamic-room.specialist-turn") => {
+                        for key in ["runId", "opId"] {
+                            if let Some(value) = meta[key].as_str() {
+                                payload[key] = json!(value);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
 
             let submission_id = if let Some(key) = idempotency_key {
                 ts.enqueue_submission(EnqueueSubmissionRequest {
@@ -607,36 +739,39 @@ impl ConversationStore {
                 None
             };
 
-            let existing = ts.get_entry(&event.id).ok();
-            if existing.is_some() {
-                let _ = ts.update_entry(UpdateEntryRequest {
-                    dialogue_id: event.conversation_id.clone(),
-                    entry_id: event.id.clone(),
-                    finalized: Some(event.finalized),
-                    search_text: Some(search_text),
-                    payload: Some(payload),
-                    blobs: Some(blobs),
-                    workspace_commit: None,
-                    updated_at_ms: Some(now_ms()),
-                });
-            } else {
-                let _ = ts.append_entry(AppendEntryRequest {
-                    dialogue_id: event.conversation_id.clone(),
-                    entry_id: Some(event.id.clone()),
-                    parent_id: None,
-                    use_active_leaf_as_parent: Some(true),
-                    advance_active_leaf: Some(true),
-                    kind: kind_str,
-                    actor_id: event.author_membership_id.clone(),
-                    causation_id: event.causation_id.clone(),
-                    correlation_id: event.correlation_id.clone(),
-                    workspace_commit: None,
-                    finalized: event.finalized,
-                    created_at_ms: Some(event.created_at_unix_ms),
-                    search_text,
-                    payload,
-                    blobs,
-                });
+            match ts.get_entry(&event.id) {
+                Ok(_) => {
+                    ts.update_entry(UpdateEntryRequest {
+                        dialogue_id: event.conversation_id.clone(),
+                        entry_id: event.id.clone(),
+                        finalized: Some(event.finalized),
+                        search_text: Some(search_text),
+                        payload: Some(payload),
+                        blobs: Some(blobs),
+                        workspace_commit: None,
+                        updated_at_ms: Some(now_ms()),
+                    })?;
+                }
+                Err(telostate::TelostateError::NotFound(_)) => {
+                    ts.append_entry(AppendEntryRequest {
+                        dialogue_id: event.conversation_id.clone(),
+                        entry_id: Some(event.id.clone()),
+                        parent_id: None,
+                        use_active_leaf_as_parent: Some(true),
+                        advance_active_leaf: Some(true),
+                        kind: kind_str,
+                        actor_id: event.author_membership_id.clone(),
+                        causation_id: event.causation_id.clone(),
+                        correlation_id: event.correlation_id.clone(),
+                        workspace_commit: None,
+                        finalized: event.finalized,
+                        created_at_ms: Some(event.created_at_unix_ms),
+                        search_text,
+                        payload,
+                        blobs,
+                    })?;
+                }
+                Err(e) => return Err(e.into()),
             }
 
             if let Some(sub_id) = submission_id {
@@ -656,7 +791,9 @@ impl ConversationStore {
                 }
             }
             Ok(())
-        });
+        }) {
+            log::warn!("Telostate event projection failed: {error}");
+        }
     }
 
     pub(super) fn sync_telostate_finalize_event(&self, event_id: &str) {
@@ -879,8 +1016,18 @@ impl ConversationStore {
                 Err(telostate::TelostateError::NotFound(_)) => return Ok(Vec::new()),
                 Err(e) => return Err(anyhow!("telostate_get_write_scopes_failed: {e}")),
             };
-            Ok(serde_json::from_value(doc.snapshot).unwrap_or_default())
+            Ok(serde_json::from_value(doc.snapshot)?)
         })
+    }
+
+    // Claims and releases both replace the scope document. Serialize the whole
+    // read/modify/write across resident and one-shot callers to avoid lost paths.
+    fn lock_write_scopes(&self) -> StoreResult<std::fs::File> {
+        let lock = lico_foundation::platform::file_security::open_private_lock_file(
+            &self.db_path().with_extension("scopes.lock"),
+        )?;
+        lock.lock()?;
+        Ok(lock)
     }
 
     /// Law 3: Detect path overlaps against active write-scope claims in the same room.
@@ -928,6 +1075,7 @@ impl ConversationStore {
             .iter()
             .map(|s| normalize_scope_for_workspace(s, room_cwd.as_deref()))
             .collect();
+        let _lock = self.lock_write_scopes()?;
         let collisions =
             self.check_write_scope_collisions(conversation_id, &claim.task_id, &claim.scope)?;
         if block_on_collision && !collisions.is_empty() {
@@ -960,6 +1108,7 @@ impl ConversationStore {
 
     /// Law 3: Release a completed or cancelled task's write-scope claim.
     pub fn release_write_scope(&self, conversation_id: &str, task_id: &str) -> StoreResult<bool> {
+        let _lock = self.lock_write_scopes()?;
         let mut claims = self.list_write_scopes(conversation_id)?;
         let before = claims.len();
         claims.retain(|existing| existing.task_id != task_id);
@@ -1473,5 +1622,66 @@ mod cross_os_scope_tests {
         )
         .unwrap();
         assert_eq!(resolved_posix, local_repo);
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+
+    #[test]
+    fn projections_survive_reopen_and_reject_malformed_registered_documents() -> StoreResult<()> {
+        let root = tempfile::tempdir()?;
+        let store = ConversationStore::open(root.path())?;
+        store.claim_write_scope(
+            "room",
+            WriteScopeClaim {
+                task_id: "task".into(),
+                owner: "agent".into(),
+                scope: vec!["src".into()],
+                deliverable: String::new(),
+                parent_id: None,
+                claimed_at_ms: 12,
+            },
+            false,
+        )?;
+        drop(store);
+        let store = ConversationStore::open(root.path())?;
+        store.with_telostate(|ts| {
+            let document = |kind: &str, snapshot: Value| PutDocumentRequest {
+                dialogue_id: "room".into(),
+                doc_id: kind.into(),
+                doc_kind: kind.into(),
+                snapshot,
+                delta: None,
+                expected_revision: None,
+                updated_at_ms: None,
+            };
+            for (kind, value) in [
+                (DOC_WRITE_SCOPES, json!([{"owner":5}])),
+                (
+                    DOC_BLACKBOARD,
+                    json!({"conversationId":"room","content":"bad","revision":"text"}),
+                ),
+            ] {
+                assert!(matches!(
+                    ts.put_document(document(kind, value)),
+                    Err(telostate::TelostateError::SchemaValidation { .. })
+                ));
+            }
+            ts.put_document(document("opaque", json!({"any":true})))?;
+            let claims = ts.query_by_schema_field(telostate::QueryBySchemaFieldRequest {
+                schema_id: "lico.write_scopes".into(),
+                field_name: "owner".into(),
+                value: "agent".into(),
+                dialogue_id: Some("room".into()),
+                limit: None,
+                offset: None,
+                include_payload: true,
+            })?;
+            assert_eq!(claims.len(), 1);
+            assert_eq!(claims[0].target_id, DOC_WRITE_SCOPES);
+            Ok(())
+        })
     }
 }

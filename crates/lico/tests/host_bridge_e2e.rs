@@ -138,7 +138,7 @@ fn build_licopkg_bytes(package_id: &str, permissions: Vec<Value>, script_body: &
             "entry": "bin/workflow-plugin",
             "runtimeRef": "user:python3"
         },
-        "activation": "on-demand",
+        "activation": if permissions.iter().any(|p|p["capability"]=="licoup.host/carrier.background"){"startup"}else{"on-demand"},
         "requires": [],
         "optionalRequires": [],
         "permissions": permissions,
@@ -217,6 +217,9 @@ assert "CODEX_CLI_PATH" not in os.environ
 assert "LICOUP_HOME" not in os.environ
 WORKSPACE = "{ws}"
 next_cb_id = 1
+# A resident callback may publish its notice before the acknowledgement
+# reaches stdin. Preserve concurrent host requests for the main loop.
+pending_requests = []
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -232,6 +235,9 @@ def call_host(method, params):
         if not raw:
             raise RuntimeError("EOF waiting for host reply")
         msg = json.loads(raw)
+        if "method" in msg:
+            pending_requests.append(msg)
+            continue
         if msg.get("id") == cb_id:
             if "error" in msg:
                 return {{"error": msg["error"]}}
@@ -287,11 +293,16 @@ def make_page(generation, badge_count, summary_status, detail_text):
         ]
     }}
 
-for raw in sys.stdin:
-    line = raw.strip()
-    if not line:
-        continue
-    req = json.loads(line)
+while True:
+    if pending_requests:
+        req = pending_requests.pop(0)
+    else:
+        raw = sys.stdin.readline()
+        if not raw:
+            break
+        if not raw.strip():
+            continue
+        req = json.loads(raw)
     req_id = req.get("id")
     method = req.get("method")
     params = req.get("params") or {{}}
@@ -411,6 +422,10 @@ fn generic_c14_licopkg_end_to_end_round_trip() {
     fs::write(
         &codex_bin,
         r#"#!/bin/sh
+test -d "$ORDITELA_DEFENSE_SHIM_DIR" || exit 41
+test "$(command -v rm)" = "$ORDITELA_DEFENSE_SHIM_DIR/rm" || exit 42
+test "$LICO_COMMAND_DEFENSE_POLICY" = '{}' || exit 43
+printf '%s' "$PPID" > agent-parent
 while IFS= read -r line; do
   case "$line" in
     *"\"method\":\"initialize\""*)
@@ -449,6 +464,11 @@ done
 
 fn run_round_trip() {
     let env = TempWorkspace::new("roundtrip");
+    fs::write(
+        env.data_home.join("config.json"),
+        r#"{"commandDefensePolicy":{"requireTrashForDeletes":false}}"#,
+    )
+    .unwrap();
     let data_root_str = env.data_home.display().to_string();
     let (expected_head, expected_tree) = init_git_repo(&env.workspace);
 
@@ -572,23 +592,43 @@ fn run_round_trip() {
 
     // 4c. `extension-host ui-action` triggers `host.agent.execute`, `host.collaboration.upsert`,
     //     `host.notify.post`, and `host.ui.publish`!
-    let action = run_cli_json(&[
-        "extension-host",
-        "ui-action",
-        &data_root_str,
-        package_id,
-        "--action",
-        "run-step",
-        "--target-id",
-        "step-1",
-        "--payload",
-        r#"{"values":{"autoRun":true}}"#,
-    ]);
+    let host = Command::new(env!("CARGO_BIN_EXE_lico"))
+        .arg("--data-home")
+        .arg(&env.data_home)
+        .args([
+            "extension-host",
+            "ui-action",
+            &data_root_str,
+            package_id,
+            "--action",
+            "run-step",
+            "--target-id",
+            "step-1",
+            "--payload",
+            r#"{"values":{"autoRun":true}}"#,
+            "--json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let host_pid = host.id();
+    let result = host.wait_with_output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let action: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(action["isError"], false, "ui-action failed: {action}");
     assert_eq!(action["status"], "ready");
     assert_eq!(action["page"]["generation"], 2);
     assert_eq!(action["page"]["badgeCount"], 5);
     assert_eq!(action["actionResult"]["agent"]["exitCode"], 0);
+    assert_eq!(
+        fs::read_to_string(env.workspace.join("agent-parent")).unwrap(),
+        host_pid.to_string()
+    );
     assert_eq!(action["actionResult"]["agent"]["headSha"], expected_head);
     assert_eq!(action["actionResult"]["agent"]["treeSha"], expected_tree);
     assert_eq!(
@@ -606,6 +646,15 @@ fn run_round_trip() {
     assert!(env.data_home.join("extension-ui/notices.jsonl").is_file());
     let notices = fs::read_to_string(env.data_home.join("extension-ui/notices.jsonl")).unwrap();
     assert!(notices.contains("Workflow Step Completed"));
+    let recent = run_cli_json(&["extension-host", "ui-notices", &data_root_str, package_id]);
+    assert_eq!(recent["notices"][0]["title"], "Workflow Step Completed");
+    let other = run_cli_json(&[
+        "extension-host",
+        "ui-notices",
+        &data_root_str,
+        "another.plugin",
+    ]);
+    assert_eq!(other["notices"], json!([]));
     drop(gov);
 
     // 5. Query `extension-host collaboration-runs`, load historical revision, and decide gate!
@@ -755,4 +804,64 @@ fn non_local_import_requires_approval_and_undeclared_capabilities_are_refused() 
         undeclared["actionResult"]["error"]["data"]["reasonCode"],
         "plugin_capability_undeclared"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn resident_callback_arrives_without_a_foreground_call() {
+    use lico_extensions_host::extension_host::{HostBridgeSupervisor, PermissionDecisionKind};
+    let env = TempWorkspace::new("resident");
+    let plugin = "io.example.resident";
+    let script = workflow_plugin_script(plugin, &env.workspace).replace(
+        "    elif method == \"ui.describe\":",
+        r#"        import time
+        time.sleep(0.1)
+        call_host("host.notify.post", {"title":"Background work","body":"Ready"})
+    elif method == "ui.describe":"#,
+    );
+    let caps = [
+        "licoup.host/carrier.background",
+        "licoup.host/notify.post",
+        "licoup.host/ui.publish",
+    ];
+    let bytes = build_licopkg_bytes(
+        plugin,
+        caps.iter()
+            .map(|cap| json!({"capability":cap,"scope":"self"}))
+            .collect(),
+        &script,
+    );
+    let path = env.root.join("resident.licopkg");
+    fs::write(&path, bytes).unwrap();
+    let home = env.data_home.to_str().unwrap();
+    let result = run_cli_json(&[
+        "package",
+        "import",
+        home,
+        "--archive",
+        path.to_str().unwrap(),
+    ]);
+    assert_eq!(result["isError"], false, "{result}");
+    let host = HostBridgeSupervisor::open(&env.data_home, None).unwrap();
+    for cap in caps {
+        host.decide_permission(plugin, cap, PermissionDecisionKind::AllowAlways)
+            .unwrap();
+    }
+    host.update_peer_state(plugin, None, Some(true), None, None, None)
+        .unwrap();
+    let snapshot = host.reconcile_resident_plugins().unwrap();
+    assert_eq!(snapshot.plugins.len(), 1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while host.notices(plugin).unwrap().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background callback stalled"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let opened = run_cli_json(&["extension-host", "ui-open", home, plugin]);
+    assert_eq!(opened["status"], "ready", "{opened}");
+    let current = host.reconcile_resident_plugins().unwrap();
+    assert_eq!(current.plugins[0].pid, snapshot.plugins[0].pid);
+    host.shutdown_resident_plugins();
 }

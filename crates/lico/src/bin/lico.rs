@@ -40,6 +40,19 @@ fn install_test_environment_ports() {
 }
 
 fn main() -> Result<()> {
+    let result = run_cli();
+    lico::platform::vendor_runtime::codex::close_standby();
+    lico::platform::vendor_runtime::claude_code::close_idle();
+    lico_agent_drivers::acp_session_transport::close_idle();
+    result
+}
+
+fn run_cli() -> Result<()> {
+    if let Some(status) = lico_agent_runtime::orditela::extension_defense::entry(
+        &env::args().skip(1).collect::<Vec<_>>(),
+    ) {
+        std::process::exit(status);
+    }
     lico::runtime_mcp_composition::register_lazy_initializers();
     env_logger::Builder::from_default_env()
         .target(env_logger::Target::Stderr)

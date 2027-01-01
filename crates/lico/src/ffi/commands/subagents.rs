@@ -130,9 +130,21 @@ struct LocalMcpApplication {
 
 impl LocalMcpApplication {
     fn from_catalog_value(catalog: &Value) -> Result<Self> {
-        Ok(Self {
-            catalog: tool_catalog::admitted_catalog(catalog)?,
-        })
+        // Local room posts must not expand the public gateway's tool surface.
+        let mut tools = tool_catalog::admitted_catalog(catalog)?;
+        {
+            let verb = RoomVerbKind::Say;
+            let local = catalog["tools"]
+                .as_array()
+                .and_then(|entries| {
+                    entries
+                        .iter()
+                        .find(|entry| entry["name"] == verb.tool_name())
+                })
+                .ok_or_else(|| anyhow!("mcp_cli_catalog_invalid"))?;
+            tools.push(local.clone());
+        }
+        Ok(Self { catalog: tools })
     }
 }
 
@@ -145,6 +157,8 @@ impl McpApplication for LocalMcpApplication {
 
     fn validate_tool_arguments(&self, name: &str, arguments: &Map<String, Value>) -> bool {
         self.catalog.iter().any(|tool| tool["name"] == name)
+            && lico_application::room::RoomCapability::by_name(name)
+                .is_none_or(|descriptor| descriptor.accepts_mcp(arguments))
             && validate_tool_arguments(name, arguments)
     }
 
@@ -357,6 +371,10 @@ impl Invocation {
                     filters: self.arguments.get("filters").cloned(),
                 })
             }
+            "lico_peer_recall" => ApplicationCommand::Subagent(SubagentCommand::RoomVerb {
+                verb: RoomVerbKind::PeerRecall,
+                arguments: self.arguments.clone(),
+            }),
             "lico_tail" => ApplicationCommand::Subagent(SubagentCommand::RoomVerb {
                 verb: RoomVerbKind::Tail,
                 arguments: self.arguments.clone(),
@@ -652,20 +670,21 @@ mod tests {
     }
 
     #[test]
-    fn mcp_inspect_does_not_admit_the_local_verification_alias() {
-        for args in [
-            json!({"sandboxId":"box:one","verifyArgs":["check"]}),
-            json!({"sandboxId":"box:one","verifyCommand":"check"}),
+    fn scheduling_fields_are_validated_on_summon() {
+        for (spec, valid) in [
+            (json!(["cargo", "check"]), true),
+            (json!([]), false),
+            (json!(true), true),
+            (json!(1), false),
         ] {
-            assert!(
-                decode("lico_prism_sandbox_inspect", args.clone())
-                    .command()
-                    .is_none()
-            );
-            assert!(
-                decode("lico_prism_sandbox_verify", args)
-                    .command()
-                    .is_some()
+            assert_eq!(
+                decode(
+                    "lico_prism_summon",
+                    json!({"agent":"codex","prompt":"check","verify":spec})
+                )
+                .command()
+                .is_some(),
+                valid
             );
         }
     }
@@ -884,11 +903,9 @@ mod tests {
     /// them.
     fn arguments_for(name: &str) -> Value {
         match name {
+            "lico_prism_summon" => return json!({"agent":"codex", "prompt":"review"}),
             "lico_prism_run_approve" => {
                 return json!({"conversationId":"fixture","runId":"fixture","approvalId":"fixture","decision":"deny","reason":"fixture"});
-            }
-            "lico_prism_sandbox_verify" => {
-                return json!({"sandboxId":"fixture","verifyArgs":["check"]});
             }
             "lico_prism_blackboard_patch" => {
                 return json!({"conversationId":"fixture","key":"fixture","content":"note"});
@@ -909,6 +926,7 @@ mod tests {
             );
         }
         match name {
+            "lico_peer_recall" => json!({"sourceConversationId":"conversation:fixture"}),
             "lico_subagent_probe" => json!({"agentId": "codex"}),
             "lico_subagent_delegate" | "lico_subagent_continue" => {
                 json!({"prompt": "work", "membershipId": "membership:worker"})
@@ -972,7 +990,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_stdio_serves_initialize_tools_list_and_scoped_tool_call() {
+    fn factory_stdio_serves_initialize_tools_list_and_scoped_tool_call() {
         let requests = [
             json!({
                 "jsonrpc": "2.0",
@@ -998,8 +1016,8 @@ mod tests {
                 "id": 3,
                 "method": "tools/call",
                 "params": {
-                    "name": "lico_subagent_delegate",
-                    "arguments": {"prompt": "work", "membershipId": "membership:worker"}
+                    "name": "lico_prism_run_cancel",
+                    "arguments": {"conversationId":"room:1","runId":"run:1"}
                 }
             }),
         ]
@@ -1010,7 +1028,7 @@ mod tests {
             + "\n";
 
         let output = serve_mcp_stdio(
-            Some("codex"),
+            Some("factory"),
             None,
             CallerScopeEnv::default(),
             std::io::Cursor::new(requests.into_bytes()),
@@ -1033,7 +1051,10 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().expect("tool name"))
             .collect::<Vec<_>>();
-        assert_eq!(names, tool_catalog::REMOTE_TOOL_NAMES);
+        assert_eq!(
+            names.strip_suffix(&["lico_say"]),
+            Some(tool_catalog::REMOTE_TOOL_NAMES)
+        );
 
         // Caller lacks a bound conversation, so the domain facade refuses
         // cleanly inside the MCP result envelope without spawning anything.

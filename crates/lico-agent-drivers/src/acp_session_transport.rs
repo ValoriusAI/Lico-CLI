@@ -22,7 +22,7 @@ mod supervision;
 pub use approval_store::resolve_interaction_approval;
 pub use approval_store::{park_and_inbox, register_park_and_inbox};
 pub use capabilities::{AcpSessionDriverSpec, CapabilityProbe, EffectiveSettings, RunResult};
-pub use continuity::{ControlDisposition, cancel, cleanup_session};
+pub use continuity::{ControlDisposition, cancel, cleanup_session, close_idle};
 pub use errors::ProtocolFailure;
 pub use events::{TransportEvent, read_protocol_messages, request_id_matches};
 pub use execution::execute;

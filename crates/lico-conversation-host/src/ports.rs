@@ -364,6 +364,12 @@ pub trait VendorWorkContextPort: Send + Sync {
 }
 
 pub trait VendorLaneControlPort: Send + Sync {
+    fn standby(
+        &self,
+        adapter: lico_agent_drivers::runtime_adapters::RuntimeAdapter,
+        params: &Value,
+        enabled: bool,
+    ) -> Result<()>;
     /// 0=accepted, 1=no_active_turn, 2=session_unavailable, 3=transport_unavailable
     fn cancel_turn(&self, adapter_id: &str, session_id: &str) -> u8;
     /// 0=accepted, 1=session_unavailable, 2=unavailable, 3=not_persisted

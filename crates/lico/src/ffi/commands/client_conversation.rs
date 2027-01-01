@@ -20,18 +20,29 @@ pub(super) fn handle_conversation_execute(mut command: AdmittedCommand) -> Resul
         Some(_) => return Err(anyhow!("conversation_request_invalid")),
         None => return Err(anyhow!("conversation_request_required")),
     };
-    let room = input["action"]
-        .as_str()
-        .is_some_and(|action| action.starts_with("conversation.room."));
+    let room = input["action"].as_str().is_some_and(|action| {
+        matches!(
+            action,
+            "conversation.workspace.undo" | "conversation.governance.override"
+        ) || action.starts_with("conversation.room.")
+    });
     if require_running_host || ensure_host || requires_existing_host(&input) {
         let result = crate::platform::conversation_host_client::execute_existing(
             "client.conversation.execute",
             &input,
         );
-        if room && !require_running_host {
-            return Ok(CliExecution::Json(result.unwrap_or_else(room_error)));
-        }
-        return Ok(CliExecution::Json(result?));
+        return match result {
+            // Requiring a host changes connection admission, not the room verdict.
+            Err(error)
+                if require_running_host
+                    && error
+                        .is::<crate::platform::conversation_host_client::HostConnectFailed>() =>
+            {
+                Err(error)
+            }
+            Err(error) if room => Ok(CliExecution::Json(room_error(error))),
+            other => other.map(CliExecution::Json),
+        };
     }
     // Dispatch-type work needs the persistent host runtime. A one-shot
     // process would open a turn no observer can attach, so it fails closed
@@ -64,13 +75,14 @@ pub(super) fn requires_existing_host(input: &Value) -> bool {
     action == Some("conversation.room.mcp")
         || (action == Some("conversation.room.summon")
             && (input.get("mode").and_then(Value::as_str) == Some("async")
-                || input.get("verifyProfile").is_some()))
+                || ["verify", "review", "dependsOn", "groupId"]
+                    .iter()
+                    .any(|key| input.get(key).is_some())))
 }
 
 fn room_error(err: anyhow::Error) -> Value {
     let reason = match err.to_string().split(':').next().unwrap_or_default() {
         "invalid_request" => "invalid_request",
-        "git_command_failed" | "git_apply_failed" | "git_execution_failed" => "sandbox_git_failed",
         code => {
             lico_application::room::error_code(code).unwrap_or("conversation_state_unavailable")
         }
@@ -135,7 +147,10 @@ mod tests {
         for governed in [
             json!({"action":"conversation.room.mcp"}),
             json!({"action":"conversation.room.summon","mode":"async"}),
-            json!({"action":"conversation.room.summon","verifyProfile":"check"}),
+            json!({"action":"conversation.room.summon","verify":"check"}),
+            json!({"action":"conversation.room.summon","review":false}),
+            json!({"action":"conversation.room.summon","dependsOn":[]}),
+            json!({"action":"conversation.room.summon","groupId":"wave"}),
         ] {
             assert!(requires_existing_host(&governed), "{governed}");
         }

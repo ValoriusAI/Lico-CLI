@@ -104,6 +104,49 @@ Shortened method names in a row reuse the full prefix of its first name.
 The adapter, conversation and strategy action documents remain owned by their
 respective application ports. Do not pass a client-selected data root per call.
 
+### Session continuity
+
+Use `client.conversation.execute` with
+`{"action":"conversation.continuity.receipt","conversationId":"…"}` or send
+that object to `lico conversation execute --stdin-json true --json`.
+The read-only result contains the most recent settlement for each membership.
+It reports the rotation reason, thresholds, context tokens, state-card revision,
+brief and delta byte counts, pre-compaction status and cumulative modified file
+count. It excludes prompts, paths and native identifiers.
+
+New sessions receive a frozen operator profile, same-directory or same-repository agreements, active blackboard decisions and
+up to five recent sessions. The optional settings field `operatorProfile` is
+plain text. Claude Code and Codex use native instruction channels. Other
+adapters receive a first-turn `<lico-state-card>` block. Subsequent changes use at most 120
+UTF-8 bytes at the end of the request. Both MCP transports expose one read-only
+`lico_peer_recall` tool. Supply `sourceConversationId` for `Current` agreements
+and blackboard decisions, add `eventId` for finalized public text, or use
+a case-sensitive `query` with an optional `limit` (1–50). With `runId`, use
+`query` to search a scrubbed run, or `startIndex` and `endIndex` to slice
+up to 200 records. A cursor continues the current search or slice.
+It requires an active caller and
+the same human owner. A blind binding on either side yields `ScopeDenied`.
+Revoked sources yield `SourceRevoked`.
+
+| Live five-hour quota used | Cold threshold | Warm threshold | Handoff byte ceiling |
+| --- | ---: | ---: | ---: |
+| Below 50% or unavailable | 32,000 | 128,000 | 6,000 |
+| 50% through 80% without available Luna Reserve | 24,000 | 96,000 | 3,000 |
+| Above 80% | 16,000 | 64,000 | 1,500 |
+
+Available Luna Reserve keeps the middle band at normal thresholds. Local cache
+expiry estimates are ten minutes for Codex and five minutes for other agents.
+A cold swap requires both expiry and the cold threshold. Reaching the warm
+threshold also triggers a swap. The previous session is archived only after
+successful replacement. The canonical conversation stays open.
+
+At 32,000 tokens below the warm threshold the host stores a deterministic
+brief. With a configured `continuityBypassModel` in settings or available
+Luna Reserve (`gpt-reserve`), the host can summarize that brief asynchronously
+through the authenticated local Lico gateway. Without gateway access the
+local brief remains available. Byte ceilings conservatively bound the added
+tokens for byte-fallback tokenizers.
+
 ### Dynamic Room
 
 Use `client.conversation.execute` with an `action` below, or pass the same
@@ -124,17 +167,34 @@ object on stdin to `lico conversation execute --stdin-json true --json`.
   is already running, an explicit model or effort waits for the next turn
   boundary rather than being dropped by a text-only steer.
 - `conversation.room.capabilities` returns a closed `flr.catalog.v1` document
-  at `/result` of the application envelope. The same seventeen tool schemas
-  are available through `lico mcp stdio --caller <provider>` and the
-  optional public gateway: eight observers (`roster`, `blackboard_read`,
-  `run_status`, `runs_list`, `wait`, `sandbox_inspect`, `context_search`,
-  `context_slice`) marked `effect: false`, and nine mutators (`summon`,
-  `run_cancel`, `run_approve`, `sandbox_prepare`, `sandbox_verify`,
-  `sandbox_promote`, `sandbox_discard`, `blackboard_write`,
-  `blackboard_patch`) marked `effect: true`. The catalog tags every entry with
-  `control: false`. Room effects require the active Assistant's conversation
-  and membership scope. Only observers are replayable.
-- `conversation.room.blackboard.read` takes `conversationId` and returns
+  at `/result` of the application envelope. The native catalog retains seventeen
+  operations for CLI and RPC compatibility. MCP exposes seven Prism operations
+  (`roster`, `summon`, `run_status`, `runs_list`, `wait`, `run_cancel` and
+  `run_approve`), two target inventory tools, `lico_board` and `lico_peer_recall`.
+  Local stdio also exposes `lico_say`. The Assistant authorizes room effects.
+- For `summon`, `roster`, `runs.list`, `run.status`, `run.cancel`,
+  `run.approve`, `wait` and all three blackboard
+  actions, omit `conversationId` to use the caller's bound room or the local
+  default group. `room` is an alias. A bound MCP caller cannot switch rooms.
+  Only use one spelling of a field per request.
+- `lico say '@codex Review the change' --scope src --json` posts a message,
+  claims the path and starts an asynchronous workcard in one call. Local MCP
+  `lico_say` posts speech, handoffs or decisions only, including messages
+  with leading mentions. To dispatch through MCP, use `lico_prism_summon`
+  with `{"agent":"codex","prompt":"Review the change","scope":["src"]}`.
+  For CLI posts the host selects the explicit `agent`, a recognized handoff owner, or a
+  leading mention, in that order. Use `--no-summon` (`summon: false`) to
+  post only. Decision requests and resolutions never launch specialists.
+  `--await` selects `mode: "await"`. Options `--cwd`, `--model`, `--effort`
+  and `--posture` map to `cwd`, `model`, `reasoningEffort` and `posture`.
+  A dispatched post includes `eventId`, `runId`, `seatId` and a logical
+  `sessionId`. Local MCP callers include Factory (`--caller factory`).
+  The CLI starts the host for dispatch. Ordinary `say`, `tail` and `board`
+  operations use the running host when available.
+- MCP `lico_board` reads the bound room by default. Pass `set` or `clear:true`
+  to replace notes, or `section` with `content` or `remove:true` for a patch.
+  Both revision checks use the same fields and authorization as the native operations.
+- `conversation.room.blackboard.read` returns
   `conversationId`, `content`, `revision`, `updatedByMembershipId`,
   `updatedAtUnixMs` and `sections`. An unwritten board has empty text,
   revision zero, null author and timestamp, and no sections. `sections` is
@@ -143,7 +203,7 @@ object on stdin to `lico conversation execute --stdin-json true --json`.
   accepts `content` (up to 32,768 UTF-8 bytes, no NUL) or `clear:true`, plus
   optional `authorMembershipId` and `expectedRevision`; a whole-board write
   replaces base text and tombstones the live sections.
-  `conversation.room.blackboard.patch` takes `conversationId`, `key` and
+  `conversation.room.blackboard.patch` takes `key` and
   either `content` or `remove:true` (not both), plus optional
   `expectedSectionRevision` and `expectedRevision` for independent section and
   global compare-and-swap. Success returns the updated board and `ok:true`.
@@ -156,10 +216,9 @@ object on stdin to `lico conversation execute --stdin-json true --json`.
   its own `run:<runId>` section) can write through MCP. The local owner can
   edit directly. Nonblank notes accompany summons and direct turns as
   context, not stored message text.
-- `conversation.room.roster` optionally filters sandboxes by `conversationId`.
-  Its `licoup.dynamic-room.roster.v1` result includes local `specialists`,
-  `quotaSnapshots`, and `sandboxes`. Each model has `id`, `tier` and
-  `sandboxOptional: true`, plus `reasoningEfforts` when available. The default
+- `conversation.room.roster` returns local `specialists` and `quotaSnapshots`
+  in its `licoup.dynamic-room.roster.v1` result. Each model has `id` and `tier`,
+  plus `reasoningEfforts` when available. The default
   reads local settings, vendor caches and retained quota. `refreshModels: true`
   also queries installed OpenCode and Devin model lists (eight seconds per
   target). Empty catalogs stay empty; built-in metadata enriches discovered
@@ -170,34 +229,49 @@ object on stdin to `lico conversation execute --stdin-json true --json`.
   existing or new `membershipId`. `conversation.subagent.binding.set` takes
   the conversation and membership IDs plus `runtimeSessionId` or `workingDirectory`.
   Changing directory invalidates the old native session.
-- `conversation.room.summon` takes `conversationId`, `agentId` and `prompt`.
+- `conversation.room.summon` takes `agentId` (`agent` or `owner`) and `prompt`
+  (`message` or `task`). A minimal `lico_prism_summon` call is
+  `{"agent":"codex","prompt":"Review the change"}`.
+  `cwd` is an alias for `workingDirectory`. A nonempty `scope` path array
+  without `sourceEventIds` creates a handoff and uses its event as context.
+  Its receipt includes the handoff's `eventId`, `taskId` and any `collisions`.
+  An awaited scoped turn also reports its terminal event as `resultEventId`.
+  Delegated read-only callers cannot claim paths.
   Optional inputs are `displayName`, `model`, `reasoningEffort`, `timeoutMs`,
-  `permissionMode`, `workingDirectory`, `sandboxId`, `readOnly`, `freshSession`,
+  `permissionMode`, `workingDirectory`, `readOnly`, `freshSession`,
   `dryRun`, `sourceEventIds`, `posture` (`workcard` by default, `speech`, or
   `backstage`), `mode` (`await` by default, or `async`), `requestId` (up to
-  128 UTF-8 bytes, actor-scoped idempotency), `verifyProfile` (trusted local
-  profile ID), `allowBlocker` (only with `verifyProfile`) and `contextRefs`
-  (up to 16 server-issued context references). Only text from referenced
-  events in the same conversation is included, in request order. Worktrees
-  are optional for every model. The default turn deadline is 600,000 ms;
-  `timeoutMs: 0` explicitly disables it. `freshSession` skips resume and a
-  successful writable direct turn replaces the prior binding. `readOnly`
+  128 UTF-8 bytes, actor-scoped idempotency), `allowBlocker` (with `verify`)
+  and `contextRefs` (up to 16 server-issued context references). Only text
+  from events in this conversation is included, in request order.
+  For specialists, omitted or zero `timeoutMs`
+  selects a 900,000 ms idle window. Incoming protocol frames and stream
+  events restart that window. On macOS and Linux a busy compiler or test
+  descendant also refreshes the window. Status, list and wait can report
+  `activeSubprocess` with PID, name, CPU percentage and elapsed seconds. A silent run returns `prism_idle_timeout` and
+  requests cancellation of its identified native turn.
+  When `freshSession` is omitted, a busy seat or a change between two
+  specified working directories starts an isolated session and preserves
+  the original binding. Explicit `false` returns `prism_session_busy` on
+  contention. Explicit `true` skips resume and lets a successful writable
+  direct turn replace an unchanged idle binding. `readOnly`
   skips writable session reuse. Dry runs exercise admission and record events
   without starting an Agent. `dynamic-room.summon` and
   `dynamic-room.specialist-turn` metadata share a `summonId` and event
   correlation ID. Backstage events contain metadata only. A permission
-  prompt, blocked turn or worktree scope violation produces
+  prompt or blocked turn produces
   `escalation: {kind, specialist, reason, requestedScope}` in both the result
   and specialist-turn metadata. Only explicitly addressed members and the
   designated Assistant can receive subsequent messages. `mode: "async"`
   returns `{runId, seatId, sessionId}` and records the run durably in
-  `prism_runs`; it requires a running persistent conversation host and an
-  active designated Assistant. Repeating an identical `requestId` returns the
+  `prism_runs`. It requires a running persistent host and an active designated
+  Assistant, except that the local owner can start work in the default group
+  before designating an Assistant. Repeating an identical `requestId` returns the
   stored receipt; a different request with the same `requestId` fails with
   `prism_request_conflict`. Delegated runs propagate `PRISM_RUN_LINEAGE`,
   reject cycles (`prism_lineage_cycle`) and share the root run's remaining
   call allowance (`prism_budget_exhausted`). Governed summons (async mode,
-  `verifyProfile` or `conversation.room.mcp`) require an already-running
+  `verify`, `review`, `dependsOn`, `groupId` or `conversation.room.mcp`) require an already-running
   persistent host and fail with `persistent_conversation_transport_required`
   rather than auto-starting one.
 - To limit Prism calls, place `{"prism":{"callBudget":8}}` in
@@ -210,7 +284,7 @@ object on stdin to `lico conversation execute --stdin-json true --json`.
   only `prism-hook.token` and `prism-hook.sock` in the selected data home's
   private `client-state/conversation-runtime` directory. Pass the same
   `--data-home` to the host and shim when overriding the default.
-- `conversation.room.run.status` takes `conversationId` and `runId`, plus
+- `conversation.room.run.status` takes `runId`, plus
   optional `includeTree` and `cursor` (only with `includeTree: true`). It is
   read-only and returns the run identity, state,
   posture, timestamps, optional `eventId`, `failureCode`, `escalation` and
@@ -252,33 +326,48 @@ object on stdin to `lico conversation execute --stdin-json true --json`.
   gone or already answered fails with `prism_approval_not_found`. The Owner and
   delegated runs are refused with `prism_scope_denied`, so a decision marked
   `by: assistant` always came through this operation.
-- `conversation.room.sandbox.prepare` takes `sourceDirectory`, optionally
-  `conversationId`, `specialist` and `allowedPaths` relative to the source.
-  It returns a detached `workingDirectory`, `sandboxId` and `baselineCommit`.
-  The baseline includes tracked edits and untracked non-ignored files. Git
-  worktrees isolate changes, not process privileges. Only use trusted
-  repositories, specialists and verification programs.
-- `conversation.room.sandbox.inspect` is read-only (`effect: false`) and takes
-  `sandboxId` plus optional `conversationId`. It reports `changedFiles`,
-  `diffStat`, `scopeViolations`, `patch`, `promotable` and `promoted` using a
-  private temporary Git index and object alternates without writing to the
-  worktree, source index or manifest. It never runs verification and rejects
-  `verifyArgs` or `verifyCommand` (legacy CLI/JSON-RPC inspect-with-verify
-  requests are treated as `conversation.room.sandbox.verify`; MCP rejects
-  them before dispatch).
-- `conversation.room.sandbox.verify` is effectful (`effect: true`) and takes
-  `sandboxId`, optional `conversationId`, and trusted verification argv as a
-  nonempty `verifyArgs` array, or `verifyCommand` as a program string (or argv
-  array) plus optional `verifyArgs`. No shell is inserted. Verification runs
-  with a bounded timeout and bounded captured output, recording
-  `verification: {exitCode, ok, output, truncated, timedOut, snapshotChanged}`
-  for the checked snapshot.
-- `conversation.room.sandbox.promote` takes `sandboxId` and optional
-  `conversationId`. It checks scope, verification when requested
-  (`sandbox_verify_required` otherwise) and patch applicability before
-  applying the binary diff. With a conversation it records
-  `dynamic-room.sandbox.promoted`. `conversation.room.sandbox.discard` takes
-  `sandboxId` and removes only the private worktree and its manifest.
+- Use a real repository directory as `cwd`. A read-only specialist runs in
+  place with the provider’s read-only policy. Local interactive processes inherit the native environment and defense shims. Inbound cloud processes retain OS confinement. Writable workcards claim `scope` (default `["."]`)
+  until settlement, cancellation or recovery. A single writer or disjoint writers
+  run in place after a LayerFS baseline snapshot. Overlapping writers in the
+  same room queue in async mode with `onScopeConflict` set to `auto` (default)
+  or `queue`. Use `reject` for `write_scope_collision` or `overlay` to request
+  parallel work in one of two reusable LayerFS slots. Publication merges the
+  baseline, edited files and checkout. A conflict leaves the checkout unchanged
+  and returns a receipt handle in `isolation.blob`.
+- A recorded write returns `opId` in the turn result and `isolation.opId`.
+  Send `{"action":"conversation.workspace.undo","conversationId":"…","opId":"…"}`
+  through either interface. Optional `workingDirectory` defaults to the primary
+  conversation directory. An inverse three-way merge preserves unrelated edits.
+  Success returns `{opId,tree,undone:true}`. Unknown operations or operations from
+  another conversation return `workspace_undo_not_found`. A divergent edit,
+  repeated undo, busy or mismatched workspace returns `workspace_undo_conflict`.
+- Workcard governance reloads `client-state/governance/runtime-rules.json`
+  or `runtime-rules.toml` from the data home, preferring JSON. Scope is the
+  LayerFS workspace key, or the conversation ID without a directory. Advice
+  appears in the next repair or author prompt. Auxiliary reviews run separately
+  in read-only mode. Escalations create a suspended decision card resolved by
+  `decision.resolve`. Explicitly dismiss an adaptive rule with
+  `{"action":"conversation.governance.override","ruleId":"…"}`. Supply
+  `ruleScope` for a workspace-specific rule. Pinned rules remain active.
+- `dependsOn` takes up to 16 run IDs in this room. Unfinished dependencies
+  require async mode. A deferred run starts after all upstream runs complete,
+  with their result events in context. Cycles fail with `prism_dependency_cycle`.
+  A failed dependency cancels downstream runs with `prism_dependency_failed`.
+  `groupId` (up to 128 UTF-8 bytes) coalesces assistant notifications and
+  filters both `conversation.room.runs.list` and `conversation.room.wait`.
+  Wait intersects `groupId` with `runIds`. Either filter defaults
+  `waitAllSettled` to true. Set it to false for progress. The maximum
+  `timeoutMs` is 1,800,000.
+- Agents may be named directly or selected by `role:primary`,
+  `role:auxiliary` or `role:reviewer`. `routeReceipt` reports the selected
+  agent, model, five-hour usage and routing hops. `pinAgent` prevents failover.
+- Writable workcards default to `verify: "auto"` for Cargo, npm or Dart.
+  Use false or `"none"` to skip, or supply a trusted command string or argv
+  array. The host runs the program directly with its environment. Failed checks
+  allow up to two repairs in the existing session. Repeated diagnostics stop
+  repairs. `review: true` or `"required"` asks a different agent for one
+  read-only review. A dispute suspends the run and returns `decisionTaskId`.
 - `conversation.room.context.search` and `conversation.room.context.slice`
   are read-only (`effect: false`) and take `conversationId`, `runId`, optional
   `nodeId`, `kinds` (nonempty unique subset of `user`, `assistant`,
@@ -315,6 +404,25 @@ execution result for the original observer. That result contains `turnHandle`,
 `observationAvailable`, and on detach, `detached:true`. Detach does not stop the
 turn. For an explicit stop, use `agent.conversation.cancel` with the turn scope,
 or `rpc.cancel` with the in-flight `send` ID on its originating connection.
+
+### Local session standby and launch policy
+
+Use `agent.conversation.open` or `lico agent conversation open --stdin-json true --json`
+with `{"agent":"claude-code","standby":true}` or `{"agent":"codex","standby":true}`.
+The host opens pipes and completes the local initialization handshake. It sends
+no user, thread, quota or turn request until a matching new-session send.
+The standby belongs to this host process. Reuse the same stdio host and launch
+settings for the first send. An unused pipe expires after 60 seconds or closes
+on an open request with `standby:false`. A one-shot CLI process cannot share
+its pipe with a later process. Claude Code and ACP each retain at most eight
+transports and evict the least recently completed idle turn on demand.
+Resume by supplying the saved native session identifier.
+
+Local and Prism launches read `commandDefensePolicy` from `config.json` in the
+selected data home. For example, `{"commandDefensePolicy":{"requireTrashForDeletes":false}}`
+relaxes the low-risk delete preference. Runtime high-risk rules stay active.
+The runner installs workspace hooks and prepends protected shims to child PATH.
+Extension wakeups use strict inbound screening and reject full access.
 
 ## CLI and exclusive operations
 

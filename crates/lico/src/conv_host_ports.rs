@@ -36,7 +36,7 @@ pub(crate) fn install() -> std::result::Result<(), &'static str> {
     install_remote_acp_history_port(Arc::new(HostRemoteAcpHistory))?;
     install_local_service_port(Arc::new(HostLocalServices))?;
     install_data_home_transition_port(Arc::new(HostDataHomeTransition))?;
-    install_resident_plugin_reconciler(Arc::new(HostResidentPluginReconciler))?;
+    install_resident_plugin_reconciler(Arc::new(HostResidentPluginReconciler::default()))?;
     install_vendor_work_context_port(Arc::new(HostVendorWorkContext))?;
     install_vendor_lane_control_port(Arc::new(HostVendorLaneControl))?;
     install_strategy_script_command(crate::platform::process_sandbox::strategy_script_command)?;
@@ -263,24 +263,43 @@ impl DataHomeTransitionPort for HostDataHomeTransition {
     }
 }
 
-struct HostResidentPluginReconciler;
+#[derive(Default)]
+struct HostResidentPluginReconciler {
+    supervisors: std::sync::Mutex<
+        std::collections::BTreeMap<
+            std::path::PathBuf,
+            crate::platform::extension_host::HostBridgeSupervisor,
+        >,
+    >,
+}
 
 impl ResidentPluginReconciler for HostResidentPluginReconciler {
     fn reconcile(&self, data_root: &Path) {
-        if let Ok(supervisor) = crate::platform::extension_host::HostBridgeSupervisor::open(
-            data_root,
-            crate::platform::extension_host::isolation::IsolationMode::Restricted,
-        ) {
-            let _ = supervisor.reconcile_resident_plugins();
+        let mut map = self.supervisors.lock().unwrap_or_else(|e| e.into_inner());
+        let supervisor = match map.entry(data_root.to_owned()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                match crate::platform::extension_host::HostBridgeSupervisor::open(data_root, None) {
+                    Ok(s) => entry.insert(s),
+                    Err(e) => {
+                        eprintln!("resident plugin supervisor: {}", e.code);
+                        return;
+                    }
+                }
+            }
+        };
+        if let Err(e) = supervisor.reconcile_resident_plugins() {
+            eprintln!("resident plugin reconcile: {}", e.code);
         }
     }
-
     fn shutdown(&self, data_root: &Path) {
-        if let Ok(supervisor) = crate::platform::extension_host::HostBridgeSupervisor::open(
-            data_root,
-            crate::platform::extension_host::isolation::IsolationMode::Restricted,
-        ) {
-            supervisor.shutdown_resident_plugins();
+        let supervisor = self
+            .supervisors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(data_root);
+        if let Some(s) = supervisor {
+            s.shutdown_resident_plugins();
         }
     }
 }
@@ -361,6 +380,41 @@ impl VendorWorkContextPort for HostVendorWorkContext {
 struct HostVendorLaneControl;
 
 impl VendorLaneControlPort for HostVendorLaneControl {
+    fn standby(
+        &self,
+        adapter: lico_agent_drivers::runtime_adapters::RuntimeAdapter,
+        params: &Value,
+        enabled: bool,
+    ) -> Result<()> {
+        use crate::platform::vendor_runtime::{claude_code, codex};
+        use lico_agent_drivers::runtime_adapters::{RuntimeAdapter, dispatch::prepare_standby};
+        if !enabled {
+            match adapter {
+                RuntimeAdapter::ClaudeCode => claude_code::close_standby(),
+                RuntimeAdapter::Codex => codex::close_standby(),
+                _ => anyhow::bail!("standby unavailable"),
+            }
+            return Ok(());
+        }
+        let idle = std::time::Duration::from_secs(60);
+        prepare_standby(
+            &crate::target_port::agent_target_port(),
+            adapter,
+            params,
+            |run| match adapter {
+                RuntimeAdapter::ClaudeCode => claude_code::warmup(run, idle)
+                    .map_err(|error| anyhow::anyhow!("{}", error.code)),
+                RuntimeAdapter::Codex => codex::warmup(
+                    run,
+                    Some(crate::platform::codex_app_server_environment()),
+                    idle,
+                )
+                .map_err(|error| anyhow::anyhow!("{}", error.code)),
+                _ => Err(anyhow::anyhow!("standby unavailable")),
+            },
+        )
+        .map_err(|_| anyhow::anyhow!("standby launch unavailable"))?
+    }
     fn cancel_turn(&self, adapter_id: &str, session_id: &str) -> u8 {
         match adapter_id {
             "codex" => match crate::platform::vendor_runtime::codex::active_control::interrupt(

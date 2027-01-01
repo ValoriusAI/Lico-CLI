@@ -9,7 +9,7 @@ import { parseArgs } from 'node:util';
 import { gzipSync } from 'node:zlib';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
-const targetCatalogPath = path.join(root, 'crates/licoup/resources/cli-release-targets.json');
+const targetCatalogPath = path.join(root, 'crates/lico/resources/cli-release-targets.json');
 
 function loadReleaseTargets() {
   const doc = JSON.parse(readFileSync(targetCatalogPath, 'utf8'));
@@ -64,7 +64,7 @@ function assertNoHostPaths(bytes) {
 function buildBinary(target) {
   // Ask Cargo for its actual artifact rather than assuming a target-dir.
   const run = spawnSync('cargo', [
-    'build', '--locked', '--release', '-p', 'licoup', '--bin', 'lico',
+    'build', '--locked', '--release', '-p', 'lico', '--bin', 'lico',
     '--target', target, '--message-format=json-render-diagnostics',
   ], {
     cwd: root,

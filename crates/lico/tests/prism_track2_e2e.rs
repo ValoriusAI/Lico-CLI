@@ -305,7 +305,7 @@ fn stdio_conversation_observe_pushes_store_changed_on_external_cli_write_and_ord
 }
 
 #[test]
-fn remote_http_mcp_preset_shares_aead_custody_login_and_virtual_node_cli_decomposes_cleanly() {
+fn remote_http_mcp_server_shares_aead_custody_login_and_virtual_node_cli_decomposes_cleanly() {
     use lico_extensions_host::extension_host::HostCustodyBroker;
     use lico_project::{
         AuthorityKind, AuthorityReference, AuthorizedRoot, ORGANIZATIONAL_VIRTUAL_NODE_SOURCE_KIND,
@@ -339,7 +339,7 @@ fn remote_http_mcp_preset_shares_aead_custody_login_and_virtual_node_cli_decompo
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock mcp");
     let addr = listener.local_addr().unwrap();
 
-    // 1. Simulate `.licopkg` (`io.meshrix.entry`) sealing origin-bound OAuth token once via `host.custody.set`.
+    // 1. Simulate `.licopkg` (`io.example.entry`) sealing origin-bound OAuth token once via `host.custody.set`.
     let broker = HostCustodyBroker::open(&home);
     let sealed_auth = serde_json::to_vec(&json!({
         "accessToken": "oat_e2e_single_login_777",
@@ -348,7 +348,7 @@ fn remote_http_mcp_preset_shares_aead_custody_login_and_virtual_node_cli_decompo
     }))
     .unwrap();
     broker
-        .set("io.meshrix.entry", "mcp.auth", &sealed_auth)
+        .set("io.example.entry", "mcp.auth", &sealed_auth)
         .expect("seal custody secret");
     let server = thread::spawn(move || {
         for _ in 0..2 {
@@ -395,7 +395,7 @@ fn remote_http_mcp_preset_shares_aead_custody_login_and_virtual_node_cli_decompo
         }
     });
 
-    // 2. Register remote MCP preset via flat CLI flags (zero nested JSON, zero double login!).
+    // 2. Register remote MCP server via flat CLI flags (zero nested JSON, zero double login!).
     let origin = format!("http://{addr}");
     let reg = run_lico_json(
         &home,
@@ -403,15 +403,17 @@ fn remote_http_mcp_preset_shares_aead_custody_login_and_virtual_node_cli_decompo
             "mcp",
             "remote",
             "register",
-            "--preset",
-            "meshrix-cloud",
+            "--server",
+            "io.example.workflow",
+            "--custody-namespace",
+            "io.example.entry",
             "--origin",
             &origin,
             "--json",
         ],
     );
     assert_eq!(reg["ok"], true);
-    assert_eq!(reg["server"]["custodyNamespace"], "io.meshrix.entry");
+    assert_eq!(reg["server"]["custodyNamespace"], "io.example.entry");
     assert_eq!(reg["server"]["custodyRef"], "mcp.auth");
     assert!(!reg.to_string().contains("oat_e2e_single_login_777"));
 
@@ -421,8 +423,8 @@ fn remote_http_mcp_preset_shares_aead_custody_login_and_virtual_node_cli_decompo
             "mcp",
             "remote",
             "status",
-            "--preset",
-            "meshrix-cloud",
+            "--server",
+            "io.example.workflow",
             "--json",
         ],
     );
@@ -436,14 +438,16 @@ fn remote_http_mcp_preset_shares_aead_custody_login_and_virtual_node_cli_decompo
             "mcp",
             "remote",
             "call",
-            "--preset",
-            "meshrix-cloud",
+            "--server",
+            "io.example.workflow",
             "--tool",
             "org.virtual_node.list",
-            "--organization-id",
-            "org-valorius",
-            "--status",
-            "ready",
+            "--arg-string",
+            "organizationId=org-valorius",
+            "--arg",
+            "status=ready",
+            "--args-json",
+            r#"{"options":{"all":true}}"#,
             "--json",
         ],
     );
@@ -458,7 +462,7 @@ fn remote_http_mcp_preset_shares_aead_custody_login_and_virtual_node_cli_decompo
     let mut proxy = Command::new(lico_bin())
         .arg("--data-home")
         .arg(&home)
-        .args(["mcp", "remote", "stdio", "--preset", "meshrix-cloud"])
+        .args(["mcp", "remote", "stdio", "--server", "io.example.workflow"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -486,14 +490,14 @@ fn remote_http_mcp_preset_shares_aead_custody_login_and_virtual_node_cli_decompo
 
     // 5. Seed one organizational virtual node and decompose via flat CLI `lico project virtual-node decompose`.
     let grant =
-        AuthorityReference::declare(AuthorityKind::Grant, "extension:io.meshrix.entry:org:org-1")
+        AuthorityReference::declare(AuthorityKind::Grant, "extension:io.example.entry:org:org-1")
             .unwrap();
     let store = ProjectIdentityStore::open(&home).unwrap();
     store
         .upsert_virtual_node(
             &GrantOne(grant.clone()),
             &VirtualNodeUpsertRequest {
-                project_id: ProjectId::declare("meshrix-org-1-lico").unwrap(),
+                project_id: ProjectId::declare("example-org-1-lico").unwrap(),
                 display_name: "Lico".to_owned(),
                 authorized_root: AuthorizedRoot::declare(repo_dir.to_string_lossy().into_owned())
                     .unwrap(),
@@ -503,11 +507,13 @@ fn remote_http_mcp_preset_shares_aead_custody_login_and_virtual_node_cli_decompo
                 authority: grant,
                 expected_revision: None,
                 source: SourceIdentity {
-                    source_id: SourceId::declare("meshrix-plan-9").unwrap(),
+                    source_id: SourceId::declare("example-plan-9").unwrap(),
                     source_kind: SourceKind::declare(ORGANIZATIONAL_VIRTUAL_NODE_SOURCE_KIND)
                         .unwrap(),
-                    locator: SourceLocator::declare("https://mcp.meshrix.io/mcp#plan=9&node=vn-9")
-                        .unwrap(),
+                    locator: SourceLocator::declare(
+                        "https://mcp.example.test/mcp#plan=9&node=vn-9",
+                    )
+                    .unwrap(),
                 },
                 work_item: PlanWorkItem {
                     work_item_id: WorkItemId::declare("vn-9").unwrap(),
@@ -529,7 +535,7 @@ fn remote_http_mcp_preset_shares_aead_custody_login_and_virtual_node_cli_decompo
             "virtual-node",
             "decompose",
             "--project-id",
-            "meshrix-org-1-lico",
+            "example-org-1-lico",
             "--virtual-node",
             "vn-9",
             "--subtask",
@@ -551,10 +557,51 @@ fn remote_http_mcp_preset_shares_aead_custody_login_and_virtual_node_cli_decompo
             "virtual-node",
             "list",
             "--project-id",
-            "meshrix-org-1-lico",
+            "example-org-1-lico",
             "--json",
         ],
     );
     assert_eq!(listed["status"], "ok");
     assert_eq!(listed["slices"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn defense_hook_and_shim_reject_high_risk_input() {
+    let root = tempfile::tempdir().unwrap();
+    let mut child = std::process::Command::new(lico_bin())
+        .args(["hook-check", "--workspace-root"])
+        .arg(root.path())
+        .args(["--harness", "claude"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"tool_name":"Bash","tool_input":{"command":"rm -rf /"}}"#)
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&result.stdout).contains("deny") || result.status.code() == Some(2)
+    );
+    let output = std::process::Command::new(lico_bin())
+        .args([
+            "defense-shim",
+            "ssh",
+            "--",
+            "-R",
+            "80:localhost:22",
+            "example.invalid",
+        ])
+        .env("PATH", root.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(126));
+    assert!(
+        lico_agent_runtime::orditela::extension_defense::rejection("rm -rf /")
+            .unwrap()
+            .starts_with("defense_rejected:")
+    );
 }

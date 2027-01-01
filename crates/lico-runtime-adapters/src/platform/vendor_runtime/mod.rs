@@ -48,3 +48,32 @@ pub(crate) fn wire_step_to_transition(step: WireStep) -> Transition {
 pub(crate) fn wire_steps_to_transitions(steps: Vec<WireStep>) -> Vec<Transition> {
     steps.into_iter().map(wire_step_to_transition).collect()
 }
+
+/// An unused pipe cannot wait indefinitely for the startup handshake.
+/// A caller's finite dispatch timeout takes precedence over the default.
+fn standby_deadline(timeout_ms: u64) -> std::time::Instant {
+    use std::time::{Duration, Instant};
+    Instant::now()
+        + if timeout_ms == 0 {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_millis(timeout_ms)
+        }
+}
+
+/// Dropping the sender cancels the timer without leaving sleeping threads behind.
+fn idle_timer(
+    idle: std::time::Duration,
+    expire: impl FnOnce() + Send + 'static,
+) -> std::io::Result<std::sync::mpsc::Sender<()>> {
+    use std::sync::mpsc;
+    let (cancel, receiver) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("standby-expiry".into())
+        .spawn(move || {
+            if receiver.recv_timeout(idle) == Err(mpsc::RecvTimeoutError::Timeout) {
+                expire();
+            }
+        })?;
+    Ok(cancel)
+}

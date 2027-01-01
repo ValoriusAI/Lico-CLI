@@ -1012,7 +1012,11 @@ impl ContinuityHost {
         conversation_id: &str,
         payload: &Value,
     ) -> Result<WakeDrain, ContinuityFailure> {
-        self.apply_runtime_settlement(conversation_id, payload, true)
+        let outcome = self.apply_runtime_settlement(conversation_id, payload, true)?;
+        if self.store.refresh_cards(conversation_id).is_err() {
+            log::warn!("continuity card refresh failed after settlement");
+        }
+        Ok(outcome)
     }
 
     pub fn schedule_review(

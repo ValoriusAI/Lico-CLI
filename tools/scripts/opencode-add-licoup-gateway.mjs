@@ -60,7 +60,7 @@ function resolveLicoupCli() {
   const candidates = [
     process.env.LICO_CLIENT_PATH,
     join(repoRoot, "build", "crates", "licoup", "target", "debug", "lico"),
-    join(repoRoot, "crates", "licoup", "target", "debug", "lico"),
+    join(repoRoot, "crates", "lico", "target", "debug", "lico"),
     join(repoRoot, "target", "debug", "lico"),
     join(repoRoot, "build", "crates", "licoup", "target", "release", "lico"),
     join(repoRoot, "target", "release", "lico"),
@@ -87,7 +87,7 @@ function buildLicoupCli() {
     [
       "build",
       "--manifest-path",
-      "crates/licoup/Cargo.toml",
+      "crates/lico/Cargo.toml",
       "--bin",
       "lico",
     ],

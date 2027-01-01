@@ -185,8 +185,15 @@ impl McpApplication for SubagentMcpApplication {
         self.catalog.iter().any(|tool| tool["name"] == name)
     }
     fn validate_tool_arguments(&self, name: &str, arguments: &Map<String, Value>) -> bool {
+        if name == "lico_peer_recall" {
+            return self.has_tool(name) && lico_application::room::accepts_recall(arguments);
+        }
+        if name == "lico_board" {
+            return self.has_tool(name)
+                && lico_application::room::board_request(arguments).is_some();
+        }
         if let Some(descriptor) = lico_application::room::RoomCapability::by_name(name) {
-            return self.has_tool(name) && descriptor.accepts(arguments, false);
+            return self.has_tool(name) && descriptor.accepts_mcp(arguments);
         }
         self.catalog
             .iter()
@@ -227,7 +234,7 @@ impl SubagentMcpApplication {
             ));
         }
         if let Some(descriptor) = lico_application::room::RoomCapability::by_name(name)
-            && !descriptor.accepts(arguments, false)
+            && !descriptor.accepts_mcp(arguments)
         {
             return Err(McpApplicationError::permanent(
                 "invalid_request",
@@ -238,7 +245,7 @@ impl SubagentMcpApplication {
         // A slow inventory/admission call cannot occupy the cancellation
         // session. HTTP admission bounds the normal pool to eight sessions and
         // reserves one separate control slot. No domain scheduling lives here.
-        let pool = if name == "lico_subagent_cancel" {
+        let pool = if name == "lico_prism_run_cancel" {
             &self.control
         } else {
             &self.clients
@@ -419,7 +426,7 @@ mod tests {
     }
 
     #[test]
-    fn untrusted_scope_and_legacy_inspection_cannot_reach_the_cli() {
+    fn untrusted_scope_and_invalid_status_fields_cannot_reach_the_cli() {
         let app = SubagentMcpApplication {
             clients: Default::default(),
             control: Default::default(),
@@ -439,8 +446,9 @@ mod tests {
             prism_run_lineage: Some("opaque:1".into()),
             authenticated: false,
         };
-        let inspect = "lico_prism_sandbox_inspect";
-        let mut arguments = Map::from_iter([("sandboxId".to_owned(), json!("box:1"))]);
+        let inspect = "lico_prism_run_status";
+        assert!(app.validate_tool_arguments("lico_prism_summon",json!({"agent":"role:primary","prompt":"edit","groupId":"g","dependsOn":["run:1"],"review":"required","verify":["cargo","test"],"onScopeConflict":"queue"}).as_object().unwrap()));
+        let mut arguments = Map::from_iter([("runId".to_owned(), json!("box:1"))]);
         assert_eq!(
             app.invoke_native(&caller, inspect, &arguments)
                 .unwrap_err()
@@ -448,9 +456,9 @@ mod tests {
             "remote_operation_not_allowed"
         );
         caller.authenticated = true;
-        arguments.insert("verifyArgs".to_owned(), json!(["check"]));
+        arguments.insert("verify".to_owned(), json!(["check"]));
         assert!(!app.validate_tool_arguments(inspect, &arguments));
-        assert!(app.validate_tool_arguments("lico_prism_sandbox_verify", &arguments));
+        assert!(!app.validate_tool_arguments("lico_prism_wait", &arguments));
         assert_eq!(
             app.invoke_native(&caller, inspect, &arguments)
                 .unwrap_err()
@@ -463,15 +471,14 @@ mod tests {
     fn closed_catalogs_require_the_complete_advertised_room_family() {
         let mut tools:Vec<Value>=crate::tool_catalog::SUBAGENT_NAMES.iter().chain(["lico_assistant_profiles","conversation.execute"].iter())
             .map(|name|json!({"name":name,"inputSchema":{"type":"object","properties":{},"additionalProperties":false}})).collect();
-        assert_eq!(admitted_catalog(&json!({"tools":tools})).unwrap().len(), 5);
+        assert_eq!(admitted_catalog(&json!({"tools":tools})).unwrap().len(), 2);
         let mut partial = tools.clone();
         partial.push(lico_application::room::CAPABILITIES[0].tool());
         assert!(admitted_catalog(&json!({"tools":partial})).is_err());
-        tools.extend(
-            lico_application::room::CAPABILITIES
-                .iter()
-                .map(|descriptor| descriptor.tool()),
-        );
+        tools.push(lico_application::room::board_tool());
+        tools.push(lico_application::room::recall_tool());
+        tools
+            .extend(lico_application::room::mcp_capabilities().map(|descriptor| descriptor.tool()));
         let catalog = admitted_catalog(&json!({"tools":tools})).unwrap();
         let rooms = catalog
             .iter()
@@ -479,8 +486,8 @@ mod tests {
                 lico_application::room::RoomCapability::by_name(entry["name"].as_str()?)
             })
             .collect::<Vec<_>>();
-        assert_eq!(rooms.len(), 17);
-        assert_eq!(rooms.iter().filter(|room| !room.effect).count(), 8);
+        assert_eq!(rooms.len(), 7);
+        assert_eq!(rooms.iter().filter(|room| !room.effect).count(), 4);
         assert_eq!(
             catalog
                 .iter()
@@ -494,14 +501,14 @@ mod tests {
         let mut mixed = tools.clone();
         let verify = mixed
             .iter_mut()
-            .find(|tool| tool["name"] == "lico_prism_sandbox_verify")
+            .find(|tool| tool["name"] == "lico_prism_summon")
             .unwrap();
         verify["effect"] = json!(false);
         assert!(admitted_catalog(&json!({"tools":mixed})).is_err());
         let mut mixed = tools.clone();
         let inspect = mixed
             .iter_mut()
-            .find(|tool| tool["name"] == "lico_prism_sandbox_inspect")
+            .find(|tool| tool["name"] == "lico_prism_roster")
             .unwrap();
         inspect["inputSchema"]["properties"]["verifyArgs"] = json!({"type":"array"});
         assert!(admitted_catalog(&json!({"tools":mixed})).is_err());

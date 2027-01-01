@@ -346,7 +346,26 @@ impl HostBridgeSupervisor {
         data_home: &Path,
         mode: impl Into<Option<IsolationMode>>,
     ) -> Result<Self, ApplicationFailure> {
-        Self::with_executor(data_home, mode, Arc::new(UnifiedAgentExecutor))
+        // The conversation host owns the strong reference. A short-lived
+        // RPC facade must share its sessions without extending their lifetime.
+        type Sessions = Mutex<BTreeMap<String, ResidentSessionEntry>>;
+        static HOMES: std::sync::OnceLock<Mutex<BTreeMap<PathBuf, std::sync::Weak<Sessions>>>> =
+            std::sync::OnceLock::new();
+        let mut host = Self::with_executor(data_home, mode, Arc::new(UnifiedAgentExecutor))?;
+        let mut homes = HOMES
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        homes.retain(|_, v| v.strong_count() > 0);
+        if let Some(existing) = homes
+            .get(&host.data_home)
+            .and_then(std::sync::Weak::upgrade)
+        {
+            host.residents = existing;
+        } else {
+            homes.insert(host.data_home.clone(), Arc::downgrade(&host.residents));
+        }
+        Ok(host)
     }
 
     /// Open a supervisor with a custom [`HostAgentExecutor`] (used in tests).
@@ -754,32 +773,16 @@ impl HostBridgeSupervisor {
         replace_file_atomically(&dir.join(RESIDENT_STATE_FILE), &text)
     }
 
-    fn take_resident_if_matching(
-        &self,
-        installed: &InstalledPackage,
-    ) -> Option<ResidentSessionEntry> {
-        let mut guard = self
-            .residents
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let matches = guard.get(&installed.package_id).is_some_and(|entry| {
-            entry.version == installed.version && entry.digest == installed.digest
-        });
-        if matches {
-            let mut entry = guard.remove(&installed.package_id)?;
-            if matches!(entry.session.child.try_wait(), Ok(None)) {
-                return Some(entry);
-            }
+    fn resident_pump(&self, installed: &InstalledPackage) -> Option<Arc<BridgePump>> {
+        let mut residents = self.residents.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = residents.get_mut(&installed.package_id)?;
+        if entry.version != installed.version
+            || entry.digest != installed.digest
+            || !matches!(entry.session.child.try_wait(), Ok(None))
+        {
+            return None;
         }
-        None
-    }
-
-    fn return_resident(&self, package_id: &str, entry: ResidentSessionEntry) {
-        let mut guard = self
-            .residents
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        guard.insert(package_id.to_owned(), entry);
+        Some(entry.session.pump.clone())
     }
 
     /// Discover installed and enabled packages declaring `host-bridge` (`C14`)
@@ -1008,15 +1011,8 @@ impl HostBridgeSupervisor {
         }
 
         let mut tracker = CallbackTracker::default();
-        let outcome = if let Some(mut resident) = self.take_resident_if_matching(&installed) {
-            let res =
-                self.run_describe_only(&mut resident.session, &installed, &manifest, &mut tracker);
-            if res.is_ok() {
-                self.return_resident(package_id, resident);
-            } else {
-                resident.session.shutdown_and_wait();
-            }
-            res
+        let outcome = if let Some(pump) = self.resident_pump(&installed) {
+            self.run_describe_only(&pump, &installed, &manifest, &mut tracker)
         } else {
             let mut session = self.spawn_plugin_session(&store, &installed, &manifest)?;
             let res = self.run_open_exchange(&mut session, &installed, &manifest, &mut tracker);
@@ -1079,20 +1075,8 @@ impl HostBridgeSupervisor {
         }
 
         let mut tracker = CallbackTracker::default();
-        let outcome = if let Some(mut resident) = self.take_resident_if_matching(&installed) {
-            let res = self.run_action_only(
-                &mut resident.session,
-                &installed,
-                &manifest,
-                &action,
-                &mut tracker,
-            );
-            if res.is_ok() {
-                self.return_resident(package_id, resident);
-            } else {
-                resident.session.shutdown_and_wait();
-            }
-            res
+        let outcome = if let Some(pump) = self.resident_pump(&installed) {
+            self.run_action_only(&pump, &installed, &manifest, &action, &mut tracker)
         } else {
             let mut session = self.spawn_plugin_session(&store, &installed, &manifest)?;
             let res = self.run_action_exchange(
@@ -1260,12 +1244,12 @@ impl HostBridgeSupervisor {
         tracker: &mut CallbackTracker,
     ) -> Result<Option<PageResourceDocument>, ApplicationFailure> {
         self.handshake(session, installed, manifest, tracker)?;
-        self.run_describe_only(session, installed, manifest, tracker)
+        self.run_describe_only(&session.pump, installed, manifest, tracker)
     }
 
     fn run_describe_only(
         &self,
-        session: &mut PluginSession,
+        session: &BridgePump,
         installed: &InstalledPackage,
         manifest: &PackageManifest,
         tracker: &mut CallbackTracker,
@@ -1300,12 +1284,12 @@ impl HostBridgeSupervisor {
         tracker: &mut CallbackTracker,
     ) -> Result<(Option<PageResourceDocument>, Value), ApplicationFailure> {
         self.handshake(session, installed, manifest, tracker)?;
-        self.run_action_only(session, installed, manifest, action, tracker)
+        self.run_action_only(&session.pump, installed, manifest, action, tracker)
     }
 
     fn run_action_only(
         &self,
-        session: &mut PluginSession,
+        session: &BridgePump,
         installed: &InstalledPackage,
         manifest: &PackageManifest,
         action: &UiActionRequest,
@@ -1352,7 +1336,7 @@ impl HostBridgeSupervisor {
             })
             .collect();
         let init_res = self.call_extension(
-            session,
+            &session.pump,
             profile::METHOD_INITIALIZE,
             json!({
                 "protocol": {
@@ -1380,7 +1364,7 @@ impl HostBridgeSupervisor {
             }
         }
         let _ = self.call_extension(
-            session,
+            &session.pump,
             profile::METHOD_READY,
             json!({}),
             installed,
@@ -1392,86 +1376,71 @@ impl HostBridgeSupervisor {
 
     fn call_extension(
         &self,
-        session: &mut PluginSession,
+        session: &BridgePump,
         method: &str,
         params: Value,
-        installed: &InstalledPackage,
-        manifest: &PackageManifest,
+        _installed: &InstalledPackage,
+        _manifest: &PackageManifest,
         tracker: &mut CallbackTracker,
     ) -> Result<Value, ApplicationFailure> {
-        let req_id = session.next_id();
-        let frame = json!({
-            "jsonrpc": JSONRPC_VERSION,
-            "id": req_id,
-            "method": method,
-            "params": params,
-        });
-        session.send_frame(&frame)?;
+        let response = session.request(
+            method,
+            params,
+            Duration::from_millis(DEFAULT_BRIDGE_TIMEOUT_MS),
+        );
+        let mut shared = session.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.pending_approval.is_some() {
+            tracker.pending_approval = shared.pending_approval.take();
+        }
+        if shared.last_published_page.is_some() {
+            tracker.last_published_page = shared.last_published_page.take();
+        }
+        response
+    }
 
-        let deadline = Instant::now() + Duration::from_millis(DEFAULT_BRIDGE_TIMEOUT_MS);
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(refusal("extension_carrier_unresponsive", STAGE).with_field("timeout"));
+    fn dispatch_callback(
+        &self,
+        frame: Value,
+        installed: &InstalledPackage,
+        manifest: &PackageManifest,
+        pump: &BridgePump,
+    ) -> Result<(), ApplicationFailure> {
+        let method = frame["method"]
+            .as_str()
+            .ok_or_else(|| refusal("extension_carrier_protocol", STAGE))?;
+        let mut local = CallbackTracker::default();
+        let response = self.handle_host_callback(
+            method,
+            frame["params"].clone(),
+            installed,
+            manifest,
+            &mut local,
+        );
+        self.consume_once_grants(&manifest.id, &local.consumed_once)?;
+        {
+            let mut tracker = pump.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            if local.pending_approval.is_some() {
+                tracker.pending_approval = local.pending_approval;
             }
-            let line = session.recv_line(remaining)?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let message: Value = serde_json::from_str(&line)
-                .map_err(|_| refusal("extension_carrier_protocol", STAGE).with_field("frame"))?;
-            let Some(obj) = message.as_object() else {
-                return Err(refusal("extension_carrier_protocol", STAGE).with_field("frame"));
-            };
-
-            if let Some(cb_method) = obj.get("method").and_then(Value::as_str) {
-                let cb_id = obj.get("id").cloned();
-                let cb_params = obj.get("params").cloned().unwrap_or(Value::Null);
-                let cb_cap = callback_capability(cb_method);
-                let cb_risk = cb_cap.map(|c| profile::capability_risk_tier(c).as_str());
-                let cb_response =
-                    self.handle_host_callback(cb_method, cb_params, installed, manifest, tracker);
-                if let Some(id) = cb_id {
-                    let reply = match cb_response {
-                        Ok(result) => json!({
-                            "jsonrpc": JSONRPC_VERSION,
-                            "id": id,
-                            "result": result,
-                        }),
-                        Err(err) => {
-                            let mut data = serde_json::Map::new();
-                            data.insert("reasonCode".to_owned(), json!(err.code));
-                            data.insert("stage".to_owned(), json!(err.stage));
-                            if let Some(cap) = cb_cap {
-                                data.insert("capability".to_owned(), json!(cap));
-                            }
-                            if let Some(tier) = cb_risk {
-                                data.insert("riskTier".to_owned(), json!(tier));
-                            }
-                            json!({
-                                "jsonrpc": JSONRPC_VERSION,
-                                "id": id,
-                                "error": {
-                                    "code": -32003,
-                                    "message": err.code,
-                                    "data": Value::Object(data),
-                                }
-                            })
-                        }
-                    };
-                    session.send_frame(&reply)?;
-                }
-                continue;
-            }
-
-            if obj.get("id") == Some(&json!(req_id)) {
-                if let Some(error) = obj.get("error") {
-                    let code = sanitize_extension_error_code(error);
-                    return Err(refusal(code, STAGE).with_field(method));
-                }
-                return Ok(obj.get("result").cloned().unwrap_or(Value::Null));
+            if local.last_published_page.is_some() {
+                tracker.last_published_page = local.last_published_page;
             }
         }
+        if let Some(id) = frame.get("id") {
+            let reply = match response {
+                Ok(result) => json!({"jsonrpc":JSONRPC_VERSION,"id":id,"result":result}),
+                Err(err) => {
+                    let mut data = json!({"reasonCode":err.code,"stage":err.stage});
+                    if let Some(cap) = callback_capability(method) {
+                        data["capability"] = json!(cap);
+                        data["riskTier"] = json!(profile::capability_risk_tier(cap).as_str());
+                    }
+                    json!({"jsonrpc":JSONRPC_VERSION,"id":id,"error":{"code":-32003,"message":err.code,"data":data}})
+                }
+            };
+            pump.send_frame(&reply)?;
+        }
+        Ok(())
     }
 
     fn handle_host_callback(
@@ -1703,40 +1672,49 @@ impl HostBridgeSupervisor {
             .take()
             .ok_or_else(|| refusal("extension_carrier_crashed", STAGE).with_field("stderr"))?;
 
-        let (tx, rx) = mpsc::channel::<Result<String, ApplicationFailure>>();
-        let stdout_thread = thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            loop {
-                let mut buf = Vec::new();
-                match read_bounded_line(&mut reader, DEFAULT_MAX_FRAME_BYTES + 1, &mut buf) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        if buf.len() > DEFAULT_MAX_FRAME_BYTES {
-                            let _ = tx.send(Err(refusal("extension_carrier_over_budget", STAGE)
-                                .with_field("maxFrameBytes")));
-                            break;
-                        }
-                        match String::from_utf8(buf) {
-                            Ok(line) => {
-                                if tx.send(Ok(line)).is_err() {
-                                    break;
-                                }
-                            }
-                            Err(_) => {
-                                let _ = tx.send(Err(refusal("extension_carrier_protocol", STAGE)
-                                    .with_field("stdout")));
-                                break;
-                            }
-                        }
+        let pump = Arc::new(BridgePump {
+            next_id: std::sync::atomic::AtomicU64::new(1),
+            stdin: Mutex::new(Some(stdin)),
+            pending: Mutex::default(),
+            tracker: Mutex::default(),
+            executing: Default::default(),
+        });
+        // Workers must not own the resident map: it owns the child and its pipes.
+        let callbacks = Arc::new(Self::with_executor(
+            &self.data_home,
+            None,
+            self.executor.clone(),
+        )?);
+        let worker = |agent: bool| {
+            let (tx, rx) = mpsc::sync_channel::<Value>(if agent { 1 } else { 32 });
+            let (pump, host, installed, manifest) = (
+                pump.clone(),
+                callbacks.clone(),
+                installed.clone(),
+                manifest.clone(),
+            );
+            thread::spawn(move || {
+                for frame in rx {
+                    let outcome = host.dispatch_callback(frame, &installed, &manifest, &pump);
+                    if agent {
+                        pump.executing
+                            .fetch_sub(1, std::sync::atomic::Ordering::Release);
                     }
-                    Err(_) => {
-                        let _ = tx.send(Err(
-                            refusal("extension_carrier_crashed", STAGE).with_field("stdout")
-                        ));
+                    if let Err(err) = outcome {
+                        pump.close(err);
                         break;
                     }
                 }
-            }
+            });
+            tx
+        };
+        let general = worker(false);
+        let agents = worker(true);
+        let reader_pump = pump.clone();
+        let stdout_thread = thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let outcome = reader_pump.read_frames(&mut reader, general, agents);
+            reader_pump.close(outcome);
         });
 
         let stderr_tail = Arc::new(Mutex::new(String::new()));
@@ -1762,11 +1740,9 @@ impl HostBridgeSupervisor {
 
         Ok(PluginSession {
             child,
-            stdin: Some(stdin),
-            rx,
+            pump,
             stdout_thread: Some(stdout_thread),
             stderr_thread: Some(stderr_thread),
-            next_id: 1,
             write_root,
         })
     }
@@ -2265,6 +2241,44 @@ impl HostBridgeSupervisor {
         }))
     }
 
+    /// Read only the bounded tail, newest notice first.
+    pub fn notices(&self, plugin_id: &str) -> Result<Vec<Value>, ApplicationFailure> {
+        use std::io::{Seek, SeekFrom};
+        let path = self.data_home.join(UI_STATE_DIR).join(NOTICES_FILE);
+        let unavailable = |_| refusal("host_notify_storage_unavailable", STAGE);
+        let mut file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(unavailable(e)),
+        };
+        let end = file.metadata().map_err(unavailable)?.len();
+        let start = end.saturating_sub(1024 * 1024);
+        file.seek(SeekFrom::Start(start)).map_err(unavailable)?;
+        let mut reader = BufReader::new(std::io::Read::take(file, end - start));
+        let mut lines = Vec::new();
+        let mut buf = Vec::new();
+        if start > 0 {
+            reader.read_until(b'\n', &mut buf).map_err(unavailable)?;
+        }
+        loop {
+            buf.clear();
+            if reader.read_until(b'\n', &mut buf).map_err(unavailable)? == 0
+                || buf.last() != Some(&b'\n')
+            {
+                break;
+            }
+            if buf.len() > MAX_NOTICE_LINE_BYTES + 1 {
+                return Err(refusal("host_notify_invalid", STAGE));
+            }
+            let value: Value =
+                serde_json::from_slice(&buf).map_err(|_| refusal("host_notify_invalid", STAGE))?;
+            if value["pluginId"] == plugin_id {
+                lines.push(value);
+            }
+        }
+        Ok(lines.into_iter().rev().take(100).collect())
+    }
+
     fn append_notice(
         &self,
         package_id: &str,
@@ -2294,8 +2308,7 @@ impl HostBridgeSupervisor {
             .append(true)
             .open(&path)
             .map_err(|_| refusal("host_notify_storage_unavailable", STAGE))?;
-        file.write_all(line.as_bytes())
-            .and_then(|()| file.write_all(b"\n"))
+        file.write_all(format!("{line}\n").as_bytes())
             .and_then(|()| file.sync_all())
             .map_err(|_| refusal("host_notify_storage_unavailable", STAGE))?;
         Ok(json!({ "ok": true, "noticeId": notice_id }))
@@ -2633,64 +2646,165 @@ struct CallbackTracker {
     last_published_page: Option<PageResourceDocument>,
 }
 
-struct PluginSession {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    rx: mpsc::Receiver<Result<String, ApplicationFailure>>,
-    stdout_thread: Option<thread::JoinHandle<()>>,
-    stderr_thread: Option<thread::JoinHandle<()>>,
-    next_id: u64,
-    write_root: PathBuf,
+struct BridgePump {
+    next_id: std::sync::atomic::AtomicU64,
+    stdin: Mutex<Option<ChildStdin>>,
+    pending: Mutex<BTreeMap<u64, mpsc::Sender<Result<Value, ApplicationFailure>>>>,
+    tracker: Mutex<CallbackTracker>,
+    executing: std::sync::atomic::AtomicUsize,
 }
 
-impl PluginSession {
-    fn next_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
-    }
-
-    fn send_frame(&mut self, value: &Value) -> Result<(), ApplicationFailure> {
-        let line = serde_json::to_string(value)
-            .map_err(|_| refusal("extension_carrier_protocol", STAGE).with_field("frame"))?;
-        if line.len() > DEFAULT_MAX_FRAME_BYTES {
-            return Err(
-                refusal("plugin_bridge_payload_too_large", STAGE).with_field("maxFrameBytes")
-            );
+impl BridgePump {
+    fn close(&self, err: ApplicationFailure) {
+        self.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
+        for (_, tx) in std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()))
+        {
+            if tx.send(Err(err.clone())).is_err() {
+                continue;
+            }
         }
-        let Some(stdin) = self.stdin.as_mut() else {
-            return Err(refusal("extension_carrier_crashed", STAGE).with_field("stdin"));
-        };
+    }
+    fn read_frames(
+        &self,
+        reader: &mut impl BufRead,
+        general: mpsc::SyncSender<Value>,
+        agents: mpsc::SyncSender<Value>,
+    ) -> ApplicationFailure {
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match read_bounded_line(reader, DEFAULT_MAX_FRAME_BYTES + 1, &mut buf) {
+                Ok(0) | Err(_) => {
+                    return refusal("extension_carrier_crashed", STAGE).with_field("stdout");
+                }
+                Ok(_) if buf.len() > DEFAULT_MAX_FRAME_BYTES => {
+                    return refusal("extension_carrier_over_budget", STAGE)
+                        .with_field("maxFrameBytes");
+                }
+                Ok(_) => {}
+            }
+            if buf.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let Ok(frame) = serde_json::from_slice::<Value>(&buf) else {
+                return refusal("extension_carrier_protocol", STAGE).with_field("frame");
+            };
+            if frame["jsonrpc"] != JSONRPC_VERSION {
+                return refusal("extension_carrier_protocol", STAGE);
+            }
+            if let Some(method) = frame["method"].as_str() {
+                let tx = if method == profile::METHOD_HOST_AGENT_EXECUTE {
+                    self.executing
+                        .fetch_add(1, std::sync::atomic::Ordering::Release);
+                    &agents
+                } else {
+                    &general
+                };
+                if tx.try_send(frame).is_err() {
+                    return refusal("extension_carrier_over_budget", STAGE);
+                }
+            } else if let Some(id) = frame["id"].as_u64() {
+                let waiter = self
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                if let Some(tx) = waiter
+                    && tx.send(Ok(frame)).is_err()
+                {
+                    continue;
+                }
+            }
+        }
+    }
+    fn send_frame(&self, value: &Value) -> Result<(), ApplicationFailure> {
+        let mut line =
+            serde_json::to_vec(value).map_err(|_| refusal("extension_carrier_protocol", STAGE))?;
+        if line.len() > DEFAULT_MAX_FRAME_BYTES {
+            return Err(refusal("plugin_bridge_payload_too_large", STAGE));
+        }
+        line.push(b'\n');
+        let mut guard = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+        let stdin = guard
+            .as_mut()
+            .ok_or_else(|| refusal("extension_carrier_crashed", STAGE))?;
         stdin
-            .write_all(line.as_bytes())
-            .and_then(|()| stdin.write_all(b"\n"))
+            .write_all(&line)
             .and_then(|()| stdin.flush())
             .map_err(|_| refusal("extension_carrier_crashed", STAGE).with_field("stdin"))
     }
+}
+struct PluginSession {
+    child: Child,
+    pump: Arc<BridgePump>,
+    stdout_thread: Option<thread::JoinHandle<()>>,
+    stderr_thread: Option<thread::JoinHandle<()>>,
+    write_root: PathBuf,
+}
 
-    fn recv_line(&mut self, timeout: Duration) -> Result<String, ApplicationFailure> {
-        match self.rx.recv_timeout(timeout) {
-            Ok(Ok(line)) => Ok(line),
-            Ok(Err(failure)) => Err(failure),
-            Err(RecvTimeoutError::Timeout) => {
-                Err(refusal("extension_carrier_unresponsive", STAGE).with_field("timeout"))
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                Err(refusal("extension_carrier_crashed", STAGE).with_field("stdout"))
-            }
+impl BridgePump {
+    fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, ApplicationFailure> {
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, tx);
+        let response = self
+            .send_frame(&json!({"jsonrpc":JSONRPC_VERSION,"id":id,"method":method,"params":params}))
+            .and_then(|()| {
+                loop {
+                    match rx.recv_timeout(timeout) {
+                        Ok(result) => break result,
+                        Err(RecvTimeoutError::Timeout)
+                            if method != profile::METHOD_SHUTDOWN
+                                && self.executing.load(std::sync::atomic::Ordering::Acquire)
+                                    > 0 =>
+                        {
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Timeout) => {
+                            break Err(refusal("extension_carrier_unresponsive", STAGE)
+                                .with_field("timeout"));
+                        }
+                        Err(RecvTimeoutError::Disconnected) => {
+                            break Err(refusal("extension_carrier_crashed", STAGE));
+                        }
+                    }
+                }
+            });
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+        let frame = response?;
+        if let Some(err) = frame.get("error") {
+            return Err(refusal(sanitize_extension_error_code(err), STAGE).with_field(method));
         }
+        Ok(frame["result"].clone())
     }
-
+}
+impl PluginSession {
     fn shutdown_and_wait(&mut self) {
-        let shutdown = json!({
-            "jsonrpc": JSONRPC_VERSION,
-            "id": self.next_id(),
-            "method": profile::METHOD_SHUTDOWN,
-            "params": {},
-        });
-        let _ = self.send_frame(&shutdown);
-        let _ = self.stdin.take();
-
+        if self
+            .pump
+            .request(profile::METHOD_SHUTDOWN, json!({}), SHUTDOWN_GRACE)
+            .is_err()
+        {
+            self.pump.close(refusal("extension_carrier_crashed", STAGE));
+        }
+        self.pump
+            .stdin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         let deadline = Instant::now() + SHUTDOWN_GRACE;
         loop {
             match self.child.try_wait() {
@@ -2714,7 +2828,7 @@ impl PluginSession {
 
 impl Drop for PluginSession {
     fn drop(&mut self) {
-        if self.stdin.is_some() {
+        if self.stdout_thread.is_some() {
             self.shutdown_and_wait();
         } else {
             let _ = self.child.kill();
@@ -3125,7 +3239,7 @@ mod tests {
 
         let manifest: PackageManifest = serde_json::from_value(json!({
             "schema": "licoup.extension-package.v1",
-            "id": "io.meshrix.entry",
+            "id": "io.example.entry",
             "version": "1.0.0",
             "displayName": "Entry Ext",
             "hostProtocol": { "major": 1, "minimumMinor": 0 },
@@ -3134,7 +3248,7 @@ mod tests {
             "runtime": { "mode": "process", "entry": "bin/ext" },
             "activation": "on-demand",
             "permissions": [
-                { "capability": "licoup.host/project.write", "scope": "plugin:io.meshrix.entry" },
+                { "capability": "licoup.host/project.write", "scope": "plugin:io.example.entry" },
                 { "capability": "licoup.host/agent.execute", "scope": "workspace:governed" }
             ],
             "contributions": []
@@ -3142,7 +3256,7 @@ mod tests {
         .expect("manifest");
 
         let installed = InstalledPackage {
-            package_id: "io.meshrix.entry".to_owned(),
+            package_id: "io.example.entry".to_owned(),
             version: "1.0.0".to_owned(),
             digest: "sha256:1111".to_owned(),
             source: PackageSource::LocalImport,
@@ -3164,15 +3278,15 @@ mod tests {
             .handle_host_callback(
                 "host.project.upsertVirtualNode",
                 json!({
-                    "projectId": "meshrix-org1-ValoriusAI-Lico",
+                    "projectId": "example-org1-ValoriusAI-Lico",
                     "planId": "plan-77",
                     "workspacePath": Value::Null,
                     "organizationId": "org1",
-                    "authorityRef": "extension:io.meshrix.entry",
+                    "authorityRef": "extension:io.example.entry",
                     "source": {
-                        "sourceId": "meshrix-plan-77",
+                        "sourceId": "example-plan-77",
                         "sourceKind": "organizational-virtual-node",
-                        "locator": "https://mcp.meshrix.io/mcp#plan=77&node=1"
+                        "locator": "https://mcp.example.test/mcp#plan=77&node=1"
                     },
                     "virtualNode": {
                         "workItemId": "node-1",
@@ -3197,15 +3311,15 @@ mod tests {
             .handle_host_callback(
                 "host.project.upsert_virtual_node",
                 json!({
-                    "projectId": "meshrix-org1-ValoriusAI-Lico",
+                    "projectId": "example-org1-ValoriusAI-Lico",
                     "planId": "plan-77",
                     "workspacePath": Value::Null,
                     "organizationId": "org1",
-                    "authorityRef": "extension:io.meshrix.entry",
+                    "authorityRef": "extension:io.example.entry",
                     "source": {
-                        "sourceId": "meshrix-plan-77",
+                        "sourceId": "example-plan-77",
                         "sourceKind": "organizational-virtual-node",
-                        "locator": "https://mcp.meshrix.io/mcp#plan=77&node=1"
+                        "locator": "https://mcp.example.test/mcp#plan=77&node=1"
                     },
                     "virtualNode": {
                         "workItemId": "node-1",
@@ -3223,14 +3337,14 @@ mod tests {
         assert_eq!(confirm_res["projected"], true);
         assert_eq!(confirm_res["applied"], true);
         assert_eq!(confirm_res["revision"], 1);
-        assert_eq!(confirm_res["projectId"], "meshrix-org1-valoriusai-lico");
+        assert_eq!(confirm_res["projectId"], "example-org1-valoriusai-lico");
 
         // 3. Spoofed authorityRef for another plugin is refused.
         let spoof_err = sup
             .handle_host_callback(
                 "host.project.upsertVirtualNode",
                 json!({
-                    "projectId": "meshrix-org1-ValoriusAI-Lico",
+                    "projectId": "example-org1-ValoriusAI-Lico",
                     "planId": "plan-77",
                     "authorityRef": "extension:com.evil.plugin",
                     "source": { "sourceId": "s1", "locator": "https://example.com" },
@@ -3248,13 +3362,13 @@ mod tests {
             .handle_host_callback(
                 "host.project.upsertVirtualNode",
                 json!({
-                    "projectId": "meshrix-org1-ValoriusAI-Lico",
+                    "projectId": "example-org1-ValoriusAI-Lico",
                     "planId": "plan-77",
                     "workspacePath": real_workspace.to_string_lossy(),
                     "organizationId": "org1",
                     "source": {
-                        "sourceId": "meshrix-plan-77",
-                        "locator": "https://mcp.meshrix.io/mcp#plan=77&node=1"
+                        "sourceId": "example-plan-77",
+                        "locator": "https://mcp.example.test/mcp#plan=77&node=1"
                     },
                     "virtualNode": {
                         "workItemId": "node-1",
@@ -3271,7 +3385,7 @@ mod tests {
 
         // Grant allow-always for licoup.host/agent.execute on exact (id, version, digest).
         sup.record_permission_for_generation(
-            "io.meshrix.entry",
+            "io.example.entry",
             "1.0.0",
             "sha256:1111",
             profile::CAPABILITY_HOST_AGENT_EXECUTE,
@@ -3284,13 +3398,13 @@ mod tests {
             .handle_host_callback(
                 "host.project.upsertVirtualNode",
                 json!({
-                    "projectId": "meshrix-org1-ValoriusAI-Lico",
+                    "projectId": "example-org1-ValoriusAI-Lico",
                     "planId": "plan-77",
                     "workspacePath": Value::Null,
                     "organizationId": "org1",
                     "source": {
-                        "sourceId": "meshrix-plan-77",
-                        "locator": "https://mcp.meshrix.io/mcp#plan=77&node=1"
+                        "sourceId": "example-plan-77",
+                        "locator": "https://mcp.example.test/mcp#plan=77&node=1"
                     },
                     "virtualNode": {
                         "workItemId": "node-1",
@@ -3310,13 +3424,13 @@ mod tests {
             .handle_host_callback(
                 "host.project.upsertVirtualNode",
                 json!({
-                    "projectId": "meshrix-org1-ValoriusAI-Lico",
+                    "projectId": "example-org1-ValoriusAI-Lico",
                     "planId": "plan-77",
                     "workspacePath": real_workspace.to_string_lossy(),
                     "organizationId": "org1",
                     "source": {
-                        "sourceId": "meshrix-plan-77",
-                        "locator": "https://mcp.meshrix.io/mcp#plan=77&node=1"
+                        "sourceId": "example-plan-77",
+                        "locator": "https://mcp.example.test/mcp#plan=77&node=1"
                     },
                     "virtualNode": {
                         "workItemId": "node-1",
@@ -3335,7 +3449,7 @@ mod tests {
 
         let proj_store = lico_project::ProjectIdentityStore::open(sup.data_home()).unwrap();
         let stored_proj = proj_store
-            .read(&lico_project::ProjectId::declare("meshrix-org1-valoriusai-lico").unwrap())
+            .read(&lico_project::ProjectId::declare("example-org1-valoriusai-lico").unwrap())
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -3349,14 +3463,14 @@ mod tests {
             .handle_host_callback(
                 "host.project.upsertVirtualNode",
                 json!({
-                    "projectId": "meshrix-org2-ValoriusAI-Lico",
+                    "projectId": "example-org2-ValoriusAI-Lico",
                     "planId": "plan-77",
                     "workspacePath": Value::Null,
                     "organizationId": "org2",
-                    "authorityRef": "plugin:io.meshrix.entry:org:org2",
+                    "authorityRef": "plugin:io.example.entry:org:org2",
                     "source": {
-                        "sourceId": "meshrix-plan-77",
-                        "locator": "https://mcp.meshrix.io/mcp#org=org2&plan=77&node=1"
+                        "sourceId": "example-plan-77",
+                        "locator": "https://mcp.example.test/mcp#org=org2&plan=77&node=1"
                     },
                     "virtualNode": {
                         "workItemId": "node-1",
@@ -3371,7 +3485,7 @@ mod tests {
             )
             .expect("org2 with same planId must not collide with org1");
         assert_eq!(org2_ok["projected"], true);
-        assert_eq!(org2_ok["projectId"], "meshrix-org2-valoriusai-lico");
+        assert_eq!(org2_ok["projectId"], "example-org2-valoriusai-lico");
     }
 
     #[test]
@@ -3384,7 +3498,7 @@ mod tests {
 
         let manifest: PackageManifest = serde_json::from_value(json!({
             "schema": "licoup.extension-package.v1",
-            "id": "io.meshrix.entry",
+            "id": "io.example.entry",
             "version": "1.0.0",
             "displayName": "Entry Ext",
             "hostProtocol": { "major": 1, "minimumMinor": 0 },
@@ -3393,15 +3507,15 @@ mod tests {
             "runtime": { "mode": "process", "entry": "bin/ext" },
             "activation": "startup",
             "permissions": [
-                { "capability": "licoup.host/collaboration.write", "scope": "plugin:io.meshrix.entry" },
-                { "capability": "licoup.host/carrier.background", "scope": "plugin:io.meshrix.entry" },
+                { "capability": "licoup.host/collaboration.write", "scope": "plugin:io.example.entry" },
+                { "capability": "licoup.host/carrier.background", "scope": "plugin:io.example.entry" },
                 { "capability": "licoup.host/network.outbound", "scope": "cloud:mcp" }
             ],
             "contributions": []
         }))
         .expect("manifest");
         let installed = InstalledPackage {
-            package_id: "io.meshrix.entry".to_owned(),
+            package_id: "io.example.entry".to_owned(),
             version: "1.0.0".to_owned(),
             digest: "sha256:2222".to_owned(),
             source: PackageSource::LocalImport,
@@ -3424,7 +3538,7 @@ mod tests {
                 json!({
                     "projectId": "org1-repo",
                     "planId": "plan-1",
-                    "source": { "sourceId": "s1", "locator": "https://mcp.meshrix.io/mcp#1" },
+                    "source": { "sourceId": "s1", "locator": "https://mcp.example.test/mcp#1" },
                     "virtualNode": { "workItemId": "n1", "outcome": "o" }
                 }),
                 &installed,
@@ -3437,7 +3551,7 @@ mod tests {
         // 2. network.outbound is High-risk -> NetworkGrant::Denied until explicitly granted,
         //    and granting carrier.background MUST NOT bypass a denied/ungranted network.outbound.
         sup.record_permission_for_generation(
-            "io.meshrix.entry",
+            "io.example.entry",
             "1.0.0",
             "sha256:2222",
             profile::CAPABILITY_HOST_CARRIER_BACKGROUND,
@@ -3445,7 +3559,7 @@ mod tests {
         )
         .expect("grant carrier.background");
         sup.record_permission_for_generation(
-            "io.meshrix.entry",
+            "io.example.entry",
             "1.0.0",
             "sha256:2222",
             profile::CAPABILITY_HOST_NETWORK_OUTBOUND,
@@ -3461,7 +3575,7 @@ mod tests {
         // 3. AllowOnce on network.outbound grants Outbound atomically to AT MOST ONE
         //    concurrent caller and consumes the grant.
         sup.record_permission_for_generation(
-            "io.meshrix.entry",
+            "io.example.entry",
             "1.0.0",
             "sha256:2222",
             profile::CAPABILITY_HOST_NETWORK_OUTBOUND,
@@ -3495,12 +3609,12 @@ mod tests {
 
         // 4. Scoped workspace IDs with embedded `:` in tuple fields never collide.
         assert_ne!(
-            encode_scoped_workspace_id("io.meshrix.entry", "a:b", "c"),
-            encode_scoped_workspace_id("io.meshrix.entry", "a", "b:c")
+            encode_scoped_workspace_id("io.example.entry", "a:b", "c"),
+            encode_scoped_workspace_id("io.example.entry", "a", "b:c")
         );
 
         sup.record_permission_for_generation(
-            "io.meshrix.entry",
+            "io.example.entry",
             "1.0.0",
             "sha256:2222",
             profile::CAPABILITY_HOST_NETWORK_OUTBOUND,

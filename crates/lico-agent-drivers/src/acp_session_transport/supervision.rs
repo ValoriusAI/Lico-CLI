@@ -251,6 +251,8 @@ impl PersistentTransport {
 
 impl Drop for PersistentTransport {
     fn drop(&mut self) {
-        let _ = self.shutdown();
+        if let Err(error) = self.shutdown() {
+            eprintln!("ACP transport shutdown failed: {error:?}");
+        }
     }
 }

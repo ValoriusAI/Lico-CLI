@@ -17,8 +17,9 @@ fn service_spec() -> Result<EmbeddedServiceSpec<SubagentMcpApplication>> {
     private_state::configure_writer()?;
     let app = production_application()?;
     let callers = app.caller_providers();
-    let room_effects = lico_application::room::CAPABILITIES
-        .iter()
+    let has_board = app.has_tool("lico_board");
+    let has_cancel = app.has_tool("lico_prism_run_cancel");
+    let room_effects = lico_application::room::mcp_capabilities()
         .filter(|descriptor| descriptor.effect && app.has_tool(descriptor.name))
         .map(|descriptor| descriptor.name.to_owned())
         .collect::<Vec<_>>();
@@ -47,15 +48,13 @@ fn service_spec() -> Result<EmbeddedServiceSpec<SubagentMcpApplication>> {
     ];
     // Cancellation both changes native state (never replay it) and has a
     // reserved control slot independent of ordinary tool admissions.
-    spec.effect_tools = [
-        "lico_subagent_delegate",
-        "lico_subagent_continue",
-        "lico_subagent_cancel",
-    ]
-    .map(String::from)
-    .into();
     spec.effect_tools.extend(room_effects);
-    spec.control_tools.push("lico_subagent_cancel".into());
+    if has_board {
+        spec.effect_tools.push("lico_board".into());
+    }
+    if has_cancel {
+        spec.control_tools.push("lico_prism_run_cancel".into());
+    }
     Ok(spec)
 }
 

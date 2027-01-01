@@ -220,6 +220,23 @@ pub fn open_or_resume(params: &Value) -> Result<Value> {
         .unwrap_or((false, false));
     let native_id = runtime_adapters::text_param_public(params, &["sessionId", "nativeSessionId"])
         .unwrap_or_default();
+    let standby = params
+        .get("standby")
+        .map(|value| {
+            value
+                .as_bool()
+                .ok_or_else(|| anyhow!("invalid standby flag"))
+        })
+        .transpose()?;
+    if standby.is_some()
+        && (!matches!(adapter, RuntimeAdapter::ClaudeCode | RuntimeAdapter::Codex)
+            || has_runtime_connection
+            || !native_id.is_empty())
+    {
+        return Err(anyhow!(
+            "standby requires a new local Claude Code or Codex session"
+        ));
+    }
     let mut matrix = static_capability_matrix(adapter);
     if uses_hermes_gateway && let Some(matrix) = matrix.as_object_mut() {
         matrix.insert("laneFamily".to_string(), json!("rpc"));
@@ -353,6 +370,35 @@ pub fn open_or_resume(params: &Value) -> Result<Value> {
         "gateway": gateway_status,
         "events": []
     });
+    if let Some(enabled) = standby {
+        let mut launch = params.clone();
+        if enabled {
+            if let Some(cwd) = params["workingDirectory"]
+                .as_str()
+                .or_else(|| params["cwd"].as_str())
+                && std::path::Path::new(cwd)
+                    .ancestors()
+                    .any(|p| p.join(".git").exists())
+            {
+                launch["layerWorkspace"] = json!(true);
+            }
+            if adapter == RuntimeAdapter::ClaudeCode {
+                let root = lico_foundation::platform::paths::portable_data_dir_read_only()?;
+                if crate::domain::assistant_continuity::rotation::prepare_standby(
+                    &root,
+                    &mut launch,
+                )
+                .is_err()
+                {
+                    log::debug!("Standby has no saved continuity snapshot");
+                }
+            }
+        }
+        crate::ports::vendor_lane_control()
+            .ok_or_else(|| anyhow!("standby unavailable"))?
+            .standby(adapter, &launch, enabled)?;
+        opened["standby"] = json!(enabled);
+    }
     if let Some(win) = crate::domain::provider_quota::depleted_window_for_agent(adapter.id()) {
         opened["quotaObservation"] = win.transparent_notice_json();
     }

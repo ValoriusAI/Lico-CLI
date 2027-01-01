@@ -178,6 +178,7 @@ pub fn capability_probe(executable: &str, _cwd: &Path) -> Value {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct TransportConfig {
+    scope: lico_foundation::platform::process_supervisor::launch_context::McpLaunchScope,
     executable: String,
     cwd: PathBuf,
     provider: String,
@@ -272,6 +273,7 @@ pub fn execute(
         session_id.trim().to_string()
     };
     let config = TransportConfig {
+        scope: lico_foundation::platform::process_supervisor::launch_context::McpLaunchScope::from_params(params),
         executable: executable.to_string(),
         cwd: cwd.to_path_buf(),
         provider: provider.to_string(),
@@ -411,8 +413,7 @@ fn spawn_transport(
 ) -> Result<ManagedTransport, ProtocolFailure> {
     let mut command = Command::new(&config.executable);
     user_shell_environment::apply_to_command(&mut command);
-    lico_foundation::platform::process_supervisor::launch_context::McpLaunchScope::default()
-        .apply(&mut command);
+    config.scope.apply(&mut command);
     command
         .args(a4aa_dsh::spec().command.args)
         .current_dir(&config.cwd)

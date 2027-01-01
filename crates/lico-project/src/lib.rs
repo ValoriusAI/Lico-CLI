@@ -6,8 +6,9 @@
 //! This crate owns one thing: the explicit record that says a project exists,
 //! who authorized it, where its authorized root is, which workspace and plan
 //! identity it carries, and which declared results its work items take from
-//! other work items. A project is *registered*, never discovered — there is no
-//! directory walk anywhere below this paragraph, and
+//! other work items. The independent [`structural_index`] only describes
+//! workspace contents and cannot create or alter a project identity.
+//! A project is *registered*, never discovered, and
 //! [`ProjectIdentitySource::Discovered`] exists only so that a request asking
 //! the owner to name a project by reading its root is refused with a code
 //! instead of being answered with a guess.
@@ -72,6 +73,7 @@ mod identity;
 mod import;
 mod schedule;
 mod store;
+pub mod structural_index;
 mod virtual_node;
 
 pub use activity::{NoWorkActivityDirectory, WorkActivity, WorkActivityDirectory};
@@ -108,6 +110,11 @@ pub use schedule::{
 pub use store::{
     PROJECT_DEPENDENCY_COLUMNS, PROJECT_IDENTITY_COLUMNS, PROJECT_IMPORT_SOURCE_COLUMNS,
     PROJECT_PLAN_IMPORT_COLUMNS, PROJECT_STORE_SCHEMA_VERSION, ProjectIdentityStore,
+};
+pub use structural_index::{
+    DatabaseSchemaFacts, InterfaceKind, ObjectiveWorkspaceIndexer, PublicInterfaceFact,
+    StructuralIndexConfig, StructuralIndexQuery, WorkspacePackageFact, WorkspaceStructuralFacts,
+    WorkspaceStructureProvider,
 };
 pub use virtual_node::{
     ORGANIZATIONAL_VIRTUAL_NODE_ROLE_ID, ORGANIZATIONAL_VIRTUAL_NODE_SOURCE_KIND,

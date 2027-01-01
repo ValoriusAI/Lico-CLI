@@ -1,9 +1,10 @@
 use super::*;
+mod scheduling;
 use anyhow::ensure;
+pub(super) use scheduling::upgrade_runs;
 use serde_json::json;
 
-pub(super) const TABLES: &str = "
-CREATE TABLE IF NOT EXISTS prism_runs (
+macro_rules! run_table { () => {"CREATE TABLE IF NOT EXISTS prism_runs (
   id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
   root_id TEXT NOT NULL, parent_id TEXT, actor_id TEXT NOT NULL,
   assistant_id TEXT NOT NULL, designation_epoch INTEGER NOT NULL,
@@ -11,7 +12,7 @@ CREATE TABLE IF NOT EXISTS prism_runs (
   session_handle TEXT NOT NULL UNIQUE, native_session_id TEXT, native_turn_id TEXT,
   request_id TEXT, request_hash TEXT NOT NULL, posture TEXT NOT NULL,
   mode TEXT NOT NULL CHECK(mode IN ('async','await')),
-  state TEXT NOT NULL CHECK(state IN ('queued','running','waiting-approval','verifying',
+  state TEXT NOT NULL CHECK(state IN ('deferred','queued','running','waiting-approval','verifying','reviewing','suspended',
       'completed','failed','escalated','cancelled','interrupted')),
   remaining_calls INTEGER CHECK(remaining_calls>=0), resume_key TEXT, sandbox_id TEXT,
   notice_event_id TEXT NOT NULL, result_event_id TEXT UNIQUE, failure_code TEXT,
@@ -19,9 +20,19 @@ CREATE TABLE IF NOT EXISTS prism_runs (
   hook_name TEXT, cleanup_pending INTEGER NOT NULL DEFAULT 0 CHECK(cleanup_pending IN (0,1)),
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, settled_at INTEGER,
   lineage_digest TEXT UNIQUE, dry_run INTEGER NOT NULL DEFAULT 0,
+  group_id TEXT, depends_on_json TEXT,
   UNIQUE(conversation_id,actor_id,request_id)
 );
+"}; }
+const RUN_TABLE: &str = run_table!();
+pub(super) const TABLES: &str = concat!("
+CREATE TABLE IF NOT EXISTS direct_workspace_writers (
+  dispatch_id TEXT PRIMARY KEY REFERENCES conversation_dispatches(id) ON DELETE CASCADE,
+  repo_root TEXT NOT NULL, paths TEXT NOT NULL
+);
+",run_table!(),"
 CREATE INDEX IF NOT EXISTS prism_room_state ON prism_runs(conversation_id,state,updated_at);
+CREATE INDEX IF NOT EXISTS prism_group ON prism_runs(conversation_id,group_id,state);
 CREATE INDEX IF NOT EXISTS prism_parent ON prism_runs(parent_id);
 CREATE UNIQUE INDEX IF NOT EXISTS prism_resume ON prism_runs(conversation_id,seat_id,resume_key)
   WHERE settled_at IS NULL AND resume_key IS NOT NULL;
@@ -46,7 +57,7 @@ CREATE TABLE IF NOT EXISTS prism_room_sessions (
   handoff_seq INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
 );
-";
+");
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PrismHandoffState {
@@ -307,13 +318,22 @@ pub(super) fn refuse_active(db: &impl CountedSqlite, room: &str) -> StoreResult<
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct PrismHandoff {
+    pub event_id: String,
+    pub task_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collisions: Vec<ScopeCollision>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct PrismReceipt {
     pub run_id: String,
     pub seat_id: String,
     pub session_id: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrismBinding {
     pub session: Option<String>,
     pub cwd: Option<String>,
@@ -330,6 +350,14 @@ pub enum PrismActor {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrismSessionPolicy<'a> {
+    Isolated,
+    Fresh,
+    Automatic { cwd: Option<&'a str> },
+    RequireBinding,
+}
+
 pub struct PrismAdmission<'a> {
     pub room: &'a str,
     pub actor: &'a PrismActor,
@@ -339,10 +367,12 @@ pub struct PrismAdmission<'a> {
     pub mode: &'a str,
     pub dry_run: bool,
     pub posture: &'a str,
-    pub sandbox: Option<&'a str>,
+    pub group_id: Option<&'a str>,
+    pub depends_on: &'a [String],
     pub source_ids: &'a [String],
+    pub handoff: Option<&'a PrismHandoff>,
     pub budget: u32,
-    pub reserve_binding: bool,
+    pub session_policy: PrismSessionPolicy<'a>,
     pub lineage_digest: &'a str,
     pub notice: Value,
     pub invitation: Option<String>,
@@ -352,8 +382,11 @@ pub struct PrismAdmission<'a> {
 
 #[derive(Clone)]
 pub struct PrismStart {
+    pub deferred: bool,
+    pub source_ids: Vec<String>,
     pub receipt: PrismReceipt,
-    pub prior: PrismBinding,
+    pub prior: Option<PrismBinding>,
+    pub handoff: Option<PrismHandoff>,
     pub reused: bool,
     pub assistant_id: String,
     pub designation_epoch: i64,
@@ -410,6 +443,37 @@ fn binding(tx: &Connection, room: &str, seat: &str) -> StoreResult<PrismBinding>
         b.cwd = Some(resolved.to_string_lossy().into_owned());
     }
     Ok(b)
+}
+
+// Called under the admission write transaction, before the unique resume key
+// is inserted. Automatic isolation returns no binding to resume or rotate.
+// Explicit fresh sessions may replace an unchanged idle binding on success.
+fn reserve_session(
+    tx: &Connection,
+    room: &str,
+    seat: &str,
+    policy: PrismSessionPolicy<'_>,
+) -> StoreResult<Option<PrismBinding>> {
+    if policy == PrismSessionPolicy::Isolated {
+        return Ok(None);
+    }
+    let busy: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM prism_runs WHERE conversation_id=?1 AND seat_id=?2 AND resume_key='binding' AND settled_at IS NULL)",
+        params![room,seat], |row| row.get(0))?;
+    if busy {
+        ensure!(
+            policy != PrismSessionPolicy::RequireBinding,
+            "prism_session_busy"
+        );
+        return Ok(None);
+    }
+    let prior = binding(tx, room, seat)?;
+    if let PrismSessionPolicy::Automatic { cwd: Some(cwd) } = policy
+        && prior.cwd.as_deref().is_some_and(|previous| previous != cwd)
+    {
+        return Ok(None);
+    }
+    Ok(Some(prior))
 }
 
 fn authority(tx: &Connection, room: &str, actor: &PrismActor) -> StoreResult<Authority> {
@@ -483,8 +547,27 @@ fn existing(
     key: &str,
     hash: &str,
 ) -> StoreResult<Option<PrismStart>> {
-    let found=tx.query_row("SELECT id,seat_id,session_handle,request_hash,parent_id FROM prism_runs WHERE conversation_id=?1 AND actor_id=?2 AND request_id=?3",params![room,auth.id,key],|r|Ok((PrismReceipt{run_id:r.get(0)?,seat_id:r.get(1)?,session_id:r.get(2)?},r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?))).optional()?;
-    let Some((receipt, stored, parent)) = found else {
+    let found = tx
+        .query_row(
+            "SELECT id,seat_id,session_handle,request_hash,parent_id,
+        CASE WHEN json_valid(contract_json) THEN json_extract(contract_json,'$.handoff') END
+        FROM prism_runs WHERE conversation_id=?1 AND actor_id=?2 AND request_id=?3",
+            params![room, auth.id, key],
+            |r| {
+                Ok((
+                    PrismReceipt {
+                        run_id: r.get(0)?,
+                        seat_id: r.get(1)?,
+                        session_id: r.get(2)?,
+                    },
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((receipt, stored, parent, handoff)) = found else {
         return Ok(None);
     };
     ensure!(
@@ -492,8 +575,11 @@ fn existing(
         "prism_request_conflict"
     );
     Ok(Some(PrismStart {
+        deferred: false,
+        source_ids: Vec::new(),
         receipt,
-        prior: PrismBinding::default(),
+        prior: None,
+        handoff: handoff.as_deref().map(serde_json::from_str).transpose()?,
         reused: true,
         assistant_id: auth.assistant.clone(),
         designation_epoch: auth.epoch,
@@ -820,7 +906,8 @@ impl ConversationStore {
             let room=input.room;
             let auth=authority(&tx,room,input.actor)?;
             if let Some(key)=input.request_id && let Some(start)=existing(&tx,room,&auth,key,input.request_hash)? {return Ok(start)}
-            ensure!(input.mode=="await"||!auth.assistant.is_empty(),"prism_scope_denied");
+            ensure!(input.mode=="await" || !auth.assistant.is_empty() ||
+                (room == DEFAULT_LOCAL_AGENT_GROUP_ID && matches!(input.actor, PrismActor::Owner)), "prism_scope_denied");
             let agent=input.principal.agent_id.as_deref().ok_or_else(||anyhow!("subagent_target_invalid"))?;
             for id in input.source_ids {
                 let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE conversation_id=?1 AND id=?2 AND finalized=1)",params![room,id],|r|r.get(0))?;
@@ -832,32 +919,40 @@ impl ConversationStore {
                 ensure!(!same,"prism_lineage_cycle");
             }
             let run_id=format!("summon:{}",Uuid::new_v4().simple());
+            let mut source_ids=input.source_ids.to_vec();
+            let deferred=scheduling::dependencies(&tx,room,&run_id,input.depends_on,&mut source_ids,auth.parent.as_deref())?;
+            ensure!(!deferred || input.mode=="async","invalid_request");
             let session_id=format!("prism:{}",Uuid::new_v4().simple());
             let (root,budget)=if let Some(parent)=auth.parent.as_deref(){
-                ensure!(input.mode=="async"&&!input.reserve_binding&&input.sandbox.is_none()&&input.source_ids.is_empty(),"prism_scope_denied");
+                ensure!(input.mode=="async"&&input.session_policy == PrismSessionPolicy::Isolated&&input.source_ids.is_empty(),"prism_scope_denied");
                 (charge_root(&tx,room,parent,agent,&seat)?,None)
             }else{
                 (run_id.clone(),Some(input.budget.checked_sub(1).ok_or_else(||anyhow!("prism_budget_exhausted"))?))
             };
-            let prior=binding(&tx,room,&seat)?;
-            if input.reserve_binding {
-                let busy:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM prism_runs WHERE conversation_id=?1 AND seat_id=?2 AND resume_key='binding' AND settled_at IS NULL)",params![room,seat],|r|r.get(0))?;
-                ensure!(!busy,"prism_session_busy");
+            let prior = reserve_session(&tx, room, &seat, input.session_policy)?;
+            let reserve_binding = prior.is_some() && input.session_policy != PrismSessionPolicy::Fresh;
+            let mut contract = input.contract.clone();
+            contract["sourceEventIds"]=json!(source_ids);
+            if !deferred && let Some(fields)=contract.as_object_mut(){ fields.remove("launch"); }
+            if deferred {contract["prior"]=json!(prior);}
+            if let Some(handoff) = input.handoff {
+                contract["handoff"] = serde_json::to_value(handoff)?;
             }
             let now=now_ms();
             let notice_id=new_id("event");
             let mut meta=input.notice.clone();
+            meta["sourceEventIds"]=json!(source_ids);
             meta["runId"]=json!(run_id);
             meta["summonId"]=json!(run_id);
             meta["membershipId"]=json!(seat);
             let mut parts=vec![NewEventPart{id:String::new(),kind:EventPartKind::Metadata,content:meta.to_string()}];
             if let Some(text)=&input.invitation{parts.push(NewEventPart{id:String::new(),kind:EventPartKind::Text,content:text.clone()})}
             insert_event(&tx,&notice_id,room,None,EventKind::Availability,&parts,Some("dynamic-room.summon"),Some(&run_id),true,true,now)?;
-            tx.execute("INSERT INTO prism_runs(id,conversation_id,root_id,parent_id,actor_id,assistant_id,designation_epoch,seat_id,agent_id,session_handle,request_id,request_hash,posture,mode,state,remaining_calls,resume_key,sandbox_id,notice_event_id,created_at,updated_at,lineage_digest,dry_run,contract_json,capability_json)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,'queued',?15,?16,?17,?18,?19,?19,?20,?21,?22,?23)",
-                params![run_id,room,root,auth.parent,auth.id,auth.assistant,auth.epoch,seat,agent,session_id,input.request_id,input.request_hash,input.posture,input.mode,budget,input.reserve_binding.then_some("binding"),input.sandbox,notice_id,now,input.lineage_digest,input.dry_run,input.contract.to_string(),input.capabilities.to_string()])?;
+            tx.execute("INSERT INTO prism_runs(id,conversation_id,root_id,parent_id,actor_id,assistant_id,designation_epoch,seat_id,agent_id,session_handle,request_id,request_hash,posture,mode,state,remaining_calls,resume_key,group_id,notice_event_id,created_at,updated_at,lineage_digest,dry_run,contract_json,capability_json,depends_on_json)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?24,?15,?16,?17,?18,?19,?19,?20,?21,?22,?23,?25)",
+                params![run_id,room,root,auth.parent,auth.id,auth.assistant,auth.epoch,seat,agent,session_id,input.request_id,input.request_hash,input.posture,input.mode,budget,reserve_binding.then_some("binding"),input.group_id,notice_id,now,input.lineage_digest,input.dry_run,contract.to_string(),input.capabilities.to_string(),if deferred {"deferred"} else {"queued"},serde_json::to_string(input.depends_on)?])?;
             tx.commit()?;
-            Ok(PrismStart{receipt:PrismReceipt{run_id,seat_id:seat,session_id},prior,reused:false,assistant_id:auth.assistant,designation_epoch:auth.epoch})
+            Ok(PrismStart{deferred,source_ids,receipt:PrismReceipt{run_id,seat_id:seat,session_id},prior,handoff:input.handoff.cloned(),reused:false,assistant_id:auth.assistant,designation_epoch:auth.epoch})
         })
     }
 
@@ -866,7 +961,8 @@ impl ConversationStore {
             matches!(
                 (from, to),
                 ("queued", "running")
-                    | ("running", "waiting-approval" | "verifying")
+                    | ("running", "waiting-approval" | "verifying" | "reviewing")
+                    | ("verifying", "reviewing")
                     | ("waiting-approval", "running")
             ),
             "invalid_request"
@@ -888,6 +984,16 @@ impl ConversationStore {
             tx.commit()?;
             Ok(event)
         })
+        .and_then(|event| {
+            self.release_prism_claims(None)?;
+            if let Some(id) = &event {
+                match self.with_connection(|db| event_by_id(db, id)) {
+                    Ok(entry) => self.sync_telostate_event(&entry, None),
+                    Err(error) => log::warn!("Prism result projection failed: {error}"),
+                }
+            }
+            Ok(event)
+        })
     }
 
     pub fn prism_run(
@@ -900,13 +1006,14 @@ impl ConversationStore {
             let tx=db.unchecked_transaction()?;
             let auth=authority(&tx,room,actor)?;
             let Some(mut run)=tx.query_row(
-                "SELECT id,seat_id,session_handle,state,posture,created_at,updated_at,result_event_id,failure_code,private_result,capability_json,parent_id,native_session_id,native_turn_id,context_window,assistant_id,designation_epoch,agent_id FROM prism_runs WHERE conversation_id=?1 AND id=?2",params![room,id],|r|{
+                "SELECT id,seat_id,session_handle,state,posture,created_at,updated_at,result_event_id,failure_code,private_result,capability_json,parent_id,native_session_id,native_turn_id,context_window,assistant_id,designation_epoch,agent_id,group_id,depends_on_json,contract_json FROM prism_runs WHERE conversation_id=?1 AND id=?2",params![room,id],|r|{
                     let receipt=PrismReceipt{run_id:r.get(0)?,seat_id:r.get(1)?,session_id:r.get(2)?};
                     let mut status=json!({"runId":receipt.run_id,"seatId":receipt.seat_id,"sessionId":receipt.session_id,"state":r.get::<_,String>(3)?,"posture":r.get::<_,String>(4)?,"createdAtUnixMs":r.get::<_,i64>(5)?,"updatedAtUnixMs":r.get::<_,i64>(6)?});
                     for (index,key) in [(7,"eventId"),(8,"failureCode")] {
                         if let Some(value)=r.get::<_,Option<String>>(index)? {status[key]=json!(value)}
                     }
                     if let Some(cap)=r.get::<_,Option<String>>(10)? {status["capabilities"]=serde_json::from_str(&cap).unwrap_or(Value::Null);}
+                    scheduling::project(r,18,19,20,&mut status)?;
                     let reader=matches!(actor,PrismActor::Owner)||(auth.parent.is_none()&&auth.id==r.get::<_,String>(15)?&&auth.epoch==r.get::<_,i64>(16)?);
                     if reader&&let Some(value)=r.get::<_,Option<String>>(9)? {status["output"]=json!(value)}
                     Ok(PrismRun{agent_id:r.get(17)?,receipt,status,can_read_private:reader,actor_id:auth.id.clone(),parent_id:r.get(11)?,native_session:r.get(12)?,native_turn:r.get(13)?,context_window:r.get(14)?})
@@ -939,26 +1046,36 @@ impl ConversationStore {
         state_filter: Option<&str>,
         actor: &PrismActor,
     ) -> StoreResult<Vec<Value>> {
+        self.filtered_prism_runs(room, state_filter, actor, None, &[])
+    }
+
+    pub fn filtered_prism_runs(
+        &self,
+        room: &str,
+        state_filter: Option<&str>,
+        actor: &PrismActor,
+        group: Option<&str>,
+        ids: &[String],
+    ) -> StoreResult<Vec<Value>> {
         self.with_connection(|db| {
             let tx = db.unchecked_transaction()?;
             let auth = authority(&tx, room, actor)?;
             let state_filter = state_filter.map(str::trim).filter(|s| !s.is_empty());
             let mut stmt = tx.prepare(
-                "SELECT id,seat_id,session_handle,agent_id,state,posture,mode,dry_run,sandbox_id,parent_id,result_event_id,failure_code,contract_json,capability_json,created_at,updated_at,settled_at
+                "SELECT id,seat_id,session_handle,agent_id,state,posture,mode,dry_run,group_id,parent_id,result_event_id,failure_code,contract_json,capability_json,created_at,updated_at,settled_at,depends_on_json
                  FROM prism_runs
                  WHERE conversation_id=?1
                    AND (?2 IS NULL OR state=?2)
                    AND (?3 IS NULL OR id=?3 OR parent_id=?3)
+                   AND (?4 IS NULL OR group_id=?4)
+                   AND (?5 IS NULL OR id IN (SELECT value FROM json_each(?5)))
                  ORDER BY created_at DESC, id DESC
-                 LIMIT 200",
+                 LIMIT CASE WHEN ?4 IS NULL AND ?5 IS NULL THEN 200 ELSE -1 END",
             )?;
             let rows = stmt
                 .query_map(
-                    params![room, state_filter, auth.parent.as_deref()],
+                    params![room, state_filter, auth.parent.as_deref(),group,(!ids.is_empty()).then(||json!(ids).to_string())],
                     |r| {
-                        let contract: Option<Value> = r
-                            .get::<_, Option<String>>(12)?
-                            .and_then(|s| serde_json::from_str(&s).ok());
                         let capabilities: Value = r
                             .get::<_, Option<String>>(13)?
                             .and_then(|s| serde_json::from_str(&s).ok())
@@ -976,17 +1093,7 @@ impl ConversationStore {
                             "createdAtUnixMs": r.get::<_, i64>(14)?,
                             "updatedAtUnixMs": r.get::<_, i64>(15)?,
                         });
-                        if let Some(ref c) = contract {
-                            if let Some(model) = c.get("model").filter(|v| !v.is_null()) {
-                                item["model"] = model.clone();
-                            }
-                            if let Some(effort) = c.get("reasoningEffort").filter(|v| !v.is_null()) {
-                                item["reasoningEffort"] = effort.clone();
-                            }
-                        }
-                        if let Some(sandbox_id) = r.get::<_, Option<String>>(8)? {
-                            item["sandboxId"] = json!(sandbox_id);
-                        }
+                        scheduling::project(r,8,17,12,&mut item)?;
                         if let Some(parent_id) = r.get::<_, Option<String>>(9)? {
                             item["parentId"] = json!(parent_id);
                         }
@@ -1096,6 +1203,9 @@ impl ConversationStore {
                 "eventId": event_id,
                 "reason": safe_reason,
             }))
+        }).and_then(|receipt| {
+            self.release_prism_claims(None)?;
+            Ok(receipt)
         })
     }
 }
@@ -1129,25 +1239,128 @@ impl ConversationStore {
     pub fn fail_prism_run(&self, id: &str, code: &str) -> StoreResult<()> {
         self.with_connection(|db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            terminate(&tx, id, "failed", code)?;
+            terminate(&tx, id, "failed", code, None)?;
             tx.commit()?;
             Ok(())
+        })?;
+        self.release_prism_claims(None)
+    }
+
+    // SQLite and Telostate commit independently. Keep cleanup_pending set until
+    // both releases succeed so an interrupted cleanup is retried at host boot.
+    pub(super) fn release_prism_claims(&self, run: Option<&str>) -> StoreResult<()> {
+        let pending = self.with_connection(|db| {
+            let mut q = db.prepare("SELECT conversation_id,id,json_extract(contract_json,'$.handoff.taskId'),
+                json_type(contract_json,'$.writeScope')='array'
+                FROM prism_runs WHERE settled_at IS NOT NULL AND cleanup_pending=1 AND (?1 IS NULL OR id=?1)")?;
+            Ok(q.query_map([run], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,
+                r.get::<_,Option<String>>(2)?,r.get::<_,Option<bool>>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        for (room, id, handoff, claimed) in pending {
+            if let Some(task) = handoff {
+                self.release_write_scope(&room, &task)?;
+            } else if claimed == Some(true) {
+                self.release_write_scope(&room, &id)?;
+            }
+            self.with_connection(|db| {
+                db.execute("UPDATE prism_runs SET cleanup_pending=0 WHERE id=?", [&id])?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn prism_model_changed(
+        &self,
+        room: &str,
+        seat: &str,
+        native: &str,
+        model: &str,
+    ) -> StoreResult<bool> {
+        self.with_connection(|db|{
+            let prior=db.query_row("SELECT json_extract(contract_json,'$.model') FROM prism_runs WHERE conversation_id=? AND seat_id=? AND native_session_id=? AND state='completed' AND json_extract(contract_json,'$.model') IS NOT NULL ORDER BY settled_at DESC LIMIT 1",params![room,seat,native],|row|row.get::<_,String>(0)).optional()?;
+            Ok(prior.is_some_and(|old|old!=model))
+        })
+    }
+
+    pub fn reserve_direct_writer(
+        &self,
+        dispatch: &str,
+        root: &Path,
+        paths: &[String],
+    ) -> StoreResult<()> {
+        self.with_connection(|db| {
+            db.execute(
+                "INSERT INTO direct_workspace_writers(dispatch_id,repo_root,paths) VALUES(?,?,?)",
+                params![
+                    dispatch,
+                    root.to_str()
+                        .ok_or_else(|| anyhow!("invalid_working_directory"))?,
+                    serde_json::to_string(paths)?
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn release_direct_writer(&self, room: &str, id: &str) -> StoreResult<()> {
+        self.release_write_scope(room, id)?;
+        self.with_connection(|db| {
+            db.execute(
+                "DELETE FROM direct_workspace_writers WHERE dispatch_id=?",
+                [id],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn prism_writer_overlaps_runs(
+        &self,
+        room: &str,
+        root: &str,
+        paths: &[String],
+    ) -> StoreResult<(Vec<String>, bool)> {
+        self.with_connection(|db|{
+            let mut q=db.prepare("SELECT id, conversation_id, json_extract(contract_json,'$.writeScope') FROM prism_runs
+                WHERE settled_at IS NULL AND json_extract(contract_json,'$.repoRoot')=?1
+                AND json_type(contract_json,'$.writeScope')='array' ORDER BY created_at,rowid")?;
+            let overlaps=|encoded:String|->StoreResult<bool>{
+                let existing:Vec<String>=serde_json::from_str(&encoded)?;
+                Ok(paths.iter().any(|a|existing.iter().any(|b|telostate_bridge::scopes_overlap(a,b))))
+            };
+            let mut ids=Vec::new();
+            let mut external=false;
+            let mut rows=q.query([root])?;
+            while let Some(row)=rows.next()?{
+                if overlaps(row.get(2)?)? {
+                    if row.get::<_,String>(1)?==room {ids.push(row.get(0)?);}else{external=true;}
+                }
+            }
+            let mut q=db.prepare("SELECT paths FROM direct_workspace_writers WHERE repo_root=?")?;
+            for raw in q.query_map([root],|row|row.get(0))? {external|=overlaps(raw?)?;}
+            Ok((ids,external))
         })
     }
 }
 
 pub(super) fn recover(tx: &Connection) -> StoreResult<usize> {
     let ids = tx
-        .prepare("SELECT id FROM prism_runs WHERE settled_at IS NULL ORDER BY created_at,id")?
+        .prepare("SELECT id FROM prism_runs WHERE settled_at IS NULL AND state != 'suspended' ORDER BY created_at,rowid")?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<String>>>()?;
     for id in &ids {
-        terminate(tx, id, "interrupted", "host_lifecycle_interrupted")?;
+        terminate(tx, id, "interrupted", "host_lifecycle_interrupted", None)?;
     }
     Ok(ids.len())
 }
 
-fn terminate(tx: &Connection, id: &str, state: &str, code: &str) -> StoreResult<()> {
+fn terminate(
+    tx: &Connection,
+    id: &str,
+    state: &str,
+    code: &str,
+    cause: Option<&str>,
+) -> StoreResult<()> {
     let Some(meta)=tx.query_row("SELECT seat_id,agent_id,posture FROM prism_runs WHERE id=?1 AND settled_at IS NULL",[id],|r|Ok(json!({
         "kind":"dynamic-room.specialist-turn","summonId":id,"runId":id,"membershipId":r.get::<_,String>(0)?,"agentId":r.get::<_,String>(1)?,
         "posture":r.get::<_,String>(2)?,"ok":false,"failure":{"code":code}
@@ -1157,8 +1370,9 @@ fn terminate(tx: &Connection, id: &str, state: &str, code: &str) -> StoreResult<
         kind: EventPartKind::Metadata,
         content: meta.to_string(),
     }];
-    settle(
+    let event = settle_one(
         tx,
+        cause.unwrap_or(id),
         &PrismTerminal {
             run_id: id,
             state,
@@ -1171,16 +1385,41 @@ fn terminate(tx: &Connection, id: &str, state: &str, code: &str) -> StoreResult<
             rotate: None,
         },
     )?;
+    if event.is_some() && cause.is_none() {
+        scheduling::advance(tx, id, false)?;
+    }
     Ok(())
 }
 
 fn settle(tx: &Connection, end: &PrismTerminal<'_>) -> StoreResult<Option<String>> {
+    let event = settle_one(tx, end.run_id, end)?;
+    if event.is_some() {
+        scheduling::advance(tx, end.run_id, end.state == "completed")?;
+    }
+    Ok(event)
+}
+
+fn settle_one(
+    tx: &Connection,
+    trigger: &str,
+    end: &PrismTerminal<'_>,
+) -> StoreResult<Option<String>> {
     let now = now_ms();
     let event = new_id("event");
     let id = end.run_id;
     let session = end.session.map(str::trim).filter(|s| !s.is_empty());
     let turn = end.turn.map(str::trim).filter(|s| !s.is_empty());
-    if tx.execute("UPDATE prism_runs SET state=?2,failure_code=?3,private_result=?4,native_session_id=COALESCE(?5,native_session_id),native_turn_id=COALESCE(?6,native_turn_id),context_window=COALESCE(?9,context_window),result_event_id=?7,updated_at=?8,settled_at=?8,lineage_digest=NULL WHERE id=?1 AND settled_at IS NULL",params![id,end.state,end.failure_code,end.private_result,session,turn,event,now,end.context_window])?==0{return Ok(None)}
+    let isolation = end
+        .parts
+        .first()
+        .filter(|p| p.kind == EventPartKind::Metadata)
+        .and_then(|p| serde_json::from_str::<Value>(&p.content).ok())
+        .and_then(|v| v.get("isolation").filter(|r| r.is_object()).cloned());
+    let patch = match isolation {
+        Some(receipt) => json!({"opId":receipt["opId"],"isolation":receipt}),
+        None => json!({}),
+    };
+    if tx.execute("UPDATE prism_runs SET contract_json=json_patch(json_remove(contract_json,'$.launch','$.prior','$.reviewCheckpoint'),?10),state=?2,failure_code=?3,private_result=?4,native_session_id=COALESCE(?5,native_session_id),native_turn_id=COALESCE(?6,native_turn_id),context_window=COALESCE(?9,context_window),result_event_id=?7,updated_at=?8,settled_at=?8,cleanup_pending=CASE WHEN json_type(contract_json,'$.writeScope')='array' OR json_type(contract_json,'$.handoff.taskId')='text' THEN 1 ELSE 0 END,lineage_digest=NULL WHERE id=?1 AND settled_at IS NULL",params![id,end.state,end.failure_code,end.private_result,session,turn,event,now,end.context_window,patch.to_string()])?==0{return Ok(None)}
     let (room, seat, posture): (String, String, String) = tx.query_row(
         "SELECT conversation_id,seat_id,posture FROM prism_runs WHERE id=?1",
         [id],
@@ -1214,7 +1453,7 @@ fn settle(tx: &Connection, end: &PrismTerminal<'_>) -> StoreResult<Option<String
         false,
         now,
     )?;
-    tx.execute("INSERT INTO prism_wakes(run_id,conversation_id,assistant_id,designation_epoch,source_event_id,status,created_at) SELECT id,conversation_id,assistant_id,designation_epoch,result_event_id,'pending',?2 FROM prism_runs WHERE id=?1 AND mode='async' AND dry_run=0 AND COALESCE(CASE WHEN json_valid(contract_json) THEN json_extract(contract_json,'$.notifyAssistant') END, 1) != 0",params![id,now])?;
+    prism_wakes::enqueue(tx, id, &event, false, trigger)?;
     Ok(Some(event))
 }
 #[cfg(test)]
@@ -1266,6 +1505,18 @@ mod tests {
         agent: &str,
         budget: u32,
     ) -> StoreResult<PrismStart> {
+        scheduled(store, room, actor, agent, budget, None, &[])
+    }
+
+    fn scheduled(
+        store: &ConversationStore,
+        room: &str,
+        actor: &PrismActor,
+        agent: &str,
+        budget: u32,
+        group_id: Option<&str>,
+        depends_on: &[String],
+    ) -> StoreResult<PrismStart> {
         store.admit_prism_run(&PrismAdmission {
             room,
             actor,
@@ -1275,10 +1526,12 @@ mod tests {
             mode: "async",
             dry_run: false,
             posture: "speech",
-            sandbox: None,
+            group_id,
+            depends_on,
             source_ids: &[],
+            handoff: None,
             budget,
-            reserve_binding: false,
+            session_policy: PrismSessionPolicy::Isolated,
             lineage_digest: agent,
             notice: json!({"kind":"dynamic-room.summon"}),
             invitation: None,
@@ -1286,6 +1539,152 @@ mod tests {
             capabilities: json!({}),
         })
     }
+    #[test]
+    fn group_barrier_promotes_only_after_all_dependencies_and_emits_one_wake() {
+        let (store, room) = fixture();
+        let admit = |name, ids: &[String]| {
+            scheduled(
+                &store,
+                &room,
+                &PrismActor::Owner,
+                name,
+                1,
+                Some("batch"),
+                ids,
+            )
+            .unwrap()
+        };
+        let a = admit("a", &[]).receipt.run_id;
+        let b = admit("b", &[]).receipt.run_id;
+        let c = admit("c", &[a.clone(), b.clone()]);
+        assert!(c.deferred);
+        let id = &c.receipt.run_id;
+        let run = || {
+            store
+                .prism_run(&room, id, &PrismActor::Owner)
+                .unwrap()
+                .unwrap()
+                .status
+        };
+        let wakes = || {
+            store
+                .with_connection(|db| {
+                    Ok(db.query_row("SELECT count(*) FROM prism_wakes", [], |r| {
+                        r.get::<_, i64>(0)
+                    })?)
+                })
+                .unwrap()
+        };
+        let finish = |run_id: &str| {
+            store
+                .settle_prism_run(&PrismTerminal {
+                    run_id,
+                    state: "completed",
+                    failure_code: None,
+                    parts: &[NewEventPart {
+                        id: String::new(),
+                        kind: EventPartKind::Text,
+                        content: "result".into(),
+                    }],
+                    private_result: None,
+                    session: None,
+                    turn: None,
+                    context_window: None,
+                    rotate: None,
+                })
+                .unwrap()
+                .unwrap()
+        };
+        let e2 = finish(&b);
+        assert_eq!(run()["state"], "deferred");
+        assert_eq!(wakes(), 0);
+        let e1 = finish(&a);
+        assert_eq!(run()["state"], "queued");
+        assert_eq!(run()["sourceEventIds"], json!([e1, e2]));
+        assert_eq!(wakes(), 0);
+        finish(id);
+        assert_eq!(wakes(), 1);
+        assert_eq!(run()["state"], "completed");
+        let late = admit("late", &[a, b]);
+        assert!(!late.deferred);
+        assert_eq!(late.source_ids, vec![e1, e2]);
+    }
+
+    #[test]
+    fn dependency_cycles_missing_ids_and_transitive_failure() {
+        let (store, room) = fixture();
+        let admit =
+            |name, ids: &[String]| scheduled(&store, &room, &PrismActor::Owner, name, 1, None, ids);
+        let a = admit("a", &[]).unwrap().receipt.run_id;
+        let b = admit("b", std::slice::from_ref(&a)).unwrap().receipt.run_id;
+        let c = admit("c", std::slice::from_ref(&b)).unwrap().receipt.run_id;
+        assert_eq!(
+            admit("missing", &["unknown".into()])
+                .err()
+                .unwrap()
+                .to_string(),
+            "prism_run_not_found"
+        );
+        let edges = |ids: Value| {
+            store
+                .with_connection(|db| {
+                    db.execute(
+                        "UPDATE prism_runs SET depends_on_json=? WHERE id=?",
+                        params![ids.to_string(), a],
+                    )?;
+                    Ok(())
+                })
+                .unwrap()
+        };
+        edges(json!([c]));
+        assert_eq!(
+            admit("cycle", std::slice::from_ref(&a))
+                .err()
+                .unwrap()
+                .to_string(),
+            "prism_dependency_cycle"
+        );
+        edges(json!([]));
+        store.fail_prism_run(&a, "test").unwrap();
+        for id in [b, c] {
+            let status = store
+                .prism_run(&room, &id, &PrismActor::Owner)
+                .unwrap()
+                .unwrap()
+                .status;
+            assert_eq!(status["state"], "cancelled");
+            assert_eq!(status["failureCode"], "prism_dependency_failed");
+        }
+        assert_eq!(
+            admit("late", &[a]).err().unwrap().to_string(),
+            "prism_dependency_failed"
+        );
+    }
+
+    #[test]
+    fn upgrade_preserves_old_run_data_and_referencing_wakes() {
+        let (store, room) = fixture();
+        let id = start(&store, &room, &PrismActor::Owner, "prior", 1)
+            .unwrap()
+            .receipt
+            .run_id;
+        store.fail_prism_run(&id, "kept").unwrap();
+        store.with_connection(|db|{
+            let old=RUN_TABLE.replace("'deferred',","").replace("'reviewing','suspended',","").replace("  group_id TEXT, depends_on_json TEXT,","").replace("IF NOT EXISTS prism_runs","prior_runs");
+            db.execute_batch("PRAGMA foreign_keys=OFF;")?;
+            db.execute_batch(&old)?;
+            let names:String=db.query_row("SELECT group_concat(name,',') FROM pragma_table_info('prior_runs')",[],|r|r.get(0))?;
+            db.execute_batch(&format!("INSERT INTO prior_runs SELECT {names} FROM prism_runs; DROP TABLE prism_runs; ALTER TABLE prior_runs RENAME TO prism_runs; PRAGMA foreign_keys=ON;"))?;
+            assert!(db.execute("UPDATE prism_runs SET state='deferred'",[]).is_err());
+            for _ in 0..2{initialize_schema(db)?;}
+            let kept:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM prism_runs r JOIN prism_wakes w ON w.run_id=r.id WHERE r.id=? AND w.source_event_id=r.result_event_id AND r.failure_code='kept' AND group_id IS NULL AND depends_on_json IS NULL)",[&id],|r|r.get(0))?;
+            assert!(kept);
+            assert!(db.query_row("PRAGMA foreign_keys",[],|r|r.get::<_,bool>(0))?);
+            for state in ["deferred","reviewing","suspended"]{assert_eq!(db.execute("UPDATE prism_runs SET state=?",[state])?,1);}
+            Ok(())
+        }).unwrap();
+    }
+
     fn child(store: &ConversationStore, start: &PrismStart, name: &str) -> PrismActor {
         assert!(
             store

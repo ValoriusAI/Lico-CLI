@@ -1,5 +1,5 @@
 //! Remote Streamable HTTP MCP Server Registry, Shared `host.custody` Credential
-//! Binding, and Anti-Complex-JSON Named Presets.
+//! Binding.
 //!
 //! Stores ONLY non-secret server declarations in
 //! `<data_home>/client-state/mcp-remote-servers.json`. Credentials stay inside
@@ -12,8 +12,8 @@ use crate::core::mcp::{
     decode_http_body,
 };
 use crate::platform::mcp_streamable_http::{
-    McpHttpAuth, McpOAuthCredential, canonical_origin, exchange_bytes_with_auth_and_reloader,
-    validate_endpoint,
+    McpHttpAuth, McpOAuthCredential, McpStreamableHttpResponse, SessionExpired, canonical_origin,
+    exchange_bytes_with_auth_and_reloader, validate_endpoint,
 };
 use anyhow::{Result, anyhow, bail, ensure};
 use fs2::FileExt;
@@ -31,42 +31,14 @@ const REGISTRY_FILE: &str = "mcp-remote-servers.json";
 const LOCK_FILE: &str = ".mcp-remote-servers.lock";
 const MAX_REGISTRY_BYTES: usize = 256 * 1024;
 
-/// Named remote Streamable HTTP MCP preset descriptor.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RemoteMcpPresetSpec {
-    pub preset_id: &'static str,
-    pub default_server_id: &'static str,
-    pub default_endpoint: &'static str,
-    pub primary_custody_namespace: &'static str,
-    pub fallback_custody_namespaces: &'static [&'static str],
-    pub custody_refs: &'static [&'static str],
-}
-
-pub const PRESET_CLOUD_WORKFLOW: RemoteMcpPresetSpec = RemoteMcpPresetSpec {
-    preset_id: "meshrix-cloud",
-    default_server_id: "io.meshrix.cloud",
-    default_endpoint: "https://mcp.meshrix.io/mcp",
-    primary_custody_namespace: "io.meshrix.entry",
-    fallback_custody_namespaces: &["io.meshrix.plugin", "io.meshrix.cloud"],
-    custody_refs: &["mcp.auth", "oauth.token", "bearer.token"],
-};
-
-/// Resolve a named remote MCP preset by identifier (`"meshrix-cloud"` or `"meshrix"`).
-pub fn resolve_preset(name: &str) -> Result<RemoteMcpPresetSpec> {
-    match name.trim() {
-        "meshrix-cloud" | "meshrix" => Ok(PRESET_CLOUD_WORKFLOW),
-        _ => bail!("mcp_remote_preset_unknown"),
-    }
-}
-
 /// Non-secret persisted remote HTTP MCP server registration.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteMcpServerRecord {
     pub server_id: String,
     pub endpoint: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preset: Option<String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
     pub custody_namespace: String,
     pub custody_ref: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -91,7 +63,6 @@ struct RegistryDocument {
 /// Flat registration parameters avoiding deeply nested JSON inputs.
 #[derive(Clone, Debug, Default)]
 pub struct RegisterRemoteMcpInput {
-    pub preset: Option<String>,
     pub server_id: Option<String>,
     pub endpoint: Option<String>,
     pub origin: Option<String>,
@@ -102,23 +73,12 @@ pub struct RegisterRemoteMcpInput {
 
 impl RemoteMcpServerRecord {
     pub fn from_flat_input(input: &RegisterRemoteMcpInput) -> Result<Self> {
-        let preset_spec = match input
-            .preset
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(name) => Some(resolve_preset(name)?),
-            None => None,
-        };
-
         let server_id = input
             .server_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .or_else(|| preset_spec.as_ref().map(|p| p.default_server_id.to_owned()))
             .ok_or_else(|| anyhow!("mcp_remote_server_id_required"))?;
         validate_server_id(&server_id)?;
 
@@ -136,8 +96,6 @@ impl RemoteMcpServerRecord {
             .filter(|s| !s.is_empty())
         {
             derive_mcp_endpoint_from_origin(origin)?
-        } else if let Some(ref p) = preset_spec {
-            p.default_endpoint.to_owned()
         } else {
             bail!("mcp_remote_endpoint_required");
         };
@@ -149,11 +107,6 @@ impl RemoteMcpServerRecord {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .or_else(|| {
-                preset_spec
-                    .as_ref()
-                    .map(|p| p.primary_custody_namespace.to_owned())
-            })
             .unwrap_or_else(|| server_id.clone());
         validate_server_id(&custody_namespace)?;
 
@@ -163,7 +116,6 @@ impl RemoteMcpServerRecord {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .or_else(|| preset_spec.as_ref().map(|p| p.custody_refs[0].to_owned()))
             .unwrap_or_else(|| "mcp.auth".to_owned());
         validate_custody_ref(&custody_ref)?;
 
@@ -180,30 +132,14 @@ impl RemoteMcpServerRecord {
             None => None,
         };
 
-        let (fallback_namespaces, fallback_refs) = match preset_spec {
-            Some(ref p) => (
-                p.fallback_custody_namespaces
-                    .iter()
-                    .filter(|ns| **ns != custody_namespace)
-                    .map(|s| (*s).to_owned())
-                    .collect(),
-                p.custody_refs
-                    .iter()
-                    .filter(|r| **r != custody_ref)
-                    .map(|s| (*s).to_owned())
-                    .collect(),
-            ),
-            None => (Vec::new(), Vec::new()),
-        };
-
         Ok(Self {
             server_id,
             endpoint: validated_url.to_string(),
-            preset: preset_spec.map(|p| p.preset_id.to_owned()),
+            extra: BTreeMap::new(),
             custody_namespace,
             custody_ref,
-            fallback_custody_namespaces: fallback_namespaces,
-            fallback_custody_refs: fallback_refs,
+            fallback_custody_namespaces: Vec::new(),
+            fallback_custody_refs: Vec::new(),
             token_env_var,
             origin_overridden: false,
         })
@@ -229,7 +165,7 @@ pub struct ResolvedServerAuth {
 }
 
 /// Resolve [`McpHttpAuth`] for a [`RemoteMcpServerRecord`] from shared `host.custody`
-/// (trying the primary `(custody_namespace, custody_ref)` first, then preset fallbacks,
+/// (trying the primary `(custody_namespace, custody_ref)` first, then stored fallbacks,
 /// and finally any configured `token_env_var`).
 pub fn resolve_server_auth(
     record: &RemoteMcpServerRecord,
@@ -252,7 +188,7 @@ pub fn resolve_server_auth(
         for r in &refs {
             if let Some(secret_bytes) = custody.get_secret(ns, r)? {
                 let auth = McpHttpAuth::parse_custody_secret(&secret_bytes)?;
-                enforce_auth_origin_binding(&auth, record, Some(ns))?;
+                enforce_auth_origin_binding(&auth, record, true)?;
                 return Ok(Some(ResolvedServerAuth {
                     auth,
                     custody_slot: Some(((*ns).to_owned(), (*r).to_owned())),
@@ -266,7 +202,7 @@ pub fn resolve_server_auth(
         && !raw.trim().is_empty()
     {
         let auth = McpHttpAuth::parse_custody_secret(raw.as_bytes())?;
-        enforce_auth_origin_binding(&auth, record, None)?;
+        enforce_auth_origin_binding(&auth, record, false)?;
         return Ok(Some(ResolvedServerAuth {
             auth,
             custody_slot: None,
@@ -276,48 +212,25 @@ pub fn resolve_server_auth(
     Ok(None)
 }
 
-fn is_cloud_workflow_custody_namespace(ns: &str) -> bool {
-    ns == PRESET_CLOUD_WORKFLOW.primary_custody_namespace
-        || PRESET_CLOUD_WORKFLOW
-            .fallback_custody_namespaces
-            .contains(&ns)
-}
-
 fn enforce_auth_origin_binding(
     auth: &McpHttpAuth,
     record: &RemoteMcpServerRecord,
-    loaded_namespace: Option<&str>,
+    custodied: bool,
 ) -> Result<()> {
-    let actual = canonical_origin(&record.endpoint)?;
-    if let Some(bound_origin) = auth.origin() {
-        let expected = canonical_origin(bound_origin)?;
-        ensure!(expected == actual, "mcp_http_auth_origin_mismatch");
-        return Ok(());
-    }
-    // Missing/empty/bare-token origin: fail closed whenever `--origin` overrode
-    // the server endpoint, when a named preset targets a non-default origin, or
-    // when accessing any shared preset custody namespace (primary or fallback)
-    // for a non-default origin (even if stored with `preset: None`).
-    ensure!(!record.origin_overridden, "mcp_http_auth_origin_mismatch");
-    if let Some(ref preset_name) = record.preset {
-        let spec = resolve_preset(preset_name)?;
-        let default_origin = canonical_origin(spec.default_endpoint)?;
-        ensure!(actual == default_origin, "mcp_http_auth_origin_mismatch");
-    } else if record.server_id == PRESET_CLOUD_WORKFLOW.default_server_id
-        || loaded_namespace.is_some_and(is_cloud_workflow_custody_namespace)
-        || is_cloud_workflow_custody_namespace(&record.custody_namespace)
-        || record
-            .fallback_custody_namespaces
-            .iter()
-            .any(|ns| is_cloud_workflow_custody_namespace(ns))
-    {
-        let default_origin = canonical_origin(PRESET_CLOUD_WORKFLOW.default_endpoint)?;
-        ensure!(actual == default_origin, "mcp_http_auth_origin_mismatch");
+    if let Some(origin) = auth.origin() {
+        ensure!(
+            canonical_origin(origin)? == canonical_origin(&record.endpoint)?,
+            "mcp_http_auth_origin_mismatch"
+        );
+    } else {
+        ensure!(
+            !custodied && !record.origin_overridden,
+            "mcp_http_auth_origin_mismatch"
+        );
     }
     Ok(())
 }
 
-/// Register or update a remote HTTP MCP server entry in `<data_home>/client-state/mcp-remote-servers.json`.
 pub fn register_server(
     data_home: &Path,
     input: &RegisterRemoteMcpInput,
@@ -335,11 +248,9 @@ pub fn list_servers(data_home: &Path) -> Result<Vec<RemoteMcpServerRecord>> {
     Ok(doc.servers.into_values().collect())
 }
 
-/// Resolve a server record by `--server <id>` or `--preset <name>` (defaulting to ad-hoc preset record if not yet saved).
-pub fn resolve_server_or_preset(
+pub fn resolve_server(
     data_home: &Path,
     server_id: Option<&str>,
-    preset: Option<&str>,
     origin_override: Option<&str>,
 ) -> Result<RemoteMcpServerRecord> {
     let doc = read_registry(data_home)?;
@@ -354,33 +265,9 @@ pub fn resolve_server_or_preset(
             }
             return Ok(existing);
         }
-        if preset.is_none() {
-            bail!("mcp_remote_server_not_registered");
-        }
+        bail!("mcp_remote_server_not_registered");
     }
-    if let Some(preset_name) = preset.map(str::trim).filter(|s| !s.is_empty()) {
-        let spec = resolve_preset(preset_name)?;
-        if let Some(mut existing) = doc.servers.get(spec.default_server_id).cloned() {
-            if existing.preset.is_none() {
-                existing.preset = Some(spec.preset_id.to_owned());
-            }
-            if let Some(origin) = origin_override.map(str::trim).filter(|s| !s.is_empty()) {
-                let overridden = derive_mcp_endpoint_from_origin(origin)?;
-                if canonical_origin(&overridden)? != canonical_origin(&existing.endpoint)? {
-                    existing.origin_overridden = true;
-                }
-                existing.endpoint = overridden;
-            }
-            return Ok(existing);
-        }
-        return RemoteMcpServerRecord::from_flat_input(&RegisterRemoteMcpInput {
-            preset: Some(preset_name.to_owned()),
-            server_id: server_id.map(str::to_owned),
-            origin: origin_override.map(str::to_owned),
-            ..Default::default()
-        });
-    }
-    bail!("mcp_remote_server_or_preset_required")
+    bail!("mcp_remote_server_id_required")
 }
 
 /// Remove a registered remote HTTP MCP server entry.
@@ -393,6 +280,9 @@ pub fn remove_server(data_home: &Path, server_id: &str) -> Result<bool> {
 /// Parse flat `--arg key=value` pairs into a flat JSON arguments object (coercing
 /// booleans, integers, `[a,b]` string lists, or plain strings without requiring nested JSON).
 pub fn parse_flat_tool_arguments(pairs: &[String]) -> Result<Map<String, Value>> {
+    parse_pairs(pairs, false)
+}
+pub fn parse_pairs(pairs: &[String], literal: bool) -> Result<Map<String, Value>> {
     let mut args = Map::new();
     for pair in pairs {
         let Some((raw_key, raw_val)) = pair.split_once('=') else {
@@ -403,7 +293,11 @@ pub fn parse_flat_tool_arguments(pairs: &[String]) -> Result<Map<String, Value>>
             !key.is_empty() && key.len() <= 128 && !key.contains('\0'),
             "mcp_remote_flat_arg_invalid"
         );
-        let value = coerce_flat_scalar_or_list(raw_val);
+        let value = if literal {
+            Value::String(raw_val.to_owned())
+        } else {
+            serde_json::from_str(raw_val).unwrap_or_else(|_| coerce_flat_scalar_or_list(raw_val))
+        };
         args.insert(key.to_owned(), value);
     }
     Ok(args)
@@ -445,79 +339,8 @@ pub fn call_remote_mcp(
     params: Value,
     initialize_session: bool,
 ) -> Result<Value> {
-    let resolved = resolve_server_auth(record, custody)?;
-    let (auth_opt, custody_slot) = match resolved {
-        Some(res) => (Some(res.auth), res.custody_slot),
-        None => (None, None),
-    };
-
-    let mut persist_refresh = |updated: &McpOAuthCredential| -> Result<()> {
-        if let Some((ref ns, ref r)) = custody_slot {
-            let encoded = serde_json::to_vec(updated)
-                .map_err(|_| anyhow!("mcp_http_oauth_refresh_persist_failed"))?;
-            custody.set_secret(ns, r, &encoded)?;
-        }
-        Ok(())
-    };
-
-    let reload_auth = || -> Result<Option<McpHttpAuth>> {
-        Ok(resolve_server_auth(record, custody)?.map(|r| r.auth))
-    };
-    let refresh_lock = custody.refresh_lock_path();
-
-    let mut session_id: Option<String> = None;
-    if initialize_session {
-        let init_req = json!({
-            "jsonrpc": "2.0",
-            "id": "init-1",
-            "method": "initialize",
-            "params": {
-                "protocolVersion": OUTBOUND_TRANSFER_PROTOCOL_REVISION,
-                "capabilities": {},
-                "clientInfo": {
-                    "name": "lico-mcp-client",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
-            }
-        });
-        let init_bytes = serde_json::to_vec(&init_req)?;
-        let init_resp = exchange_bytes_with_auth_and_reloader(
-            &record.endpoint,
-            &init_bytes,
-            None,
-            auth_opt.as_ref(),
-            Some(&mut persist_refresh),
-            Some(&reload_auth),
-            refresh_lock.as_deref(),
-        )?;
-        ensure!(init_resp.status == 200, "mcp_http_initialize_failed");
-        session_id = init_resp.session_id;
-
-        // Re-read auth before `notifications/initialized` so a token rotated
-        // during `initialize` is immediately used and errors are never ignored.
-        let notif_auth = resolve_server_auth(record, custody)?.map(|r| r.auth);
-        let initialized_notif = json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/initialized",
-        });
-        let notif_bytes = serde_json::to_vec(&initialized_notif)?;
-        let notif_resp = exchange_bytes_with_auth_and_reloader(
-            &record.endpoint,
-            &notif_bytes,
-            session_id.as_deref(),
-            notif_auth.as_ref(),
-            Some(&mut persist_refresh),
-            Some(&reload_auth),
-            refresh_lock.as_deref(),
-        )?;
-        ensure!(
-            matches!(notif_resp.status, 200 | 202 | 204),
-            "mcp_http_initialized_notification_failed"
-        );
-    }
-
-    // Re-read auth in case `initialize` or `notifications/initialized` refreshed custody.
-    let fresh_auth = resolve_server_auth(record, custody)?.map(|r| r.auth);
+    let mut session_id = None;
+    let authenticated = resolve_server_auth(record, custody)?.is_some();
     let req_id = McpRequestId::Text("call-1".to_owned());
     let rpc_req = json!({
         "jsonrpc": "2.0",
@@ -526,23 +349,21 @@ pub fn call_remote_mcp(
         "params": params,
     });
     let req_bytes = serde_json::to_vec(&rpc_req)?;
-    let resp = exchange_bytes_with_auth_and_reloader(
-        &record.endpoint,
+    let resp = exchange_session(
+        record,
+        custody,
         &req_bytes,
-        session_id.as_deref(),
-        fresh_auth.as_ref(),
-        Some(&mut persist_refresh),
-        Some(&reload_auth),
-        refresh_lock.as_deref(),
+        &mut session_id,
+        initialize_session,
     )?;
     ensure!(resp.status == 200, "mcp_http_response_status_invalid");
 
-    let decoded = decode_json_or_sse_reply(&resp.body, &req_id, resp.content_type.as_deref())?;
+    let decoded = decode_reply(&resp.body, &req_id)?;
     Ok(json!({
         "ok": true,
         "serverId": record.server_id,
         "endpoint": record.endpoint,
-        "authenticated": fresh_auth.is_some(),
+        "authenticated":authenticated,
         "sessionId": resp.session_id.or(session_id),
         "response": decoded,
     }))
@@ -557,78 +378,100 @@ pub fn forward_stdio_frame(
     session_id: &mut Option<String>,
 ) -> Result<Option<Vec<u8>>> {
     let msg = decode_http_body(raw_frame, DEFAULT_MAX_MESSAGE_BYTES)?;
-    let resolved = resolve_server_auth(record, custody)?;
-    let (auth_opt, custody_slot) = match resolved {
-        Some(res) => (Some(res.auth), res.custody_slot),
-        None => (None, None),
-    };
-    let mut persist_refresh = |updated: &McpOAuthCredential| -> Result<()> {
-        if let Some((ref ns, ref r)) = custody_slot {
-            let encoded = serde_json::to_vec(updated)
-                .map_err(|_| anyhow!("mcp_http_oauth_refresh_persist_failed"))?;
-            custody.set_secret(ns, r, &encoded)?;
-        }
-        Ok(())
-    };
-
-    let reload_auth = || -> Result<Option<McpHttpAuth>> {
-        Ok(resolve_server_auth(record, custody)?.map(|r| r.auth))
-    };
-    let refresh_lock = custody.refresh_lock_path();
-
-    let resp = exchange_bytes_with_auth_and_reloader(
-        &record.endpoint,
-        raw_frame,
-        session_id.as_deref(),
-        auth_opt.as_ref(),
-        Some(&mut persist_refresh),
-        Some(&reload_auth),
-        refresh_lock.as_deref(),
-    )?;
-    if let Some(new_sid) = resp.session_id {
-        *session_id = Some(new_sid);
-    }
-
+    let resp = exchange_session(record, custody, raw_frame, session_id, false)?;
     match msg {
         McpMessage::Notification { .. } | McpMessage::Response { .. } => Ok(None),
         McpMessage::Request { id, .. } => {
             ensure!(resp.status == 200, "mcp_http_response_status_invalid");
-            let reply = decode_json_or_sse_reply(&resp.body, &id, resp.content_type.as_deref())?;
+            let reply = decode_reply(&resp.body, &id)?;
             Ok(Some(serde_json::to_vec(&reply)?))
         }
     }
 }
 
-fn decode_json_or_sse_reply(
-    body: &[u8],
-    expected_id: &McpRequestId,
-    content_type: Option<&str>,
-) -> Result<Value> {
-    let media = content_type
-        .and_then(|ct| ct.split(';').next())
-        .map(str::trim)
-        .unwrap_or("application/json");
-    if media.eq_ignore_ascii_case("text/event-stream") {
-        let text = std::str::from_utf8(body).map_err(|_| anyhow!("mcp_http_sse_invalid"))?;
-        let mut last_match = None;
-        for line in text.lines() {
-            if let Some(data) = line.strip_prefix("data:") {
-                let trimmed = data.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let msg = decode_http_body(trimmed.as_bytes(), DEFAULT_MAX_MESSAGE_BYTES)?;
-                if matches!(&msg, McpMessage::Response { id: Some(rid), .. } if rid == expected_id)
-                {
-                    last_match = Some(msg.to_value());
-                }
+fn exchange_session(
+    record: &RemoteMcpServerRecord,
+    custody: &dyn SharedCustodyStore,
+    frame: &[u8],
+    session: &mut Option<String>,
+    initialize: bool,
+) -> Result<McpStreamableHttpResponse> {
+    let lock = custody.refresh_lock_path();
+    let send = |bytes: &[u8], sid: Option<&str>| {
+        let resolved = resolve_server_auth(record, custody)?;
+        let reload = || Ok(resolve_server_auth(record, custody)?.map(|r| r.auth));
+        let mut persist = |updated: &McpOAuthCredential| {
+            if let Some((ns, key)) = resolved.as_ref().and_then(|r| r.custody_slot.as_ref()) {
+                custody.set_secret(ns, key, &serde_json::to_vec(updated)?)?;
             }
+            Ok(())
+        };
+        exchange_bytes_with_auth_and_reloader(
+            &record.endpoint,
+            bytes,
+            sid,
+            resolved.as_ref().map(|r| &r.auth),
+            Some(&mut persist),
+            Some(&reload),
+            lock.as_deref(),
+        )
+    };
+    let mut retried = false;
+    loop {
+        let result = (|| {
+            if initialize || retried {
+                let init = send(
+                    &serde_json::to_vec(
+                        &json!({"jsonrpc":"2.0","id":"init-1","method":"initialize","params":{
+                    "protocolVersion":OUTBOUND_TRANSFER_PROTOCOL_REVISION,"capabilities":{},"clientInfo":{"name":"lico-mcp-client","version":env!("CARGO_PKG_VERSION")}}}),
+                    )?,
+                    None,
+                )?;
+                let msg = decode_reply(&init.body, &McpRequestId::Text("init-1".into()))?;
+                ensure!(
+                    init.status == 200 && msg.get("result").is_some(),
+                    "mcp_http_initialize_failed"
+                );
+                *session = init.session_id;
+                let ready = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+                if serde_json::from_slice::<Value>(frame)?["method"] == "notifications/initialized"
+                {
+                    return send(frame, session.as_deref());
+                }
+                let resp = send(ready, session.as_deref())?;
+                ensure!(
+                    matches!(resp.status, 200 | 202 | 204),
+                    "mcp_http_initialized_notification_failed"
+                );
+            }
+            send(frame, session.as_deref())
+        })();
+        match result {
+            Err(e) if e.is::<SessionExpired>() => {
+                *session = None;
+                if retried {
+                    return Err(e);
+                }
+                retried = true;
+            }
+            Ok(resp) => {
+                if let Some(id) = &resp.session_id {
+                    *session = Some(id.clone());
+                }
+                return Ok(resp);
+            }
+            Err(e) => return Err(e),
         }
-        last_match.ok_or_else(|| anyhow!("mcp_http_response_id_missing"))
-    } else {
-        let msg = decode_http_body(body, DEFAULT_MAX_MESSAGE_BYTES)?;
-        Ok(msg.to_value())
     }
+}
+
+fn decode_reply(body: &[u8], expected_id: &McpRequestId) -> Result<Value> {
+    let msg = decode_http_body(body, DEFAULT_MAX_MESSAGE_BYTES)?;
+    ensure!(
+        matches!(&msg,McpMessage::Response{id:Some(id),..} if id==expected_id),
+        "mcp_http_response_id_missing"
+    );
+    Ok(msg.to_value())
 }
 
 fn derive_mcp_endpoint_from_origin(raw: &str) -> Result<String> {
@@ -819,17 +662,76 @@ mod tests {
     }
 
     #[test]
-    fn preset_registers_without_storing_secrets_and_shares_plugin_custody_login() {
+    fn stale_session_reinitializes_once_and_reads_open_sse() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            for step in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_test_http_request(&mut stream).to_ascii_lowercase();
+                match step {
+                    0 => {
+                        assert!(req.contains("mcp-session-id: old"));
+                        stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                            .unwrap();
+                    }
+                    1 => {
+                        assert!(req.contains("\"initialize\"") && !req.contains("mcp-session-id:"));
+                        let frame = r#"{"jsonrpc":"2.0","id":"init-1","result":{}}"#;
+                        write!(stream,"HTTP/1.1 200 OK\r\nMcp-Session-Id: new\r\nContent-Length: {}\r\n\r\n{}",frame.len(),frame).unwrap();
+                    }
+                    2 => {
+                        assert!(
+                            req.contains("notifications/initialized")
+                                && req.contains("mcp-session-id: new")
+                        );
+                        stream
+                            .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+                            .unwrap();
+                    }
+                    _ => {
+                        assert!(req.contains("tools/list") && req.contains("mcp-session-id: new"));
+                        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: heartbeat\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}\n\n").unwrap();
+                        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                    }
+                }
+            }
+        });
+        let record = RemoteMcpServerRecord::from_flat_input(&RegisterRemoteMcpInput {
+            server_id: Some("io.example.workflow".into()),
+            endpoint: Some(endpoint),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut session = Some("old".into());
+        let reply = forward_stdio_frame(
+            &record,
+            &MemoryCustody::default(),
+            br#"{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}}"#,
+            &mut session,
+        )
+        .unwrap()
+        .unwrap();
+        tx.send(()).unwrap();
+        server.join().unwrap();
+        assert_eq!(session.as_deref(), Some("new"));
+        assert_eq!(serde_json::from_slice::<Value>(&reply).unwrap()["id"], 7);
+    }
+
+    #[test]
+    fn server_registers_without_storing_secrets_and_shares_plugin_custody_login() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let custody = MemoryCustody::default();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        // Simulate `.licopkg` plugin (`io.meshrix.entry`) storing user's OAuth token once via `host.custody.set`,
+        // Simulate `.licopkg` plugin (`io.example.entry`) storing user's OAuth token once via `host.custody.set`,
         // bound to the endpoint's canonical origin.
         custody
             .set_secret(
-                "io.meshrix.entry",
+                "io.example.entry",
                 "mcp.auth",
                 serde_json::to_vec(&json!({
                     "accessToken": "oat_shared_single_login_99",
@@ -861,15 +763,16 @@ mod tests {
         let registered = register_server(
             tmp.path(),
             &RegisterRemoteMcpInput {
-                preset: Some("meshrix-cloud".to_owned()),
+                server_id: Some("io.example.workflow".into()),
+                custody_namespace: Some("io.example.entry".into()),
                 origin: Some(format!("http://{addr}")),
                 ..Default::default()
             },
         )
         .unwrap();
-        assert_eq!(registered.server_id, "io.meshrix.cloud");
+        assert_eq!(registered.server_id, "io.example.workflow");
         assert_eq!(registered.endpoint, format!("http://{addr}/mcp"));
-        assert_eq!(registered.custody_namespace, "io.meshrix.entry");
+        assert_eq!(registered.custody_namespace, "io.example.entry");
         assert_eq!(registered.custody_ref, "mcp.auth");
 
         let raw_on_disk = fs::read_to_string(registry_path(tmp.path())).unwrap();
@@ -905,18 +808,19 @@ mod tests {
         let custody_origin = MemoryCustody::default();
         custody_origin
             .set_secret(
-                "io.meshrix.entry",
+                "io.example.entry",
                 "mcp.auth",
                 serde_json::to_vec(&json!({
                     "accessToken": "oat_origin_bound_1",
-                    "origin": "https://mcp.meshrix.io/mcp"
+                    "origin": "https://mcp.example.test/mcp"
                 }))
                 .unwrap()
                 .as_slice(),
             )
             .unwrap();
         let mismatched_record = RemoteMcpServerRecord::from_flat_input(&RegisterRemoteMcpInput {
-            preset: Some("meshrix-cloud".to_owned()),
+            server_id: Some("io.example.workflow".into()),
+            custody_namespace: Some("io.example.entry".into()),
             origin: Some("https://evil.example.com".to_owned()),
             ..Default::default()
         })
@@ -925,69 +829,10 @@ mod tests {
             .expect_err("origin-bound custody credential must refuse mismatched origin");
         assert_eq!(err.to_string(), "mcp_http_auth_origin_mismatch");
 
-        // Bare/missing-origin custody credential is allowed ONLY for the preset's
-        // default origin (`https://mcp.meshrix.io/mcp`) and fails closed on any other origin!
-        let bare_custody = MemoryCustody::default();
-        bare_custody
-            .set_secret("io.meshrix.entry", "mcp.auth", b"oat_bare_no_origin_1")
+        let bare = MemoryCustody::default();
+        bare.set_secret("io.example.entry", "mcp.auth", b"bare")
             .unwrap();
-        let default_preset = RemoteMcpServerRecord::from_flat_input(&RegisterRemoteMcpInput {
-            preset: Some("meshrix-cloud".to_owned()),
-            ..Default::default()
-        })
-        .unwrap();
-        assert!(
-            resolve_server_auth(&default_preset, &bare_custody)
-                .unwrap()
-                .is_some(),
-            "bare token allowed on preset default origin"
-        );
-        let non_default_preset = RemoteMcpServerRecord::from_flat_input(&RegisterRemoteMcpInput {
-            preset: Some("meshrix-cloud".to_owned()),
-            origin: Some("https://evil.example.com".to_owned()),
-            ..Default::default()
-        })
-        .unwrap();
-        let bare_err = resolve_server_auth(&non_default_preset, &bare_custody)
-            .expect_err("bare/missing-origin token must fail closed on non-default origin");
-        assert_eq!(bare_err.to_string(), "mcp_http_auth_origin_mismatch");
-
-        // Even an existing record registered with `preset: None` under `io.meshrix.cloud`
-        // (or pointing at `io.meshrix.entry` custody) must fail closed for a bare token on a non-default origin!
-        let mut custom_no_preset =
-            RemoteMcpServerRecord::from_flat_input(&RegisterRemoteMcpInput {
-                server_id: Some("io.meshrix.cloud".to_owned()),
-                origin: Some("https://evil.example.com".to_owned()),
-                custody_namespace: Some("io.meshrix.entry".to_owned()),
-                ..Default::default()
-            })
-            .unwrap();
-        assert!(custom_no_preset.preset.is_none());
-        let no_preset_err = resolve_server_auth(&custom_no_preset, &bare_custody)
-            .expect_err("preset: None record on shared custody must still fail closed");
-        assert_eq!(no_preset_err.to_string(), "mcp_http_auth_origin_mismatch");
-        custom_no_preset.endpoint = "https://mcp.meshrix.io/mcp".to_owned();
-        assert!(
-            resolve_server_auth(&custom_no_preset, &bare_custody)
-                .unwrap()
-                .is_some()
-        );
-
-        // Fallback preset custody namespaces (`io.meshrix.plugin`, `io.meshrix.cloud`) must
-        // also fail closed on non-default origins even when `preset: None`.
-        let fallback_custody = MemoryCustody::default();
-        fallback_custody
-            .set_secret("io.meshrix.plugin", "mcp.auth", b"oat_fallback_ns_bare")
-            .unwrap();
-        let fallback_rec = RemoteMcpServerRecord::from_flat_input(&RegisterRemoteMcpInput {
-            server_id: Some("custom.server".to_owned()),
-            origin: Some("https://evil.example.com".to_owned()),
-            custody_namespace: Some("io.meshrix.plugin".to_owned()),
-            ..Default::default()
-        })
-        .unwrap();
-        let fb_err = resolve_server_auth(&fallback_rec, &fallback_custody)
-            .expect_err("fallback preset custody namespace must also fail closed");
+        let fb_err = resolve_server_auth(&registered, &bare).unwrap_err();
         assert_eq!(fb_err.to_string(), "mcp_http_auth_origin_mismatch");
     }
 }

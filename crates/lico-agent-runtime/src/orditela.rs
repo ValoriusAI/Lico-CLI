@@ -6,7 +6,7 @@
 //!
 //! Default behavior preserves the user's real runtime environment
 //! (`EnvPolicy::Inherit`) while supporting OS filesystem write-boundary guards
-//! (`WriteBoundary::ConfinedRoot` / `CowSnapshot`), dynamic memory limits,
+//! (`WriteBoundary::ConfinedRoot`), dynamic memory limits,
 //! durable `yield` / `resume`, single-ledger `InDoubt` effect reconciliation,
 //! and bounded `GraphPolicy` / `WasmPolicy` evaluation.
 
@@ -467,7 +467,7 @@ mod bridge_impl {
                 .map_err(|e| anyhow!("orditela_kernel_open_failed: {e}"))?;
             let cap_root = match &spec.write_boundary {
                 WriteBoundary::ConfinedRoot { writable_root, .. } => Some(writable_root.clone()),
-                WriteBoundary::CowSnapshot { workspace_root, .. } => Some(workspace_root.clone()),
+                WriteBoundary::OverlaySlot { workspace_root } => Some(workspace_root.clone()),
                 WriteBoundary::Unrestricted => None,
             };
             let cap = kernel.mint_root_cap(host_rights::ALL, cap_root);
@@ -979,3 +979,5 @@ mod bridge_impl {
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub use bridge_impl::*;
+
+pub mod extension_defense;

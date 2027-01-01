@@ -76,6 +76,17 @@ pub(super) fn handle_serve(command: AdmittedCommand) -> Result<CliExecution> {
     }
 }
 
+pub(super) fn handle_ui_notices(command: AdmittedCommand) -> Result<CliExecution> {
+    let root = PathBuf::from(command.required_text("data-root"));
+    let plugin = command.required_text("package-id");
+    match HostBridgeSupervisor::open(&root, None).and_then(|s| s.notices(plugin)) {
+        Ok(notices) => Ok(CliExecution::Json(
+            json!({"isError":false,"notices":notices}),
+        )),
+        Err(e) => Ok(CliExecution::Json(failure_envelope(&e))),
+    }
+}
+
 /// `extension-host ui-catalog <data-root>` — list installed & enabled UI plugins.
 pub(super) fn handle_ui_catalog(command: AdmittedCommand) -> Result<CliExecution> {
     let root = PathBuf::from(command.required_text("data-root"));

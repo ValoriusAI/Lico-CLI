@@ -1,5 +1,39 @@
 use super::*;
 
+/// Decide under the settlement write lock. The kick is claimed after commit.
+pub(super) fn enqueue(
+    tx: &Connection,
+    id: &str,
+    event: &str,
+    suspended: bool,
+    cause: &str,
+) -> StoreResult<()> {
+    let inserted=tx.execute("INSERT OR IGNORE INTO prism_wakes(run_id,conversation_id,assistant_id,designation_epoch,source_event_id,status,created_at)
+        SELECT r.id,r.conversation_id,r.assistant_id,r.designation_epoch,?2,'pending',?3 FROM prism_runs r
+        WHERE r.id=?1 AND r.mode='async' AND r.assistant_id<>'' AND r.dry_run=0
+        AND COALESCE(json_extract(r.contract_json,'$.notifyAssistant'),1) != 0
+        AND (?4 OR r.group_id IS NULL OR NOT EXISTS (
+            SELECT 1 FROM prism_runs other WHERE other.conversation_id=r.conversation_id
+            AND other.group_id=r.group_id AND other.settled_at IS NULL
+            AND other.state NOT IN ('suspended','waiting-approval')
+        ))",params![id,event,now_ms(),suspended])?;
+    if inserted == 1 {
+        tx.execute("UPDATE prism_runs SET contract_json=json_set(COALESCE(contract_json,'{}'),'$.kickPending',?2) WHERE id=?1",params![id,cause])?;
+    }
+    Ok(())
+}
+
+impl ConversationStore {
+    pub fn take_prism_kicks(&self, room: &str, cause: &str) -> StoreResult<Vec<String>> {
+        self.with_connection(|db|{
+            let mut stmt=db.prepare("UPDATE prism_runs SET contract_json=json_remove(contract_json,'$.kickPending')
+                WHERE id IN (SELECT run_id FROM prism_wakes WHERE conversation_id=? AND status='pending')
+                AND json_extract(contract_json,'$.kickPending')=? RETURNING assistant_id")?;
+            Ok(stmt.query_map(params![room,cause],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+}
+
 pub(super) fn member_idle(
     connection: &impl CountedSqlite,
     conversation_id: &str,
@@ -145,10 +179,10 @@ impl ConversationStore {
                 .query_row(
                     "SELECT w.run_id,r.state,w.source_event_id FROM prism_wakes w
                  LEFT JOIN prism_runs r ON r.id=w.run_id AND r.conversation_id=w.conversation_id
-                   AND r.result_event_id=w.source_event_id AND r.assistant_id=w.assistant_id
+                   AND (r.result_event_id=w.source_event_id OR r.state='suspended') AND r.assistant_id=w.assistant_id
                    AND r.designation_epoch=w.designation_epoch
                    AND w.status='assigned' AND r.mode='async' AND r.dry_run=0
-                   AND r.settled_at IS NOT NULL
+                   AND (r.settled_at IS NOT NULL OR r.state='suspended')
                  WHERE w.turn_id=?1",
                     [turn_id],
                     |row| {
@@ -305,10 +339,12 @@ mod tests {
                     mode: "async",
                     dry_run: false,
                     posture: "speech",
-                    sandbox: None,
+                    group_id: None,
+                    depends_on: &[],
                     source_ids: &[],
+                    handoff: None,
                     budget: 1,
-                    reserve_binding: false,
+                    session_policy: crate::PrismSessionPolicy::Isolated,
                     lineage_digest: key,
                     notice: json!({}),
                     invitation: None,

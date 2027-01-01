@@ -143,16 +143,14 @@ const NATIVE_NAMES: &[&str] = &[
     "lico_assistant_workflow_cancel",
     "lico_subagents_list",
     "lico_subagent_probe",
-    "lico_subagent_delegate",
-    "lico_subagent_continue",
-    "lico_subagent_cancel",
+    "lico_peer_recall",
     "lico_tail",
     "lico_say",
     "lico_board",
 ];
 
 pub const TOOL_NAMES: &[&str] = &lico_application::room::with_room_names::<
-    { NATIVE_NAMES.len() + lico_application::room::CAPABILITIES.len() },
+    { NATIVE_NAMES.len() + lico_application::room::MCP_ROOM_COUNT },
 >(NATIVE_NAMES);
 
 /// Authenticated server context. Membership and parent lineage are supplied by
@@ -756,6 +754,19 @@ impl SubagentApplication {
                 .conversation
                 .room(context.caller, descriptor.operation, arguments);
         }
+        if name == "lico_board" {
+            let (operation, args) = lico_application::room::board_request(arguments)
+                .ok_or_else(|| permanent("invalid_request", "schema/validate"))?;
+            return self.conversation.room(context.caller, operation, &args);
+        }
+        if name == "lico_peer_recall" {
+            if !validate_tool_arguments(name, arguments) {
+                return Err(permanent("invalid_request", "schema/validate"));
+            }
+            return self
+                .conversation
+                .room_verb(context.caller, "peer-recall", arguments);
+        }
         // Legacy delegation cannot account for a Prism run's remaining allowance.
         if context.caller.prism_run_lineage.is_some() {
             return Err(permanent("prism_scope_denied", "conversation/authorize"));
@@ -800,9 +811,6 @@ impl SubagentApplication {
             "lico_say" => self
                 .conversation
                 .room_verb(context.caller, "say", arguments),
-            "lico_board" => self
-                .conversation
-                .room_verb(context.caller, "board", arguments),
             _ => Err(permanent("tool_not_found", "tool/select")),
         }
     }
@@ -1047,18 +1055,7 @@ pub fn tool_catalog() -> Vec<Value> {
             &[("agentId", bounded_string(MAX_ID_BYTES))],
             &["agentId"],
         ),
-        dispatch_tool("lico_subagent_delegate"),
-        dispatch_tool("lico_subagent_continue"),
-        tool_any_of(
-            "lico_subagent_cancel",
-            &[
-                ("conversationId", bounded_string(MAX_ID_BYTES)),
-                ("membershipId", bounded_string(MAX_ID_BYTES)),
-                ("agent", bounded_string(MAX_ID_BYTES)),
-            ],
-            &[],
-            &[&["membershipId"], &["agent"]],
-        ),
+        lico_application::room::recall_tool(),
         tool(
             "lico_tail",
             &[
@@ -1089,27 +1086,9 @@ pub fn tool_catalog() -> Vec<Value> {
             ],
             &[],
         ),
-        tool(
-            "lico_board",
-            &[
-                ("room", bounded_string(MAX_ID_BYTES)),
-                ("set", json!({"type": "string", "minLength": 1})),
-                ("section", bounded_string(128)),
-                ("content", json!({"type": "string", "minLength": 1})),
-                ("remove", json!({"type": "boolean"})),
-                ("expectedRevision", json!({"type": "integer", "minimum": 0})),
-                ("authorMembershipId", bounded_string(MAX_ID_BYTES)),
-                ("telosId", bounded_string(MAX_ID_BYTES)),
-                ("releaseScopeTaskId", bounded_string(MAX_ID_BYTES)),
-            ],
-            &[],
-        ),
+        lico_application::room::board_tool(),
     ];
-    tools.extend(
-        lico_application::room::CAPABILITIES
-            .iter()
-            .map(|descriptor| descriptor.tool()),
-    );
+    tools.extend(lico_application::room::mcp_capabilities().map(|descriptor| descriptor.tool()));
     tools
 }
 
@@ -1166,7 +1145,9 @@ fn tool(name: &'static str, properties: &[(&str, Value)], required: &[&str]) -> 
         .collect::<Map<_, _>>();
     json!({
         "name": name,
-        "description": name,
+        "description": if name == "lico_say" {
+            "Post speech, a handoff or a decision card. Mentions never start a process. Use lico_prism_summon to run a specialist."
+        } else { name },
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -1198,10 +1179,32 @@ fn bounded_string(max: usize) -> Value {
 }
 
 pub fn validate_tool_arguments(name: &str, arguments: &Map<String, Value>) -> bool {
+    if name == "lico_peer_recall" {
+        return lico_application::room::accepts_recall(arguments);
+    }
     if let Some(descriptor) = lico_application::room::RoomCapability::by_name(name) {
         return descriptor.accepts(arguments, false);
     }
-    let Some(schema) = tool_catalog()
+    if name == "lico_board" {
+        return lico_application::room::board_request(arguments).is_some();
+    }
+    // Native delegation commands remain decodable without advertising them to MCP.
+    let schemas = match name {
+        "lico_subagent_delegate" => vec![dispatch_tool("lico_subagent_delegate")],
+        "lico_subagent_continue" => vec![dispatch_tool("lico_subagent_continue")],
+        "lico_subagent_cancel" => vec![tool_any_of(
+            "lico_subagent_cancel",
+            &[
+                ("conversationId", bounded_string(MAX_ID_BYTES)),
+                ("membershipId", bounded_string(MAX_ID_BYTES)),
+                ("agent", bounded_string(MAX_ID_BYTES)),
+            ],
+            &[],
+            &[&["membershipId"], &["agent"]],
+        )],
+        _ => tool_catalog(),
+    };
+    let Some(schema) = schemas
         .into_iter()
         .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
         .and_then(|tool| tool.get("inputSchema").cloned())

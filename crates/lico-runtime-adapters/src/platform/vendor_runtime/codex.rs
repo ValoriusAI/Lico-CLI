@@ -37,7 +37,6 @@ use lico_foundation::platform::process_supervisor::{
 };
 use lico_foundation::platform::raw_execution::{
     RawExecutionBinding, RawExecutionDirection, RawExecutionObserver, RawExecutionReader,
-    RawExecutionScope,
 };
 use lico_foundation::platform::turn_event_emit::{
     emit_agent_message_chunk, emit_agent_message_completed, emit_agent_processing,
@@ -314,84 +313,55 @@ pub fn execute(
     launch_env: Option<Vec<(String, String)>>,
 ) -> RunResult {
     let started_at = timestamp();
-    let mut config = match ProtocolConfig::from_params(params, prompt, session_id, cwd) {
+    let config = match ProtocolConfig::from_params(params, prompt, session_id, cwd) {
         Ok(config) => config,
         Err(failure) => return RunResult::failed(failure, started_at, None, false, false),
     };
-    if config.client_info.is_none() {
-        config = config.with_client_info(DEFAULT_CLIENT_NAME, env!("CARGO_PKG_VERSION"));
-    }
-
+    let fresh = !config.is_resume();
+    let mut protocol = parser(config);
     let launch = match launch_env {
         Some(environment) => LaunchSpec::new(executable, cwd).with_environment(environment),
         None => LaunchSpec::new(executable, cwd),
     };
-    let mut child = match launch.spawn_with_context(Some(params)) {
-        Ok(child) => child,
-        Err(error) => {
-            let message = match error.kind() {
-                io::ErrorKind::NotFound => "The Codex executable is not available.",
-                io::ErrorKind::PermissionDenied => "The Codex executable is not permitted to run.",
-                _ => "Codex app-server could not be started.",
-            };
-            return RunResult::failed(
-                ProtocolFailure::new("codex_app_server_start_failed", message, "process/start"),
-                started_at,
-                None,
-                false,
-                false,
-            );
-        }
+    let key = LaunchKey {
+        launch,
+        scope: McpLaunchScope::from_params(params),
+        initialize: protocol.initial_request(),
+        max_stdout,
+        max_stderr,
     };
-
-    let Some(stdout) = child.stdout() else {
-        return pipe_failure(
-            &mut child,
-            started_at,
-            "Codex app-server stdout is unavailable.",
-        );
-    };
-    let Some(stderr) = child.stderr() else {
-        return pipe_failure(
-            &mut child,
-            started_at,
-            "Codex app-server stderr is unavailable.",
-        );
-    };
-    let Some(stdin) = child.stdin() else {
-        return pipe_failure(
-            &mut child,
-            started_at,
-            "Codex app-server stdin is unavailable.",
-        );
-    };
-    let mut stdin = BoundedStdinWriter::new(stdin);
-
-    let (sender, receiver) = mpsc::channel();
-    let raw_observer = RawExecutionObserver::current();
-    let stdout_binding = RawExecutionBinding::default();
-    let _raw_stdout_scope = stdout_binding.bind(raw_observer.clone());
-    let stdout_handle = thread::spawn(move || {
-        let reader = RawExecutionReader::new(
-            stdout,
-            stdout_binding,
-            DRIVER_ID,
-            RawExecutionDirection::Received,
-        );
-        read_protocol_messages(BufReader::new(reader), max_stdout, sender)
+    let ready = STANDBY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_if(|r| fresh && r.key == key);
+    let ready = ready.filter(|r| {
+        r.pipes
+            .threads
+            .as_ref()
+            .is_some_and(|(stdout, _)| !stdout.is_finished())
     });
-    let stderr_truncated = Arc::new(AtomicBool::new(false));
-    let stderr_flag = Arc::clone(&stderr_truncated);
-    let stderr_handle = thread::spawn(move || {
-        let _raw_scope = RawExecutionScope::enter(raw_observer);
-        drain_stderr(stderr, max_stderr, &stderr_flag)
-    });
-
-    let mut protocol = CodexParser::new(config);
+    let (mut pipes, response) = match ready {
+        Some(ready) => (ready.pipes, Some(ready.response)),
+        None => match Pipes::spawn(&key, params) {
+            Ok(pipes) => (pipes, None),
+            Err(error) => return RunResult::failed(error, started_at, None, false, false),
+        },
+    };
+    let _raw = pipes.raw.bind_current();
     let (control_sender, control_receiver) = mpsc::sync_channel(16);
-    if write_message(&mut stdin, &protocol.initial_request()).is_err() {
-        let cleanup =
-            finish_protocol_transport(&mut child, &mut stdin, stdout_handle, stderr_handle);
+    let initial_write = match response {
+        None => write_message(&mut pipes.stdin, &key.initialize),
+        Some(response) => protocol
+            .handle_message(response)
+            .into_iter()
+            .try_for_each(|effect| match effect {
+                ProtocolEffect::Send(message) if message["method"] == "initialized" => Ok(()),
+                ProtocolEffect::Send(message) => write_message(&mut pipes.stdin, &message),
+                _ => Err(io::Error::other("unexpected initialize response")),
+            }),
+    };
+    if initial_write.is_err() {
+        let cleanup = pipes.finish();
         let cleanup_failed = cleanup == Err(TransportFinishFailure::Lifecycle);
         return RunResult::failed(
             ProtocolFailure::new(
@@ -414,22 +384,22 @@ pub fn execute(
             started_at,
             None,
             false,
-            stderr_truncated.load(Ordering::Relaxed),
+            pipes.stderr_truncated.load(Ordering::Relaxed),
         );
     }
 
     let deadline = (timeout_ms != 0).then(|| Instant::now() + Duration::from_millis(timeout_ms));
     let (outcome, failure, status_code, stdout_was_truncated) = run_protocol_loop(
-        &mut stdin,
-        &receiver,
+        &mut pipes.stdin,
+        &pipes.receiver,
         &control_sender,
         &control_receiver,
         &mut protocol,
         deadline,
     );
 
-    let cleanup = finish_protocol_transport(&mut child, &mut stdin, stdout_handle, stderr_handle);
-    let stderr_was_truncated = stderr_truncated.load(Ordering::Relaxed);
+    let cleanup = pipes.finish();
+    let stderr_was_truncated = pipes.stderr_truncated.load(Ordering::Relaxed);
 
     if cleanup == Err(TransportFinishFailure::Lifecycle) {
         return RunResult::failed(
@@ -576,6 +546,7 @@ pub(crate) fn replay_arm_for_scenario(
     )))
 }
 
+#[derive(PartialEq)]
 struct LaunchSpec {
     executable: String,
     args: Vec<String>,
@@ -985,21 +956,175 @@ fn read_failure(
     )
 }
 
-fn pipe_failure(
-    child: &mut SupervisedChild,
-    started_at: String,
-    message: &'static str,
-) -> RunResult {
-    let failure = if child.terminate_tree().is_ok() {
-        ProtocolFailure::new("codex_app_server_pipe_failed", message, "process/start")
-    } else {
+struct Pipes {
+    child: SupervisedChild,
+    stdin: BoundedStdinWriter,
+    receiver: Receiver<TransportEvent>,
+    threads: Option<(thread::JoinHandle<()>, thread::JoinHandle<()>)>,
+    stderr_truncated: Arc<AtomicBool>,
+    raw: RawExecutionBinding,
+}
+
+impl Pipes {
+    fn spawn(key: &LaunchKey, params: &Value) -> Result<Self, ProtocolFailure> {
+        let mut child = key
+            .launch
+            .spawn_with_context(Some(params))
+            .map_err(|error| {
+                let message = match error.kind() {
+                    io::ErrorKind::NotFound => "The Codex executable is not available.",
+                    io::ErrorKind::PermissionDenied => {
+                        "The Codex executable is not permitted to run."
+                    }
+                    _ => "Codex app-server could not be started.",
+                };
+                ProtocolFailure::new("codex_app_server_start_failed", message, "process/start")
+            })?;
+        let unavailable = || {
+            ProtocolFailure::new(
+                "codex_app_server_pipe_failed",
+                "Codex app-server standard I/O is unavailable.",
+                "process/start",
+            )
+        };
+        let stdout = child.stdout().ok_or_else(unavailable)?;
+        let stderr = child.stderr().ok_or_else(unavailable)?;
+        let stdin = BoundedStdinWriter::new(child.stdin().ok_or_else(unavailable)?);
+        let (sender, receiver) = mpsc::channel();
+        let raw = RawExecutionBinding::default();
+        let stdout = RawExecutionReader::new(
+            stdout,
+            raw.clone(),
+            DRIVER_ID,
+            RawExecutionDirection::Received,
+        );
+        let max_stdout = key.max_stdout;
+        let stdout_handle = thread::spawn(move || {
+            read_protocol_messages(BufReader::new(stdout), max_stdout, sender)
+        });
+        let stderr_truncated = Arc::new(AtomicBool::new(false));
+        let stderr_flag = Arc::clone(&stderr_truncated);
+        let max_stderr = key.max_stderr;
+        let stderr = RawExecutionReader::new(
+            stderr,
+            raw.clone(),
+            DRIVER_ID,
+            RawExecutionDirection::Stderr,
+        );
+        let stderr_handle = thread::spawn(move || drain_stderr(stderr, max_stderr, &stderr_flag));
+        Ok(Self {
+            child,
+            stdin,
+            receiver,
+            threads: Some((stdout_handle, stderr_handle)),
+            stderr_truncated,
+            raw,
+        })
+    }
+
+    fn finish(&mut self) -> Result<(), TransportFinishFailure> {
+        let Some((stdout, stderr)) = self.threads.take() else {
+            return Ok(());
+        };
+        finish_protocol_transport(&mut self.child, &mut self.stdin, stdout, stderr)
+    }
+}
+
+impl Drop for Pipes {
+    fn drop(&mut self) {
+        if let Err(error) = self.finish() {
+            eprintln!("Codex transport shutdown failed: {error:?}");
+        }
+    }
+}
+
+#[derive(PartialEq)]
+struct LaunchKey {
+    launch: LaunchSpec,
+    scope: McpLaunchScope,
+    initialize: Value,
+    max_stdout: Option<usize>,
+    max_stderr: usize,
+}
+
+struct Ready {
+    key: LaunchKey,
+    pipes: Pipes,
+    response: Value,
+    generation: u64,
+    _timer: Sender<()>,
+}
+
+static STANDBY: Mutex<Option<Ready>> = Mutex::new(None);
+
+pub fn close_standby() {
+    expire_standby(None);
+}
+
+fn expire_standby(generation: Option<u64>) {
+    let retired = STANDBY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_if(|ready| generation.is_none_or(|id| ready.generation == id));
+    drop(retired);
+}
+
+fn parser(mut config: ProtocolConfig) -> CodexParser {
+    if config.client_info.is_none() {
+        config = config.with_client_info(DEFAULT_CLIENT_NAME, env!("CARGO_PKG_VERSION"));
+    }
+    CodexParser::new(config)
+}
+
+/// Stop at initialized. The actual turn's parser consumes the saved response
+/// on checkout, so model, thread, quota and prompt work all stay deferred.
+pub fn warmup(
+    run: &lico_agent_drivers::runtime_adapters::port::AgentRun<'_>,
+    environment: Option<Vec<(String, String)>>,
+    idle: Duration,
+) -> Result<(), ProtocolFailure> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let failure = || {
         ProtocolFailure::new(
-            "codex_app_server_cleanup_failed",
-            "Codex app-server process cleanup could not be completed safely.",
-            "process/cleanup",
+            "codex_initialize_failed",
+            "Codex standby initialization failed.",
+            "initialize",
         )
     };
-    RunResult::failed(failure, started_at, None, false, false)
+    let config = ProtocolConfig::from_params(run.params, "", "", run.cwd)?;
+    if run.runtime_connection.is_some() || !run.session_id.is_empty() || config.is_resume() {
+        return Err(failure());
+    }
+    let mut launch = LaunchSpec::new(run.executable, run.cwd);
+    launch.environment = environment;
+    let key = LaunchKey {
+        launch,
+        scope: McpLaunchScope::from_params(run.params),
+        initialize: parser(config).initial_request(),
+        max_stdout: run.max_stdout,
+        max_stderr: run.max_stderr,
+    };
+    let mut pipes = Pipes::spawn(&key, run.params)?;
+    write_message(&mut pipes.stdin, &key.initialize).map_err(|_| failure())?;
+    let id = key.initialize["id"].as_i64().ok_or_else(failure)?;
+    let result = wait_for_response(&pipes.receiver, id, super::standby_deadline(run.timeout_ms))
+        .map_err(|_| failure())?;
+    let response = json!({"id":id,"result":result});
+    write_message(&mut pipes.stdin, &json!({"method":"initialized"})).map_err(|_| failure())?;
+    let generation = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut slot = STANDBY.lock().map_err(|_| failure())?;
+    let timer =
+        super::idle_timer(idle, move || expire_standby(Some(generation))).map_err(|_| failure())?;
+    let previous = slot.replace(Ready {
+        key,
+        pipes,
+        response,
+        generation,
+        _timer: timer,
+    });
+    drop(slot);
+    drop(previous);
+    Ok(())
 }
 
 fn wait_for_response(

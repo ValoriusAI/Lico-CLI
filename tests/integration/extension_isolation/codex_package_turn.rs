@@ -133,15 +133,15 @@ fn package_program() -> PathBuf {
     {
         candidates.push(directory.join(&binary_name));
     }
+    if let Some(target) = std::env::var_os("CARGO_TARGET_DIR") {
+        candidates.push(PathBuf::from(target).join("debug").join(&binary_name));
+    }
     candidates.push(repository_root().join("target/debug").join(&binary_name));
     candidates.push(
         repository_root()
             .join("build/crates/lico/target/debug")
             .join(&binary_name),
     );
-    if let Some(target) = std::env::var_os("CARGO_TARGET_DIR") {
-        candidates.push(PathBuf::from(target).join("debug").join(&binary_name));
-    }
     if let Some(found) = candidates.iter().find(|candidate| candidate.is_file()) {
         return found.clone();
     }

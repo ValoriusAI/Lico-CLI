@@ -151,11 +151,40 @@ fn drain_json(drain: &crate::domain::assistant_continuity::host::WakeDrain) -> V
     })
 }
 
+/// Use the same adapter inventory for CLI host startup and native admission.
+pub fn say_target(params: &lico_conversation::room_verbs::SayParams) -> Option<&'static str> {
+    if params.summon == Some(false)
+        || params.decision_request.is_some()
+        || params.resolve_task_id.is_some()
+    {
+        return None;
+    }
+    let supported = |raw: &str| {
+        crate::platform::runtime_adapters::adapter_for_agent_public(
+            &raw.trim().to_ascii_lowercase(),
+        )
+        .map(|adapter| adapter.id())
+    };
+    if let Some(agent) = params.agent.as_deref() {
+        return supported(agent);
+    }
+    params
+        .handoff
+        .as_ref()
+        .and_then(|card| supported(&card.owner))
+        .or_else(|| {
+            let message = params.message.as_deref()?.trim_start().strip_prefix('@')?;
+            let token = message
+                .split(|c: char| c.is_whitespace() || matches!(c, ':' | '：' | ',' | '，'))
+                .next()?;
+            supported(token)
+        })
+}
+
 impl ConversationService {
     pub fn open(portable_root: &Path) -> Result<Self> {
         let store = ConversationStore::open(portable_root)?;
         store.ensure_default_local_group()?;
-        super::dynamic_room::reconcile_sandboxes(portable_root, &store);
         let continuity = ContinuityHost::attach(store.clone())?;
         Ok(Self {
             store,
@@ -339,6 +368,100 @@ impl ConversationService {
         let result = self.execute_inner(request);
         self.notify_attendance();
         result
+    }
+
+    fn execute_say(&self, object: &serde_json::Map<String, Value>) -> Result<Value> {
+        use lico_conversation::room_verbs::{SayParams, room_say};
+        let mut params: SayParams = serde_json::from_value(Value::Object(object.clone()))
+            .map_err(|_| anyhow!("invalid_request"))?;
+        let runtime = self.host.prism.as_ref();
+        let target = say_target(&params);
+        let mut summon = None;
+        if let Some(agent) = target {
+            params.agent = Some(agent.into());
+            let prompt = params
+                .message
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+                .or_else(|| {
+                    params
+                        .handoff
+                        .as_ref()
+                        .map(|card| card.deliverable.as_str())
+                })
+                .ok_or_else(|| anyhow!("message_or_handoff_required"))?;
+            let mut request = json!({
+                "action":"conversation.room.summon", "agentId": agent, "prompt":prompt,
+                "posture":params.posture.as_deref().unwrap_or("workcard"),
+                "mode":params.mode.as_deref().unwrap_or("async"),
+            });
+            for (name, value) in [
+                ("workingDirectory", &params.cwd),
+                ("model", &params.model),
+                ("reasoningEffort", &params.reasoning_effort),
+            ] {
+                if let Some(value) = value {
+                    request[name] = json!(value);
+                }
+            }
+            anyhow::ensure!(
+                request.as_object().is_some_and(|args| {
+                    lico_application::room::RoomOperation::Summon
+                        .capability()
+                        .accepts(args, true)
+                }),
+                "invalid_request"
+            );
+            anyhow::ensure!(
+                params
+                    .cwd
+                    .as_deref()
+                    .is_none_or(|cwd| Path::new(cwd).is_absolute()),
+                "invalid_working_directory"
+            );
+            summon = Some(request);
+        }
+        let mut result = room_say(&self.store, &params)?;
+        if let Some(hub) = runtime.and_then(|rt| rt.event_hub()) {
+            hub.notify_durable_event(&result.room_id);
+        }
+        if let (Some(rt), Some(mut request)) = (runtime, summon) {
+            request["conversationId"] = json!(result.room_id);
+            request["sourceEventIds"] = json!([result.event_id]);
+            let scope = params.handoff.as_ref().map_or(&params.scope, |h| &h.scope);
+            if !scope.is_empty() {
+                request["scope"] = json!(scope);
+            }
+            if let Some(caller) = object.get("caller") {
+                request =
+                    json!({"action":"conversation.room.mcp","caller":caller,"request":request});
+            }
+            let handoff =
+                result
+                    .task_id
+                    .as_ref()
+                    .map(|task| lico_conversation::store::PrismHandoff {
+                        task_id: task.clone(),
+                        event_id: result.event_id.clone(),
+                        collisions: result.collisions.clone(),
+                    });
+            let response =
+                super::dynamic_room::execute_with_handoff(&self.store, request, Some(rt), handoff);
+            if response.is_err()
+                && let Some(task) = &result.task_id
+            {
+                self.store.release_write_scope(&result.room_id, task)?;
+            }
+            let response = response?;
+            result.run_id = response["runId"].as_str().map(str::to_owned);
+            result.seat_id = response["seatId"].as_str().map(str::to_owned);
+            result.session_id = response
+                .get("sessionHandle")
+                .or_else(|| response.get("sessionId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+        Ok(serde_json::to_value(result)?)
     }
 
     fn execute_inner(&self, mut request: Value) -> Result<Value> {
@@ -646,6 +769,30 @@ impl ConversationService {
                     "remainingSuspendedDecisions": remaining,
                 }))
             }
+            "conversation.workspace.undo" => {
+                let cwd = object
+                    .get("workingDirectory")
+                    .map(|_| required_string(object, "workingDirectory"))
+                    .transpose()?;
+                super::layers::undo(
+                    &self.store,
+                    required_string(object, "conversationId")?,
+                    required_string(object, "opId")?,
+                    cwd,
+                )
+            }
+            "conversation.governance.override" => {
+                let rule = required_string(object, "ruleId")?;
+                let scope = object
+                    .get("ruleScope")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                self.store
+                    .governance()?
+                    .record_human_override(scope, rule)
+                    .map_err(|e| anyhow::Error::new(e).context("aor_override_failed"))?;
+                Ok(json!({"ruleId":rule,"overridden":true}))
+            }
             "decision.resolve" => {
                 let conversation_id = required_string(object, "conversationId")?;
                 let author = object.get("authorMembershipId").and_then(Value::as_str);
@@ -655,6 +802,13 @@ impl ConversationService {
                 let (event, task) =
                     self.store
                         .resolve_decision(conversation_id, author, task_id, choice, note)?;
+                super::dynamic_room::runs::resolve_review(
+                    &self.store,
+                    conversation_id,
+                    task_id,
+                    choice,
+                    self.host.prism.as_ref(),
+                )?;
                 let remaining = self.store.suspended_decision_count(conversation_id)?;
                 if let Some(hub) = self.host.prism.as_ref().and_then(|rt| rt.event_hub()) {
                     hub.notify_durable_event(conversation_id);
@@ -688,16 +842,7 @@ impl ConversationService {
                     lico_conversation::room_verbs::room_tail(&self.store, &params)?,
                 )?)
             }
-            "room.say" => {
-                let params: lico_conversation::room_verbs::SayParams =
-                    serde_json::from_value(Value::Object(object.clone()))
-                        .map_err(|_| anyhow!("invalid_request"))?;
-                let result = lico_conversation::room_verbs::room_say(&self.store, &params)?;
-                if let Some(hub) = self.host.prism.as_ref().and_then(|rt| rt.event_hub()) {
-                    hub.notify_durable_event(&result.room_id);
-                }
-                Ok(serde_json::to_value(result)?)
-            }
+            "room.say" => self.execute_say(object),
             "room.board" => {
                 let params: lico_conversation::room_verbs::BoardParams =
                     serde_json::from_value(Value::Object(object.clone()))
@@ -705,6 +850,10 @@ impl ConversationService {
                 Ok(serde_json::to_value(
                     lico_conversation::room_verbs::room_board(&self.store, &params)?,
                 )?)
+            }
+            "conversation.continuity.receipt" => {
+                let room = required_string(object, "conversationId")?;
+                Ok(json!({"conversationId":room,"sessions":self.store.rotation_receipts(room)?}))
             }
             "conversation.get" => {
                 let conversation_id = required_string(object, "conversationId")?;
@@ -2034,6 +2183,7 @@ impl ConversationService {
             }
             guidance.push_str(&role.instructions);
         }
+        let stable_len = guidance.len();
         if let Some(host) = self.continuity.as_ref()
             && context.is_assistant
             && let Ok(extra) = host.compose_ingress_guidance(
@@ -2064,18 +2214,31 @@ impl ConversationService {
             }
             guidance.push_str(&room_context);
         }
-        if let Some(board) = super::dynamic_room::format_blackboard_context(
-            &self.store,
-            &context.turn.conversation_id,
-        )? {
+        // Portable sessions receive the board in the frozen state card, then
+        // only a bounded delta. Stores without a portable root have no card lane.
+        if self.store.portable_root().is_none()
+            && let Some(board) = super::dynamic_room::format_blackboard_context(
+                &self.store,
+                &context.turn.conversation_id,
+            )?
+        {
             if !guidance.is_empty() {
                 guidance.push_str("\n\n");
             }
             guidance.push_str(&board);
         }
+        // Live room and ingress facts belong to this request only. Never
+        // make them part of a pooled process launch identity.
+        let mut wire_text = context.source_content.clone();
+        if matches!(context.agent_id.as_str(), "claude-code" | "codex")
+            && guidance.len() > stable_len
+        {
+            let live = guidance.split_off(stable_len);
+            wire_text = format!("{}\n\n{wire_text}", live.trim());
+        }
         let delivery = crate::platform::runtime_adapters::compose_generated_instruction_delivery(
             &context.agent_id,
-            &context.source_content,
+            &wire_text,
             (!guidance.is_empty()).then_some(guidance.as_str()),
         )
         .map_err(anyhow::Error::msg)?;
@@ -2455,6 +2618,8 @@ fn ensure_allowed_fields(action: &str, object: &serde_json::Map<String, Value>) 
         "timeout.policy.set" => &["action", "policy"],
         "conversation.list" => &["action", "includeArchived"],
         "decision.request" => &["action", "conversationId", "authorMembershipId", "request"],
+        "conversation.workspace.undo" => &["action", "conversationId", "opId", "workingDirectory"],
+        "conversation.governance.override" => &["action", "ruleId", "ruleScope"],
         "decision.resolve" => &[
             "action",
             "conversationId",
@@ -2467,6 +2632,15 @@ fn ensure_allowed_fields(action: &str, object: &serde_json::Map<String, Value>) 
         "room.tail" => &["action", "room", "after", "limit", "blob"],
         "room.say" => &[
             "action",
+            "caller",
+            "agent",
+            "cwd",
+            "model",
+            "reasoningEffort",
+            "posture",
+            "mode",
+            "scope",
+            "summon",
             "room",
             "message",
             "authorMembershipId",
@@ -2491,6 +2665,7 @@ fn ensure_allowed_fields(action: &str, object: &serde_json::Map<String, Value>) 
             "telosId",
             "releaseScopeTaskId",
         ],
+        "conversation.continuity.receipt" => &["action", "conversationId"],
         "conversation.get" => &["action", "conversationId", "includeNativeSessionReferences"],
         "conversation.events.page" => &[
             "action",
@@ -3505,6 +3680,9 @@ mod tests {
         use crate::platform::runtime_adapters::{RuntimeAdapterError, send_message};
 
         let fixture = ImageFixture::new();
+        // Hook bundles bind to the launching binary. Never share a previous
+        // test executable's default workspace with this adapter process.
+        let workspace = fixture.directory.clone();
         type Recorded = (
             String,
             Value,
@@ -3522,6 +3700,7 @@ mod tests {
             // dispatch tests do.
             let mut admitted = params.clone();
             admitted["binaryPath"] = json!("/bin/sh");
+            admitted["cwd"] = json!(workspace);
             let result = send_message(&crate::target_port::agent_target_port(), &admitted);
             recorded
                 .lock()

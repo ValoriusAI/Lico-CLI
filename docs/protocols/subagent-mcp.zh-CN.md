@@ -1,6 +1,6 @@
 # LicoUp Subagent MCP
 
-Updated: 2026-09-30
+Updated: 2026-12-31
 
 | 参考 | 文档 |
 | --- | --- |
@@ -11,7 +11,7 @@ Updated: 2026-09-30
 
 ## 模块边界
 
-`crates/licoup-public-gateway` 独立拥有可选公共 MCP 服务和 stdio 连接器。它使用公开
+`crates/lico-public-gateway` 独立拥有可选公共 MCP 服务和 stdio 连接器。它使用公开
 Rust 依赖及中立的 `licoup-foundation` crate 独立构建，后者负责共享数据根目录
 解析和进程访问租约。它不依赖 native、Flutter 或领域 crate；运行时操作
 通过已安装原生 CLI 的公开 `JSON-RPC 2.0` 进程契约调用 LicoUp。
@@ -29,18 +29,22 @@ MCP 传输凭据继续由独立的 `private_state` 模块负责，不是 Foundat
 ## 远程接口
 
 服务名为 `lico-up-subagents`，版本 `0.14.0`，支持协议版本 `2025-06-18`
-和 `2025-11-25`。完整有序工具许可列表如下。
+和 `2025-11-25`。常用工具如下。
 
 | 工具 | 操作 |
 | --- | --- |
 | `lico_subagents_list` | 读取已准入的目标清单 |
 | `lico_subagent_probe` | 读取目标就绪及能力投影 |
-| `lico_subagent_delegate` | 准入新的 Membership 轮次 |
-| `lico_subagent_continue` | 通过私有原生绑定继续轮次 |
-| `lico_subagent_cancel` | 请求取消准确的活动分派声明 |
+| `lico_board` | 读取黑板，使用 `set` 或 `clear` 更新全文，使用 `section` 配合 `content` 或 `remove` 编辑分区 |
+| `lico_prism_summon` | 用 `agent` 和 `prompt` 发起工作，可传 `room`、`cwd` 和 `scope` |
+| `lico_prism_run_cancel` | 用 `runId` 取消运行，可选 `room` |
+| `lico_peer_recall` | 用 `sourceConversationId` 读取约定和黑板决策。用 `eventId` 读取公开正文，用 `query` 检索，或用 `runId` 搜索和分段读取脱敏记录。 |
 
-工具模式来自 `lico subagents catalog`，独立适配器仅选择上述五个名字并拒绝
-其余操作。输入模式全部封闭。连接器通过 `--caller` 或
+把实际仓库目录传给 `cwd`。写范围重叠时系统自动隔离，返回冲突路径和回执。名册、审批和取消均可省略房间或传入 `room`、`conversationId` 之一。
+
+完整的 11 项远程工具顺序见[公共模式](../../schemas/subagent_mcp/subagent_mcp.schema.json)。
+本地 stdio 另有 `lico_say`，仅发布发言、交接和决策卡，提及成员不会启动进程。
+输入模式全部封闭。连接器通过 `--caller` 或
 `LICOUP_MCP_CALLER_PROVIDER` 声明 Provider；准入调用方集合来自原生适配器注册表，
 服务及连接器不维护第二份 Provider 清单。
 
@@ -58,7 +62,7 @@ Assistant Profiles、Assistant 工作流、完整 Conversation 及其他原生�
 可用，无需 Flutter。
 
 ```sh
-cargo build -p licoup-public-gateway
+cargo build -p lico-public-gateway
 lico mcp reload --binary <built-lico-subagent-mcp>
 ```
 
@@ -99,7 +103,7 @@ Membership。原生存储在启动 Provider 工作前提交持久化声明，并
 
 连接、会话及准入请求数有界。HTTP 输入帧和健康检查可以约束传输 I/O，已准入
 原生工作没有适配器执行期限。协议取消只结束观察，只有显式
-`lico_subagent_cancel` 操作可以中断 Agent。
+`lico_prism_run_cancel` 操作可以中断 Agent。
 
 Provider 注册继续要求既有摘要绑定、一次性批准。命名空间条目、外部内容检查、
 平台认证、操作系统权限、原生密钥保管和受保护操作批准仍由原生模块负责。
@@ -113,4 +117,4 @@ Provider 注册继续要求既有摘要绑定、一次性批准。命名空间�
 | 公共传输与工具契约 | [互操作清单](../../tests/product-e2e/cli/subagent-mcp/interop-manifest.yaml) |
 | 调用方协议验收 | [上游互操作](../../tests/product-e2e/cli/subagent-mcp/upstream.mjs) |
 | 原生目标执行与控制 | [下游互操作](../../tests/product-e2e/cli/subagent-mcp/downstream.mjs) |
-| 独立进程生命周期、恢复及取消隔离 | [模块生命周期测试](../../crates/licoup-public-gateway/tests/lifecycle.rs) |
+| 独立进程生命周期、恢复及取消隔离 | [模块生命周期测试](../../crates/lico-public-gateway/tests/lifecycle.rs) |

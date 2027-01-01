@@ -477,6 +477,11 @@ impl AcpProtocol {
                     ),
                 ];
             }
+            if lico_agent_runtime::orditela::extension_defense::permission_blocked(frame) {
+                return vec![ProtocolEffect::Send(
+                    json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}}),
+                )];
+            }
             if let Some(run) = self.config.governed_run.as_deref() {
                 let facts = crate::acp_session_transport::governance::permission_facts(
                     run,

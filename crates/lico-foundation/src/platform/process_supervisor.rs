@@ -190,12 +190,17 @@ pub enum LifecycleFailure {
 #[derive(Debug)]
 pub struct SupervisedChild {
     child: GroupChild,
+    _guard: Option<std::sync::Arc<dyn launch_context::AgentLaunchGuard>>,
     cleaned: bool,
     pid: u32,
 }
 
 impl SupervisedChild {
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
+        let guard = launch_context::current_guard();
+        if let Some(guard) = &guard {
+            guard.configure(command);
+        }
         #[cfg(windows)]
         let mut child = command
             .group()
@@ -208,6 +213,7 @@ impl SupervisedChild {
 
         Ok(Self {
             child,
+            _guard: guard,
             cleaned: false,
             pid,
         })

@@ -175,6 +175,30 @@ where
     } else {
         (0, true)
     };
+    // Project the exact submitted message first. Only the provider sees
+    // state-card preambles and private handoffs.
+    let params = if let Some(turn) = persistent_turn.as_ref()
+        && let Some(inner) = turn.runtime.upgrade()
+    {
+        match (PersistentConversationRuntime { inner }).params_for_turn(turn, &params) {
+            Ok(params) => params,
+            Err(error) => {
+                log::error!("Conversation workspace admission failed: {error}");
+                return finish_error(
+                    writer,
+                    lane,
+                    request_id,
+                    workflow_id,
+                    initial_sequence + 1,
+                    Some(turn),
+                    stdio_rpc_client_error("workspace_admission_failed"),
+                )
+                .map_err(Into::into);
+            }
+        }
+    } else {
+        params
+    };
     let sequence = Arc::new(AtomicU64::new(initial_sequence));
     let observer_connected = Arc::new(AtomicBool::new(observer_is_connected));
     let persistence_failed = Arc::new(AtomicBool::new(false));
@@ -219,10 +243,18 @@ where
         }));
         crate::platform::StreamSinkGuard
     });
+    let observer = persistent_turn
+        .as_ref()
+        .map(PersistentConversationRuntime::raw_execution_observer);
+    let raw_scope = crate::platform::raw_execution::RawExecutionScope::enter(observer.clone());
     let execution = catch_unwind(AssertUnwindSafe(|| {
         let _guard = PortableDataDirOverrideGuard::set(portable_data_dir);
         crate::dispatch_agent_operation(operation, &params).map(crate::ports::HostCliOutcome::Json)
     }));
+    drop(raw_scope);
+    if let (Some(turn), Some(observer)) = (persistent_turn.as_ref(), observer.as_ref()) {
+        PersistentConversationRuntime::close_raw_execution_observer(turn, observer);
+    }
     drop(stream_guard);
     let terminal_sequence = sequence.fetch_add(1, Ordering::AcqRel) + 1;
     match execution {

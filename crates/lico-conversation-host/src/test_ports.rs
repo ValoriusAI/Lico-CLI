@@ -351,6 +351,14 @@ impl LocalServiceEnsurePort for TestLocalServices {
 struct TestVendorLaneControl;
 
 impl crate::ports::VendorLaneControlPort for TestVendorLaneControl {
+    fn standby(
+        &self,
+        _: lico_agent_drivers::runtime_adapters::RuntimeAdapter,
+        _: &Value,
+        _: bool,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("no standby fixture")
+    }
     fn cancel_turn(&self, adapter_id: &str, session_id: &str) -> u8 {
         use lico_runtime_adapters::platform::vendor_runtime as vr;
         match adapter_id {

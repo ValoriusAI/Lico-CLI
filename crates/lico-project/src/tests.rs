@@ -423,8 +423,8 @@ fn virtual_node_upsert_respects_wakeup_policy_idempotency_and_personal_decomposi
         .join("client-state")
         .join("project-plan")
         .join("unbound-workspaces")
-        .join("io.meshrix.entry")
-        .join("meshrix-org-a-lico");
+        .join("io.example.entry")
+        .join("example-org-a-lico");
     let bound_root = base.join("bound-repo");
     let other_root = base.join("other-repo");
     std::fs::create_dir_all(&bound_root).expect("bound repo");
@@ -432,14 +432,14 @@ fn virtual_node_upsert_respects_wakeup_policy_idempotency_and_personal_decomposi
 
     let store = ProjectIdentityStore::open(&data_home).expect("open store");
     let org_a_auth =
-        AuthorityReference::declare(AuthorityKind::Grant, "extension:io.meshrix.entry:org:org-a")
+        AuthorityReference::declare(AuthorityKind::Grant, "extension:io.example.entry:org:org-a")
             .unwrap();
     let org_b_auth =
-        AuthorityReference::declare(AuthorityKind::Grant, "extension:io.meshrix.entry:org:org-b")
+        AuthorityReference::declare(AuthorityKind::Grant, "extension:io.example.entry:org:org-b")
             .unwrap();
 
     let base_req = VirtualNodeUpsertRequest {
-        project_id: ProjectId::declare("meshrix-org-a-lico").unwrap(),
+        project_id: ProjectId::declare("example-org-a-lico").unwrap(),
         display_name: "Lico Org A".to_owned(),
         authorized_root: AuthorizedRoot::declare(unbound_root.to_string_lossy().into_owned())
             .unwrap(),
@@ -449,9 +449,10 @@ fn virtual_node_upsert_respects_wakeup_policy_idempotency_and_personal_decomposi
         authority: org_a_auth.clone(),
         expected_revision: None,
         source: SourceIdentity {
-            source_id: SourceId::declare("meshrix-plan-101").unwrap(),
+            source_id: SourceId::declare("example-plan-101").unwrap(),
             source_kind: SourceKind::declare(ORGANIZATIONAL_VIRTUAL_NODE_SOURCE_KIND).unwrap(),
-            locator: SourceLocator::declare("https://mcp.meshrix.io/mcp#plan=101&node=42").unwrap(),
+            locator: SourceLocator::declare("https://mcp.example.test/mcp#plan=101&node=42")
+                .unwrap(),
         },
         work_item: PlanWorkItem {
             work_item_id: WorkItemId::declare("org-task-42").unwrap(),
@@ -561,9 +562,9 @@ fn virtual_node_upsert_respects_wakeup_policy_idempotency_and_personal_decomposi
     let mut second_plan_req = bind_req.clone();
     second_plan_req.plan_id = PlanId::declare("plan-202").unwrap();
     second_plan_req.source = SourceIdentity {
-        source_id: SourceId::declare("meshrix-plan-202").unwrap(),
+        source_id: SourceId::declare("example-plan-202").unwrap(),
         source_kind: SourceKind::declare(ORGANIZATIONAL_VIRTUAL_NODE_SOURCE_KIND).unwrap(),
-        locator: SourceLocator::declare("https://mcp.meshrix.io/mcp#plan=202&node=99").unwrap(),
+        locator: SourceLocator::declare("https://mcp.example.test/mcp#plan=202&node=99").unwrap(),
     };
     second_plan_req.work_item = PlanWorkItem {
         work_item_id: WorkItemId::declare("org-task-99").unwrap(),
@@ -588,7 +589,7 @@ fn virtual_node_upsert_respects_wakeup_policy_idempotency_and_personal_decomposi
         .join("real-repo");
     std::fs::create_dir_all(&decoy_repo).expect("decoy repo");
     let mut decoy_req = bind_req.clone();
-    decoy_req.project_id = ProjectId::declare("meshrix-org-a-decoy").unwrap();
+    decoy_req.project_id = ProjectId::declare("example-org-a-decoy").unwrap();
     decoy_req.plan_id = PlanId::declare("plan-decoy").unwrap();
     decoy_req.authorized_root =
         AuthorizedRoot::declare(decoy_repo.to_string_lossy().into_owned()).unwrap();

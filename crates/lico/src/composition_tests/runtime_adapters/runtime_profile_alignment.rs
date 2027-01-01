@@ -575,8 +575,7 @@ fn wave2_telostate_prism_room_triad_refuses_unverified_or_regressed_closure_supp
 }
 
 #[test]
-fn wave2_aor_workcard_and_workflow_boundaries_enforce_idle_spin_and_retry_circuit_breakers_without_touching_internal_agent_tools()
- {
+fn wave2_aor_workcards_receive_advice_while_workflow_gates_still_enforce_limits() {
     use crate::domain::client_conversation::{
         ConversationService, ConversationStore, Principal, PrincipalKind,
     };
@@ -606,7 +605,7 @@ fn wave2_aor_workcard_and_workflow_boundaries_enforce_idle_spin_and_retry_circui
     // - "INTERNAL_TOOLS": simulates multiple internal tool calls inside a single turn and succeeds with output -> ALLOWED!
     // - "EMPTY_SPIN": returns empty result string (`""`) with zero file/blackboard progress -> trips idle-spin after 3 turns!
     // - "HARD_FAIL": returns `is_error: true` -> trips retry-loop circuit breaker after 3 identical failures!
-    let claude_hits = home.root.join("workcard-claude.hits");
+    let claude_hits = home.workspace.join("workcard-claude.hits");
     let claude_bin = home.root.join("claude-boundary-synth");
     write_executable(
         &claude_bin,
@@ -641,6 +640,7 @@ done
     // `conversation.room.summon` routes through `agent_port::send`; let's pass a custom `PrismRuntime`
     // forwarding `binaryPath` onto `agent_port::send` so real adapter protocol parsing + AOR workcard boundaries run end-to-end!
     struct BinForwardingRuntime {
+        advice: std::sync::Arc<std::sync::atomic::AtomicBool>,
         bin: PathBuf,
         cwd: PathBuf,
     }
@@ -655,6 +655,10 @@ done
             params: &serde_json::Value,
         ) -> Result<serde_json::Value, crate::platform::runtime_adapters::RuntimeAdapterError>
         {
+            self.advice.store(
+                params["text"].as_str().unwrap().contains("[AOR Advisory]"),
+                std::sync::atomic::Ordering::SeqCst,
+            );
             let mut forwarded = params.clone();
             forwarded["binaryPath"] = json!(self.bin);
             forwarded["cwd"] = json!(self.cwd);
@@ -663,7 +667,9 @@ done
         }
     }
 
+    let advice = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let service = service.with_prism_runtime(std::sync::Arc::new(BinForwardingRuntime {
+        advice: advice.clone(),
         bin: claude_bin.clone(),
         cwd: home.workspace.clone(),
     }));
@@ -683,8 +689,7 @@ done
         assert_eq!(ok_turn["ok"], true);
     }
 
-    // 2. Three consecutive zero-progress workcard turns (`EMPTY_SPIN`) trip `loop.idle_spin_exceeded`,
-    //    and the 4th summon is blocked pre-dispatch at the workcard boundary!
+    // A stalled workcard still reaches the adapter with a warning.
     for _ in 0..3 {
         let spin_turn = service
             .execute(json!({
@@ -698,8 +703,8 @@ done
             .expect("spin turn settles");
         assert_eq!(spin_turn["ok"], true);
     }
-    let hits_before_blocked_spin = fs::read_to_string(&claude_hits).unwrap().lines().count();
-    let blocked_spin = service
+    let hits_before_spin = fs::read_to_string(&claude_hits).unwrap().lines().count();
+    let advised_spin = service
         .execute(json!({
             "action": "conversation.room.summon",
             "conversationId": room.id,
@@ -708,16 +713,15 @@ done
             "freshSession": true,
             "prompt": "EMPTY_SPIN",
         }))
-        .unwrap_err();
-    assert_eq!(blocked_spin.to_string(), "prism_aor_idle_spin_exceeded");
-    let hits_after_blocked_spin = fs::read_to_string(&claude_hits).unwrap().lines().count();
+        .unwrap();
+    assert_eq!(advised_spin["ok"], true);
+    assert!(advice.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(
-        hits_before_blocked_spin, hits_after_blocked_spin,
-        "tripped idle-spin gate must block before spawning another specialist process"
+        fs::read_to_string(&claude_hits).unwrap().lines().count(),
+        hits_before_spin + 1
     );
 
-    // 3. Three consecutive failing workcard turns (`HARD_FAIL`) on a second room trip `loop.retry_circuit_open`,
-    //    blocking the 4th summon pre-dispatch!
+    // A repeated failure also produces advice without suppressing dispatch.
     let room2 = store
         .create_conversation(
             "AOR Retry Circuit Room",
@@ -743,8 +747,8 @@ done
             .expect("failing workcard settles");
         assert_eq!(fail_turn["ok"], false);
     }
-    let hits_before_blocked_retry = fs::read_to_string(&claude_hits).unwrap().lines().count();
-    let blocked_retry = service
+    let hits_before_retry = fs::read_to_string(&claude_hits).unwrap().lines().count();
+    let advised_retry = service
         .execute(json!({
             "action": "conversation.room.summon",
             "conversationId": room2.id,
@@ -753,12 +757,12 @@ done
             "freshSession": true,
             "prompt": "HARD_FAIL",
         }))
-        .unwrap_err();
-    assert_eq!(blocked_retry.to_string(), "prism_aor_retry_circuit_open");
-    let hits_after_blocked_retry = fs::read_to_string(&claude_hits).unwrap().lines().count();
+        .unwrap();
+    assert_eq!(advised_retry["ok"], false);
+    assert!(advice.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(
-        hits_before_blocked_retry, hits_after_blocked_retry,
-        "open retry circuit breaker must refuse pre-dispatch without launching a subprocess"
+        fs::read_to_string(&claude_hits).unwrap().lines().count(),
+        hits_before_retry + 1
     );
 
     // --- Part B: `StrategyService` (`lico-workflow-runtime`) shared governance authority ---

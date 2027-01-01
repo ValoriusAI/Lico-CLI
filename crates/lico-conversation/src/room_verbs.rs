@@ -36,7 +36,7 @@ pub struct TailParams {
     pub blob: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TailResult {
     pub ok: bool,
@@ -48,7 +48,7 @@ pub struct TailResult {
     pub blob: Option<BlobPayload>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BlobPayload {
     pub digest: String,
@@ -203,6 +203,15 @@ pub struct SayParams {
     pub room: Option<String>,
     #[serde(default)]
     pub message: Option<String>,
+    pub agent: Option<String>,
+    pub cwd: Option<String>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub posture: Option<String>,
+    pub mode: Option<String>,
+    pub summon: Option<bool>,
+    #[serde(default)]
+    pub scope: Vec<String>,
     #[serde(default)]
     pub author_membership_id: Option<String>,
     /// Optional 4-field structured handoff (Law 3).
@@ -227,16 +236,22 @@ pub struct SayParams {
     pub resolve_note: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SayResult {
     pub ok: bool,
     pub room_id: String,
     pub event_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seat_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub sequence: i64,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blob_handles: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub collisions: Vec<ScopeCollision>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
@@ -257,6 +272,9 @@ impl SayResult {
         }
         if let (Some(tid), Some(phase)) = (&self.task_id, self.task_phase) {
             out.push_str(&format!(" task={} phase={}", tid, phase.as_str()));
+        }
+        if let (Some(run), Some(seat)) = (&self.run_id, &self.seat_id) {
+            out.push_str(&format!(" run={run} seat={seat}"));
         }
         out
     }
@@ -307,6 +325,9 @@ pub fn room_say(store: &ConversationStore, params: &SayParams) -> StoreResult<Sa
             ok: true,
             room_id,
             event_id: event.id,
+            run_id: None,
+            seat_id: None,
+            session_id: None,
             sequence: event.sequence,
             blob_handles: Vec::new(),
             collisions: Vec::new(),
@@ -325,6 +346,9 @@ pub fn room_say(store: &ConversationStore, params: &SayParams) -> StoreResult<Sa
             ok: true,
             room_id,
             event_id: event.id,
+            run_id: None,
+            seat_id: None,
+            session_id: None,
             sequence: event.sequence,
             blob_handles: Vec::new(),
             collisions: Vec::new(),
@@ -361,7 +385,26 @@ pub fn room_say(store: &ConversationStore, params: &SayParams) -> StoreResult<Sa
         });
     }
 
-    if let Some(handoff) = &params.handoff {
+    anyhow::ensure!(
+        params
+            .scope
+            .iter()
+            .all(|path| !path.trim().is_empty() && !path.contains('\0')),
+        "invalid_request"
+    );
+    let implicit;
+    let handoff = if params.handoff.is_none() && !params.scope.is_empty() {
+        implicit = HandoffCard {
+            owner: params.agent.clone().unwrap_or_else(|| "unassigned".into()),
+            scope: params.scope.clone(),
+            deliverable: params.message.clone().unwrap_or_default(),
+            parent_id: None,
+        };
+        Some(&implicit)
+    } else {
+        params.handoff.as_ref()
+    };
+    if let Some(handoff) = handoff {
         let claim_task_id = format!("handoff-{}", uuid::Uuid::new_v4());
         if !handoff.scope.is_empty() {
             let claim = WriteScopeClaim {
@@ -398,7 +441,7 @@ pub fn room_say(store: &ConversationStore, params: &SayParams) -> StoreResult<Sa
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .or_else(|| {
-            params.handoff.as_ref().map(|h| {
+            handoff.map(|h| {
                 format!(
                     "@{} [{}] {}",
                     h.owner,
@@ -430,15 +473,25 @@ pub fn room_say(store: &ConversationStore, params: &SayParams) -> StoreResult<Sa
         params.author_membership_id.as_deref(),
         EventKind::Message,
         &parts,
-        params.handoff.as_ref().and_then(|h| h.parent_id.as_deref()),
+        handoff.and_then(|h| h.parent_id.as_deref()),
         task_id.as_deref(),
         true,
-    )?;
+    );
+    if event.is_err()
+        && let Some(task) = &task_id
+        && handoff.is_some_and(|card| !card.scope.is_empty())
+    {
+        store.release_write_scope(&room_id, task)?;
+    }
+    let event = event?;
 
     Ok(SayResult {
         ok: true,
         room_id,
         event_id: event.id,
+        run_id: None,
+        seat_id: None,
+        session_id: None,
         sequence: event.sequence,
         blob_handles,
         collisions,
@@ -479,7 +532,7 @@ pub struct BoardParams {
     pub release_scope_task_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BoardResult {
     pub ok: bool,
@@ -609,16 +662,15 @@ pub fn room_board(store: &ConversationStore, params: &BoardParams) -> StoreResul
     })
 }
 
-fn resolve_room_id(store: &ConversationStore, requested: Option<&str>) -> StoreResult<String> {
-    if let Some(id) = requested.map(str::trim).filter(|s| !s.is_empty()) {
-        if id == DEFAULT_LOCAL_AGENT_GROUP_ID {
-            let group = store.ensure_default_local_group()?;
-            return Ok(group.id);
-        }
-        return Ok(id.to_owned());
+pub fn resolve_room_id(store: &ConversationStore, requested: Option<&str>) -> StoreResult<String> {
+    let id = requested
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or(DEFAULT_LOCAL_AGENT_GROUP_ID);
+    if id == DEFAULT_LOCAL_AGENT_GROUP_ID {
+        store.ensure_default_room()?;
     }
-    let group = store.ensure_default_local_group()?;
-    Ok(group.id)
+    Ok(id.to_owned())
 }
 
 /// Helper for building a `DecisionOption` cleanly from CLI / MCP input.

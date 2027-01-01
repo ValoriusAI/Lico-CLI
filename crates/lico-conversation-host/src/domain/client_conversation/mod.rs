@@ -5,9 +5,12 @@
 //! closures, and the stable FFI-facing re-export.
 
 mod dynamic_room;
+pub(crate) use dynamic_room::layers::{self, sweep as sweep_prism_layers};
 pub mod orditela_blind_room;
 pub use dynamic_room::diagnostic_summary;
-pub use dynamic_room::events::{LiveRunSnapshot, PrismEventHub, PrismProgressEvent};
+pub use dynamic_room::events::{
+    ActiveSubprocess, LiveRunSnapshot, PrismEventHub, PrismProgressEvent,
+};
 pub use dynamic_room::runs::{PrismJob, PrismRuntime};
 mod profile_snapshot;
 pub(crate) mod projection_delta;
@@ -29,7 +32,9 @@ pub use selection_policy::{
 };
 #[cfg(test)]
 pub(crate) use service::route_receipt_under;
-pub use service::{ConversationService, PersistentRuntimePorts, dispatch_attachments_param};
+pub use service::{
+    ConversationService, PersistentRuntimePorts, dispatch_attachments_param, say_target,
+};
 
 /// Product-owned private dispatch guidance remains composed by the native host
 /// and is never written into Conversation Event text.

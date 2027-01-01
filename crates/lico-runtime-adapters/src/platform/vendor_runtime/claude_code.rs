@@ -262,41 +262,25 @@ pub fn history(session_id: &str, before: Option<usize>, limit: usize) -> Option<
     }))
 }
 
-/// Clear all pooled Claude Code transports for test isolation.
-#[allow(dead_code)]
-#[cfg(test)]
-pub(crate) fn reset_sessions_for_test() -> ControlDisposition {
-    let managed = {
-        let Ok(mut registry) = supervisor().lock() else {
-            return ControlDisposition::TransportUnavailable;
-        };
-        let transports = registry.transports.values().cloned().collect::<Vec<_>>();
-        registry.transports.clear();
-        registry.sessions.clear();
-        transports
+/// Static pools do not run destructors at process exit. Release only idle
+/// children on clean host shutdown, leaving any live turn with its owner.
+pub fn close_idle() {
+    let Some(supervisor) = SUPERVISOR.get() else {
+        return;
     };
-    let mut failed = false;
-    for transport in managed {
-        if !transport.lifecycle.begin_closing() && transport.lifecycle.is_closed() {
-            continue;
-        }
-        match transport.transport.lock() {
-            Ok(mut inner) => {
-                if inner.shutdown().is_ok() {
-                    clear_transcript(&transport);
-                    let _ = transport.lifecycle.mark_closed();
-                } else {
-                    failed = true;
-                }
-            }
-            Err(_) => failed = true,
-        }
-    }
-    if failed {
-        ControlDisposition::TransportUnavailable
-    } else {
-        ControlDisposition::Accepted
-    }
+    let mut registry = supervisor.lock().unwrap_or_else(|e| e.into_inner());
+    registry.standby = None;
+    let idle = registry
+        .transports
+        .extract_if(|_, entry| Arc::strong_count(entry) == 1)
+        .collect::<Vec<_>>();
+    registry.sessions.retain(|_, entry| {
+        entry
+            .upgrade()
+            .is_some_and(|entry| !idle.iter().any(|(id, _)| *id == entry.id))
+    });
+    drop(registry);
+    drop(idle);
 }
 
 /// Execute one Claude Code `stream-json` turn over the persistent or freshly spawned CLI.
@@ -352,7 +336,14 @@ pub fn execute(
                 }
                 remove_transport(&managed, true);
             }
-            match spawn_transport(executable, &config, cwd, max_stderr, scope) {
+            match spawn_transport(
+                executable,
+                &config,
+                cwd,
+                max_stderr,
+                scope,
+                LaunchPurpose::Turn,
+            ) {
                 Ok(managed) => managed,
                 Err(failure) => return RunResult::failed(failure, started_at, false, false),
             }
@@ -567,12 +558,6 @@ impl TransportLifecycle {
         self.state.load(Ordering::Acquire) == TransportState::Live as u8
     }
 
-    #[allow(dead_code)]
-    #[cfg(test)]
-    fn is_closed(&self) -> bool {
-        self.state.load(Ordering::Acquire) == TransportState::Closed as u8
-    }
-
     fn begin_closing(&self) -> bool {
         self.state
             .compare_exchange(
@@ -669,7 +654,9 @@ impl CompleteTranscript {
 
 #[derive(Debug, Default)]
 struct SupervisorRegistry {
+    starting: usize,
     transports: HashMap<u64, Arc<ManagedTransport>>,
+    standby: Option<(u64, Sender<()>)>,
     sessions: HashMap<String, Weak<ManagedTransport>>,
 }
 
@@ -677,6 +664,8 @@ struct SupervisorRegistry {
 struct ManagedTransport {
     id: u64,
     identity: LaunchIdentity,
+    last_completed: Mutex<Option<Instant>>,
+    max_stderr: usize,
     caller_scope: McpLaunchScope,
     transport: Mutex<PersistentTransport>,
     control_sender: SyncSender<ControlRequest>,
@@ -741,31 +730,175 @@ fn executable_augmented_path(executable: &str, inherited: Option<&OsStr>) -> Opt
     std::env::join_paths(paths).ok()
 }
 
+/// Prepare a new bidirectional stream. Only a matching control response
+/// makes this pipe eligible for checkout. No user message is constructed.
+pub fn warmup(
+    run: &lico_agent_drivers::runtime_adapters::port::AgentRun<'_>,
+    idle: Duration,
+) -> Result<(), ProtocolFailure> {
+    if run.runtime_connection.is_some() || !run.session_id.is_empty() {
+        return Err(ProtocolFailure::new(
+            "claude_code_invalid_standby",
+            "Standby requires a fresh local session.",
+            "initialize",
+        ));
+    }
+    // The upstream launch parser requires non-empty text even for argv only.
+    let config = DriverConfig::from_params(run.params, "initialize", "", run.cwd)?;
+    close_standby();
+    let managed = spawn_transport(
+        run.executable,
+        &config,
+        run.cwd,
+        run.max_stderr,
+        McpLaunchScope::from_params(run.params),
+        LaunchPurpose::Standby,
+    )?;
+    let id = managed.id;
+    let initialize = || {
+        let mut transport = managed.transport.lock().map_err(|_| supervisor_failure())?;
+        let request_id = Uuid::new_v4().to_string();
+        let failure = || {
+            ProtocolFailure::new(
+                "claude_code_initialize_failed",
+                "Claude Code did not initialize the standby stream.",
+                "initialize",
+            )
+        };
+        let request = json!({
+            "type":"control_request", "request_id":request_id, "request":{"subtype":"initialize"}
+        });
+        write_message(&mut transport.stdin, &request).map_err(|_| failure())?;
+        let deadline = super::standby_deadline(run.timeout_ms);
+        loop {
+            let wait = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(failure)?;
+            let Ok(TransportEvent::Line(line)) = transport.receiver.recv_timeout(wait) else {
+                return Err(failure());
+            };
+            let frame: Value = serde_json::from_slice(&line).map_err(|_| failure())?;
+            if frame["type"] == "control_response" && frame["response"]["request_id"] == request_id
+            {
+                if frame["response"]["subtype"] != "success" {
+                    return Err(failure());
+                }
+                break;
+            }
+        }
+        drop(transport);
+        let mut registry = supervisor().lock().map_err(|_| supervisor_failure())?;
+        if registry.standby.is_some() || !registry.transports.contains_key(&id) {
+            return Err(supervisor_failure());
+        }
+        let cancel = super::idle_timer(idle, move || expire_standby(Some(id)))
+            .map_err(|_| supervisor_failure())?;
+        registry.standby = Some((id, cancel));
+        Ok(())
+    };
+    if let Err(error) = initialize() {
+        remove_transport(&managed, true);
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub fn close_standby() {
+    expire_standby(None);
+}
+
+fn expire_standby(expected: Option<u64>) {
+    let mut registry = supervisor().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((id, _)) = &registry.standby
+        && expected.is_none_or(|expected| expected == *id)
+    {
+        let id = *id;
+        registry.standby = None;
+        let retired = registry.transports.remove(&id);
+        drop(registry);
+        drop(retired);
+    }
+}
+
+enum LaunchPurpose {
+    Turn,
+    Standby,
+}
+
 fn spawn_transport(
     executable: &str,
     config: &DriverConfig,
     cwd: Option<&Path>,
     max_stderr: usize,
     caller_scope: McpLaunchScope,
+    purpose: LaunchPurpose,
 ) -> Result<Arc<ManagedTransport>, ProtocolFailure> {
     let identity = LaunchIdentity::new(executable, config, cwd)
         .with_default_permission_mode(DEFAULT_PERMISSION_MODE);
+    let mut registry = supervisor().lock().map_err(|_| supervisor_failure())?;
+    if matches!(purpose, LaunchPurpose::Turn)
+        && identity.resume_session_id.is_none()
+        && let Some((id, _)) = &registry.standby
+        && let Some(ready) = registry.transports.get(id)
+        && ready.identity == identity
+        && ready.caller_scope == caller_scope
+        && ready.max_stderr == max_stderr
+        && ready.transport.try_lock().is_ok_and(|pipe| {
+            pipe.stdout_handle
+                .as_ref()
+                .is_some_and(|handle| !handle.is_finished())
+        })
+    {
+        let ready = Arc::clone(ready);
+        registry.standby = None;
+        return Ok(ready);
+    }
+    // A turn holds a strong reference from lookup through result binding.
+    // Only the registry owns idle pipes, even before the first session id arrives.
+    let retired = if registry.transports.len() + registry.starting >= MAX_POOLED_TRANSPORTS {
+        let id = registry
+            .transports
+            .values()
+            .filter(|entry| Arc::strong_count(entry) == 1 && entry.lifecycle.is_live())
+            .min_by_key(|entry| {
+                (
+                    *entry
+                        .last_completed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()),
+                    entry.id,
+                )
+            })
+            .map(|entry| entry.id)
+            .ok_or_else(|| {
+                ProtocolFailure::new(
+                    "claude_code_transport_capacity",
+                    "All persistent Claude Code transports are in use.",
+                    "process/supervisor",
+                )
+            })?;
+        let victim = registry.transports.remove(&id);
+        detach_transport(&mut registry, id);
+        victim
+    } else {
+        None
+    };
+    registry.starting += 1;
+    drop(registry);
+    drop(retired);
     let mut command = launch_command(&identity);
     caller_scope.apply(&mut command);
-    let mut registry = supervisor().lock().map_err(|_| supervisor_failure())?;
-    if registry.transports.len() >= MAX_POOLED_TRANSPORTS {
-        return Err(ProtocolFailure::new(
-            "claude_code_transport_capacity",
-            "Claude Code reached the bounded persistent transport capacity.",
-            "process/supervisor",
-        ));
-    }
     let (control_sender, control_receiver) = mpsc::sync_channel(CONTROL_QUEUE_CAPACITY);
-    let transport = PersistentTransport::spawn(command, control_receiver, max_stderr)?;
+    let transport = PersistentTransport::spawn(command, control_receiver, max_stderr);
+    let mut registry = supervisor().lock().map_err(|_| supervisor_failure())?;
+    registry.starting -= 1;
+    let transport = transport?;
     let id = NEXT_TRANSPORT_ID.fetch_add(1, Ordering::Relaxed);
     let managed = Arc::new(ManagedTransport {
         id,
         identity,
+        last_completed: Mutex::new(None),
+        max_stderr,
         caller_scope,
         transport: Mutex::new(transport),
         control_sender,
@@ -782,6 +915,11 @@ struct TurnLease<'a>(&'a Arc<ManagedTransport>);
 
 impl Drop for TurnLease<'_> {
     fn drop(&mut self) {
+        *self
+            .0
+            .last_completed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         if self.0.caller_scope.isolated() {
             remove_transport(self.0, true);
         }
@@ -837,6 +975,13 @@ fn bind_session(managed: &Arc<ManagedTransport>, session_id: &str) -> Result<(),
 }
 
 fn detach_transport(registry: &mut SupervisorRegistry, transport_id: u64) {
+    if registry
+        .standby
+        .as_ref()
+        .is_some_and(|(id, _)| *id == transport_id)
+    {
+        registry.standby = None;
+    }
     registry.transports.remove(&transport_id);
     registry.sessions.retain(|_, transport| {
         transport
@@ -1008,7 +1153,9 @@ impl PersistentTransport {
 
 impl Drop for PersistentTransport {
     fn drop(&mut self) {
-        let _ = self.shutdown();
+        if let Err(error) = self.shutdown() {
+            eprintln!("Claude transport shutdown failed: {error:?}");
+        }
     }
 }
 
@@ -1762,4 +1909,81 @@ fn timestamp() -> String {
         .unwrap_or_default()
         .as_millis()
         .to_string()
+}
+
+#[cfg(all(test, unix))]
+mod pool_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn leases_protect_even_unbound_turns_and_standby_expires_without_a_send() {
+        let home = tempfile::tempdir().unwrap();
+        let binary = home.path().join("stream");
+        std::fs::write(&binary, r#"#!/usr/bin/env python3
+import json,sys
+for line in sys.stdin:
+    request=json.loads(line)
+    assert request['type']=='control_request'
+    print(json.dumps(dict(type='control_response',response=dict(request_id=request['request_id'],subtype='success'))),flush=True)
+with open('closed','a') as f:
+    print('closed',file=f)
+"#).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let executable = binary.to_str().unwrap();
+        let cwd = Some(home.path());
+        let params = json!({});
+        let config = DriverConfig::from_params(&params, "pending", "", cwd).unwrap();
+        let acquire = || {
+            spawn_transport(
+                executable,
+                &config,
+                cwd,
+                4096,
+                McpLaunchScope::default(),
+                LaunchPurpose::Turn,
+            )
+        };
+        let mut held = (0..MAX_POOLED_TRANSPORTS)
+            .map(|_| acquire().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            acquire().unwrap_err().code,
+            "claude_code_transport_capacity"
+        );
+        let released = held.pop().unwrap();
+        let old = Arc::downgrade(&released);
+        drop(released);
+        let run = lico_agent_drivers::runtime_adapters::port::AgentRun {
+            executable,
+            params: &params,
+            prompt: "",
+            session_id: "",
+            cwd,
+            timeout_ms: 0,
+            max_stdout: None,
+            max_stderr: 4096,
+            runtime_connection: None,
+        };
+        warmup(&run, Duration::from_millis(50)).unwrap();
+        assert!(old.upgrade().is_none());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let registry = supervisor().lock().unwrap();
+            if registry.standby.is_none() {
+                assert_eq!(registry.transports.len(), held.len());
+                assert!(
+                    held.iter()
+                        .all(|entry| registry.transports.contains_key(&entry.id))
+                );
+                break;
+            }
+            drop(registry);
+            assert!(Instant::now() < deadline, "unused pipe was not reclaimed");
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(held);
+        close_idle();
+        assert!(supervisor().lock().unwrap().transports.is_empty());
+    }
 }

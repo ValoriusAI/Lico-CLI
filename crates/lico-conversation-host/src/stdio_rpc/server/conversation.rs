@@ -1,5 +1,7 @@
 use super::super::*;
 use crate::domain::assistant_continuity::execution::CONTINUITY_KIND_USER_POSTED;
+use crate::domain::assistant_continuity::rotation;
+use crate::domain::client_conversation::layers;
 use crate::domain::client_conversation::{
     ConversationRuntimeScope, ConversationStore, DispatchState, SubagentDispatchClaim,
     SubagentDispatchClaimState,
@@ -12,6 +14,7 @@ use lico_conversation::continuity::{
     project_admitted_known_text_fields, public_admitted_output,
     redact_live_runtime_event_with_assembly,
 };
+use lico_conversation::store::rotation::{Delivery, Usage};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
@@ -75,6 +78,7 @@ pub(super) struct PersistentTurn {
     agent_id: String,
     session_id: Mutex<String>,
     turn_id: Mutex<String>,
+    settlement: Mutex<()>,
     state: Mutex<PersistentTurnState>,
     cancel_requested: AtomicBool,
     /// Epoch ms of the most recent streaming chunk, tool event, raw frame, or
@@ -106,6 +110,10 @@ struct PersistentTurnState {
     terminal: Option<PersistentTerminal>,
     continuation_dir: Option<PathBuf>,
     prism_wake: bool,
+    delivery: Option<Delivery>,
+    layer: Option<layers::Turn>,
+    isolated: bool,
+    usage: Usage,
     live_raw_text: String,
 }
 

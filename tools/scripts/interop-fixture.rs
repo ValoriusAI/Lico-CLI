@@ -74,7 +74,7 @@ pub fn build(repo: &Path, work: &Path, output: &Path, with_signer: bool) -> Resu
             "--locked",
             "--offline",
             "-p",
-            "licoup",
+            "lico",
             "--bin",
             "lico",
         ]);

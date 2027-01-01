@@ -1,34 +1,18 @@
-use std::{
-    fs,
-    path::PathBuf,
-    process::{Command, Output},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::process::{Command, Output};
 
-struct IsolatedHome(PathBuf);
-
-impl Drop for IsolatedHome {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn run_with_isolated_home(args: &[&str]) -> (Output, IsolatedHome) {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock must be after the Unix epoch")
-        .as_nanos();
-    let home = IsolatedHome(
-        std::env::temp_dir().join(format!("licoup-process-{}-{nonce}", std::process::id())),
-    );
-    assert!(!home.0.exists(), "test data home must start absent");
+fn run_with_isolated_home(args: &[&str]) -> (Output, tempfile::TempDir) {
+    // Reserve a unique parent atomically. The data home itself must remain
+    // absent until the command under test chooses to initialize it.
+    let root = tempfile::tempdir().expect("reserve private test root");
+    let home = root.path().join("data");
+    assert!(!home.exists(), "test data home must start absent");
 
     let output = Command::new(env!("CARGO_BIN_EXE_lico"))
         .args(args)
-        .env("LICOUP_HOME", &home.0)
+        .env("LICOUP_HOME", &home)
         .output()
         .expect("packaged CLI binary must launch");
-    (output, home)
+    (output, root)
 }
 
 #[test]
@@ -45,7 +29,7 @@ fn version_flag_reports_the_package_version_without_opening_data_home() {
         format!("lico {}", env!("CARGO_PKG_VERSION"))
     );
     assert!(
-        !home.0.exists(),
+        !home.path().join("data").exists(),
         "version command must not initialize its data home"
     );
 }
@@ -63,7 +47,7 @@ fn serve_help_is_available_without_opening_data_home() {
     assert!(stdout.contains("Usage: lico serve --stdio"));
     assert!(stdout.contains("JSON-RPC 2.0"));
     assert!(
-        !home.0.exists(),
+        !home.path().join("data").exists(),
         "serve help must not initialize its data home"
     );
 }

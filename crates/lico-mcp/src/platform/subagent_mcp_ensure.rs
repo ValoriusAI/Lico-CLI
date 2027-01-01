@@ -68,6 +68,15 @@ impl SubagentMcpEnsureError {
     }
 }
 
+fn direct_config(agent_id: &str) -> Option<provider_mcp_registration::ProviderConfigKind> {
+    use provider_mcp_registration::ProviderConfigKind;
+    match agent_id {
+        "codex" => Some(ProviderConfigKind::Codex),
+        "factory" => Some(ProviderConfigKind::Factory),
+        _ => None,
+    }
+}
+
 pub fn status(
     agent_id: &str,
     binary_path: Option<&Path>,
@@ -75,7 +84,7 @@ pub fn status(
     config_path: Option<&Path>,
 ) -> SubagentMcpEnsureState {
     match agent_id {
-        "codex" => {
+        id if let Some(kind) = direct_config(id) => {
             if binary_path.is_none() {
                 return SubagentMcpEnsureState::Unavailable;
             }
@@ -86,15 +95,10 @@ pub fn status(
                 return SubagentMcpEnsureState::Unavailable;
             };
             let result = match config_path {
-                Some(explicit) => provider_mcp_registration::status_with_config_path(
-                    provider_mcp_registration::ProviderConfigKind::Codex,
-                    &path,
-                    explicit,
-                ),
-                None => provider_mcp_registration::status(
-                    provider_mcp_registration::ProviderConfigKind::Codex,
-                    &path,
-                ),
+                Some(explicit) => {
+                    provider_mcp_registration::status_with_config_path(kind, &path, explicit)
+                }
+                None => provider_mcp_registration::status(kind, &path),
             };
             match result {
                 Ok(true) => SubagentMcpEnsureState::Ready,
@@ -157,7 +161,7 @@ pub fn plan(
     config_path: Option<&Path>,
 ) -> Result<SubagentMcpEnsurePlan, SubagentMcpEnsureError> {
     match agent_id {
-        "codex" => {
+        id if let Some(kind) = direct_config(id) => {
             if binary_path.is_none_or(|path| !path.is_file()) {
                 return Err(SubagentMcpEnsureError::InvalidBinary);
             }
@@ -168,15 +172,10 @@ pub fn plan(
             let plan = match config_path {
                 Some(explicit) => {
                     provider_mcp_registration::RegistrationPlan::prepare_with_config_path(
-                        provider_mcp_registration::ProviderConfigKind::Codex,
-                        &path,
-                        explicit,
+                        kind, &path, explicit,
                     )
                 }
-                None => provider_mcp_registration::RegistrationPlan::prepare(
-                    provider_mcp_registration::ProviderConfigKind::Codex,
-                    &path,
-                ),
+                None => provider_mcp_registration::RegistrationPlan::prepare(kind, &path),
             }
             .map_err(map_registration_error)?;
             Ok(SubagentMcpEnsurePlan {
@@ -259,7 +258,7 @@ pub fn install(
     config_path: Option<&Path>,
 ) -> Result<(bool, bool), SubagentMcpEnsureError> {
     match agent_id {
-        "codex" => {
+        id if let Some(kind) = direct_config(id) => {
             if binary_path.is_none_or(|path| !path.is_file()) {
                 return Err(SubagentMcpEnsureError::InvalidBinary);
             }
@@ -270,15 +269,10 @@ pub fn install(
             let plan = match config_path {
                 Some(explicit) => {
                     provider_mcp_registration::RegistrationPlan::prepare_with_config_path(
-                        provider_mcp_registration::ProviderConfigKind::Codex,
-                        &path,
-                        explicit,
+                        kind, &path, explicit,
                     )
                 }
-                None => provider_mcp_registration::RegistrationPlan::prepare(
-                    provider_mcp_registration::ProviderConfigKind::Codex,
-                    &path,
-                ),
+                None => provider_mcp_registration::RegistrationPlan::prepare(kind, &path),
             }
             .map_err(map_registration_error)?;
             let mut permit = plan
@@ -386,18 +380,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn codex_subagent_mcp_is_supported_rather_than_refused() {
-        assert_eq!(
-            status("codex", None, None, None),
-            SubagentMcpEnsureState::Unavailable
-        );
-        assert_eq!(
-            plan("codex", None, None, None).unwrap_err(),
-            SubagentMcpEnsureError::InvalidBinary
-        );
-        assert_eq!(
-            install("codex", None, None, "", false, None).unwrap_err(),
-            SubagentMcpEnsureError::InvalidBinary
-        );
+    fn codex_and_factory_require_an_installed_binary() {
+        for id in ["codex", "factory"] {
+            assert_eq!(
+                status(id, None, None, None),
+                SubagentMcpEnsureState::Unavailable
+            );
+            assert_eq!(
+                plan(id, None, None, None).unwrap_err(),
+                SubagentMcpEnsureError::InvalidBinary
+            );
+            assert_eq!(
+                install(id, None, None, "", false, None).unwrap_err(),
+                SubagentMcpEnsureError::InvalidBinary
+            );
+        }
     }
 }

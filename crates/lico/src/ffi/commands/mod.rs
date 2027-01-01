@@ -1878,6 +1878,26 @@ fn build_command_table() -> CommandTable {
     });
     table.register_command(CommandSpec {
         source_module: "extension_host.rs",
+        handler_name: "handle_ui_notices",
+        path: &["extension-host", "ui-notices"],
+        required_positionals: &[
+            RequiredArgumentSpec {
+                name: "data-root",
+                kind: RequiredArgumentKind::Text,
+            },
+            RequiredArgumentSpec {
+                name: "package-id",
+                kind: RequiredArgumentKind::Text,
+            },
+        ],
+        options: &[],
+        constraints: &[],
+        cardinality: CommandCardinality::Exact,
+        handler: extension_host::handle_ui_notices,
+        help: "Read recent notices for one plugin",
+    });
+    table.register_command(CommandSpec {
+        source_module: "extension_host.rs",
         handler_name: "handle_ui_catalog",
         path: &["extension-host", "ui-catalog"],
         required_positionals: &[RequiredArgumentSpec {
@@ -4527,7 +4547,6 @@ fn build_command_table() -> CommandTable {
         path: &["mcp", "remote", "register"],
         required_positionals: &[],
         options: Box::leak(Box::new([
-            opt_text("preset"),
             opt_text("server"),
             opt_text("url"),
             opt_text("origin"),
@@ -4540,7 +4559,7 @@ fn build_command_table() -> CommandTable {
         constraints: &[],
         cardinality: CommandCardinality::Options,
         handler: mcp::handle_remote_register,
-        help: "Register a remote Streamable HTTP MCP server using flat options or a named preset.",
+        help: "Register a remote Streamable HTTP MCP server using a server ID and endpoint.",
     });
     table.register_command(CommandSpec {
         source_module: "mcp.rs",
@@ -4559,7 +4578,6 @@ fn build_command_table() -> CommandTable {
         path: &["mcp", "remote", "status"],
         required_positionals: &[],
         options: Box::leak(Box::new([
-            opt_text("preset"),
             opt_text("server"),
             opt_text("origin"),
             opt_json_flag,
@@ -4574,11 +4592,7 @@ fn build_command_table() -> CommandTable {
         handler_name: "handle_remote_remove",
         path: &["mcp", "remote", "remove"],
         required_positionals: &[],
-        options: Box::leak(Box::new([
-            opt_text("preset"),
-            opt_text("server"),
-            opt_json_flag,
-        ])),
+        options: Box::leak(Box::new([opt_text("server"), opt_json_flag])),
         constraints: &[],
         cardinality: CommandCardinality::Options,
         handler: mcp::handle_remote_remove,
@@ -4590,7 +4604,6 @@ fn build_command_table() -> CommandTable {
         path: &["mcp", "remote", "tools"],
         required_positionals: &[],
         options: Box::leak(Box::new([
-            opt_text("preset"),
             opt_text("server"),
             opt_text("origin"),
             opt_flag("initialize"),
@@ -4607,29 +4620,19 @@ fn build_command_table() -> CommandTable {
         path: &["mcp", "remote", "call"],
         required_positionals: &[],
         options: Box::leak(Box::new([
-            opt_text("preset"),
             opt_text("server"),
             opt_text("origin"),
             opt_text("tool"),
             opt_text_repeat("arg"),
-            opt_text("organization-id"),
-            opt_text("plan-id"),
-            opt_text("node-id"),
-            opt_text("status"),
-            opt_text("summary"),
-            opt_text("title"),
-            opt_text("commit-sha"),
-            opt_text("candidate-ref"),
-            opt_text("claim-token"),
-            opt_text("local-plan-id"),
-            opt_text("error-code"),
+            opt_text_repeat("arg-string"),
+            opt_text("args-json"),
             opt_flag("initialize"),
             opt_json_flag,
         ])),
         constraints: &[],
         cardinality: CommandCardinality::Options,
         handler: mcp::handle_remote_call,
-        help: "Call a remote Streamable HTTP MCP tool using flat preset options and shared host.custody auth.",
+        help: "Call a remote Streamable HTTP MCP tool using --args-json, --arg and --arg-string and shared host.custody auth.",
     });
     table.register_command(CommandSpec {
         source_module: "mcp.rs",
@@ -4637,7 +4640,6 @@ fn build_command_table() -> CommandTable {
         path: &["mcp", "remote", "stdio"],
         required_positionals: &[],
         options: Box::leak(Box::new([
-            opt_text("preset"),
             opt_text("server"),
             opt_text("origin"),
         ])),
@@ -6872,7 +6874,7 @@ fn build_command_table() -> CommandTable {
         handler_name: "handle_project_virtual_node_list",
         path: &["project", "virtual-node", "list"],
         required_positionals: &[],
-        options: Box::leak(Box::new([opt_text("project-id"), opt_json_flag])),
+        options: Box::leak(Box::new([opt_text("project-id"), opt_text("plugin-id"),opt_json_flag])),
         constraints: &[],
         cardinality: CommandCardinality::Options,
         handler: project::handle_project_virtual_node_list,

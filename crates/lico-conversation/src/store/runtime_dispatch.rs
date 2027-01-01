@@ -838,7 +838,10 @@ impl ConversationStore {
             if let Ok(event) = self.with_connection(|conn| event_by_id(conn, &scope.event_id)) {
                 self.sync_telostate_event(&event, None);
             }
-            let _ = self.release_write_scope(&scope.conversation_id, &scope.dispatch_id);
+        })
+        .and_then(|state| {
+            self.release_direct_writer(&scope.conversation_id, &scope.dispatch_id)?;
+            Ok(state)
         })
     }
 }

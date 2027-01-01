@@ -7,9 +7,7 @@ use serde_json::{Map, Value, json};
 mod approval;
 pub(super) mod events;
 use super::EventKind;
-mod sandbox;
-pub(super) use sandbox::reconcile_sandboxes;
-
+pub(crate) mod layers;
 use crate::domain::assistant_continuity::execution::event_source_ref;
 use anyhow::ensure;
 use lico_application::room::{RoomCapability, RoomOperation};
@@ -20,16 +18,19 @@ pub(super) mod runs;
 
 pub(super) fn execute(
     store: &ConversationStore,
-    mut request: Value,
+    request: Value,
     runtime: Option<&Arc<dyn runs::PrismRuntime>>,
 ) -> Result<Value> {
+    execute_with_handoff(store, request, runtime, None)
+}
+
+pub(super) fn execute_with_handoff(
+    store: &ConversationStore,
+    mut request: Value,
+    runtime: Option<&Arc<dyn runs::PrismRuntime>>,
+    handoff: Option<lico_conversation::store::PrismHandoff>,
+) -> Result<Value> {
     use RoomOperation::*;
-    if let Some(raw_room) = request.get("conversationId").and_then(Value::as_str)
-        && raw_room.starts_with("prism-")
-        && let Ok(resolved) = store.resolve_conversation_id(raw_room)
-    {
-        request["conversationId"] = Value::String(resolved);
-    }
     let actor = if request["action"] == "conversation.room.mcp" {
         ensure!(
             runtime.is_some(),
@@ -49,11 +50,7 @@ pub(super) fn execute(
             )),
             "prism_scope_denied"
         );
-        let room = required_str(scope, "conversationId")?;
-        ensure!(
-            request["request"]["conversationId"] == room,
-            "prism_scope_denied"
-        );
+        let room = required_str(scope, "conversationId")?.to_owned();
         let actor = PrismActor::Member {
             membership: required_str(scope, "membershipId")?.to_owned(),
             provider: required_str(scope, "providerId")?.to_owned(),
@@ -63,27 +60,49 @@ pub(super) fn execute(
                 .transpose()?,
         };
         request = request["request"].take();
+        let nested = request
+            .as_object_mut()
+            .ok_or_else(|| anyhow!("invalid_request"))?;
+        if !nested.contains_key("conversationId") && !nested.contains_key("room") {
+            nested.insert("conversationId".into(), json!(room));
+        }
+        ensure!(
+            nested
+                .get("conversationId")
+                .or_else(|| nested.get("room"))
+                .and_then(Value::as_str)
+                == Some(&room),
+            "prism_scope_denied"
+        );
         actor
     } else {
-        if request["action"] == Inspect.capability().action
-            && (request.get("verifyCommand").is_some() || request.get("verifyArgs").is_some())
-        {
-            request["action"] = json!(Verify.capability().action);
-        }
         PrismActor::Owner
     };
     let object = request
-        .as_object()
+        .as_object_mut()
         .ok_or_else(|| anyhow!("invalid_request"))?;
     let capability = RoomCapability::by_action(required_str(object, "action")?)
         .ok_or_else(|| anyhow!("invalid_request"))?;
-    ensure!(capability.accepts(object, true), "invalid_request");
+    ensure!(capability.normalize(object, true), "invalid_request");
+    if capability.defaults_room() {
+        let room = lico_conversation::room_verbs::resolve_room_id(
+            store,
+            optional_str(object, "conversationId"),
+        )?;
+        object.insert("conversationId".into(), json!(room));
+    }
+    if matches!(actor, PrismActor::Owner)
+        && let Some(raw_room) = optional_str(object, "conversationId")
+        && raw_room.starts_with("prism-")
+        && let Ok(resolved) = store.resolve_conversation_id(raw_room)
+    {
+        object.insert("conversationId".into(), json!(resolved));
+    }
+    let object = &*object;
     let operation = capability.operation;
     if matches!(actor, PrismActor::Owner)
-        && (matches!(
-            operation,
-            Summon | BlackboardWrite | BlackboardPatch | Promote
-        ) || object.contains_key("callerAgentId")
+        && (matches!(operation, Summon | BlackboardWrite | BlackboardPatch)
+            || object.contains_key("callerAgentId")
             || object.contains_key("callerSessionId")
             || object.contains_key("callerConversationId"))
     {
@@ -132,10 +151,17 @@ pub(super) fn execute(
     }
     match operation {
         Roster => handle_room_roster(object),
-        Summon => runs::summon(store, object, &actor, runtime, |params| match runtime {
-            Some(rt) => rt.send(params),
-            None => crate::agent_port::send(params),
-        }),
+        Summon => runs::summon(
+            store,
+            object,
+            &actor,
+            runtime,
+            handoff,
+            |params| match runtime {
+                Some(rt) => rt.send(params),
+                None => crate::agent_port::send(params),
+            },
+        ),
         RunStatus | ContextSearch | ContextSlice => {
             let result = runs::read(store, operation, object, &actor, runtime)?;
             if operation == ContextSearch
@@ -167,11 +193,6 @@ pub(super) fn execute(
         Wait => runs::wait_runs(store, object, &actor, runtime),
         RunCancel => runs::cancel_run(store, object, &actor, delegated.is_some(), runtime),
         RunApprove => runs::approve_run(store, object, &actor),
-        Prepare => sandbox::handle_sandbox_prepare(object),
-        Inspect => sandbox::inspect(&request),
-        Verify => sandbox::verify(&request),
-        Promote => sandbox::handle_sandbox_promote(store, object),
-        Discard => sandbox::handle_sandbox_discard(object),
         BlackboardRead => Ok(serde_json::to_value(
             store.room_blackboard(required_str(object, "conversationId")?)?,
         )?),
@@ -701,8 +722,7 @@ fn roster_models(agent_id: &str, catalog: Option<&Value>) -> Vec<Value> {
                 .or_else(|| entry["name"].as_str())
                 .or_else(|| entry["id"].as_str())
                 .filter(|id| !id.is_empty())?;
-            let mut model =
-                json!({"id":id,"tier":classify_model_tier(agent_id,id),"sandboxOptional":true});
+            let mut model = json!({"id":id,"tier":classify_model_tier(agent_id,id)});
             if let Some(efforts) = entry["reasoningEfforts"]
                 .as_array()
                 .filter(|items| !items.is_empty())
@@ -741,7 +761,6 @@ pub(super) fn handle_room_roster(object: &Map<String, Value>) -> Result<Value> {
                 "status": entry.status,
                 "configured": entry.configured,
                 "roleTier": default_tier,
-                "sandboxOptional": true,
                 "models": models,
                 "quotaSnapshot": quota.get(id),
             })
@@ -750,7 +769,7 @@ pub(super) fn handle_room_roster(object: &Map<String, Value>) -> Result<Value> {
     Ok(json!({
         "schemaVersion":"licoup.dynamic-room.roster.v1", "specialists":specialists,
         "quotaSnapshots":quota.values().collect::<Vec<_>>(),
-        "sandboxes":sandbox::list_sandboxes(optional_str(object,"conversationId")).unwrap_or_default()
+
     }))
 }
 
@@ -761,7 +780,7 @@ fn part(kind: EventPartKind, content: String) -> NewEventPart {
         content,
     }
 }
-const SUMMON_TIMEOUT_MS: u64 = 0;
+const SUMMON_TIMEOUT_MS: u64 = 900_000;
 const READ_ONLY_BOUNDARY: &str = "[READ-ONLY SPECIALIST TURN: Inspect and report only. Do not create, modify, or delete any files or run mutating commands.]";
 
 fn apply_turn_policy(
@@ -773,11 +792,10 @@ fn apply_turn_policy(
     let timeout = object
         .get("timeoutMs")
         .and_then(Value::as_u64)
+        .filter(|ms| *ms > 0)
         .unwrap_or(SUMMON_TIMEOUT_MS);
     params["timeoutMs"] = json!(timeout);
-    if timeout == 0 {
-        params["timeoutUnbounded"] = json!(true);
-    }
+    params["idleTimeoutMs"] = json!(timeout);
     let permission = optional_str(object, "permissionMode");
     let interactive = matches!(permission, Some("ask" | "normal" | "plan"));
     if !interactive {
@@ -818,9 +836,9 @@ fn apply_turn_policy(
 fn summon_with(
     store: &ConversationStore,
     object: &Map<String, Value>,
-    send: impl FnOnce(&Value) -> Result<Value, crate::platform::runtime_adapters::RuntimeAdapterError>,
+    send: impl FnMut(&Value) -> Result<Value, crate::platform::runtime_adapters::RuntimeAdapterError>,
 ) -> Result<Value> {
-    runs::summon(store, object, &PrismActor::Owner, None, send)
+    runs::summon(store, object, &PrismActor::Owner, None, None, send)
 }
 
 /// Provider diagnostics are not assistant content. Keep a short first sentence,
@@ -947,20 +965,6 @@ fn specialist_escalation(agent: &str, response: &Value) -> Option<Value> {
     Some(json!({"kind":kind,"specialist":agent,"reason":reason,"requestedScope":scope}))
 }
 
-fn scope_escalation(agent: &str, inspection: Option<&Value>) -> Option<Value> {
-    let violations = inspection?["scopeViolations"].as_array()?;
-    if violations.is_empty() {
-        return None;
-    }
-    let paths: Vec<_> = violations
-        .iter()
-        .filter_map(Value::as_str)
-        .filter_map(|v| v.split_once(':').map(|(_, path)| path))
-        .collect();
-    Some(json!({"kind":"scope","specialist":agent,
-        "reason":"The workspace contains changes outside the permitted scope.","requestedScope":paths}))
-}
-
 pub(super) fn format_blackboard_context(
     store: &ConversationStore,
     conversation_id: &str,
@@ -977,18 +981,6 @@ fn assemble_context_packet(
     instruction: &str,
 ) -> Result<String> {
     let mut packet = String::new();
-    if let Some(anchor) = store
-        .governance()
-        .ok()
-        .and_then(|gov| gov.format_anchor_context(conversation_id).ok().flatten())
-    {
-        packet.push_str(&anchor);
-        packet.push_str("\n\n");
-    }
-    if let Some(board) = format_blackboard_context(store, conversation_id)? {
-        packet.push_str(&board);
-        packet.push_str("\n\n");
-    }
     if source_event_ids.is_empty() {
         packet.push_str(instruction);
         return Ok(packet);
@@ -1006,6 +998,18 @@ fn assemble_context_packet(
             .collect::<Vec<_>>()
             .join("\n");
         if excerpt.trim().is_empty() {
+            if event.parts.iter().any(|part| {
+                part.kind == EventPartKind::Metadata
+                    && serde_json::from_str::<Value>(&part.content).is_ok_and(|meta| {
+                        meta["kind"] == "dynamic-room.specialist-turn"
+                            && meta["posture"] == "backstage"
+                    })
+            }) {
+                packet.push_str(&format!(
+                    "--- Event {event_id} (backstage result private) ---\n"
+                ));
+                continue;
+            }
             return Err(anyhow!("conversation_event_not_found"));
         }
         packet.push_str(&format!("--- Event {event_id} ---\n{excerpt}\n"));
@@ -1272,7 +1276,7 @@ pub(super) fn execute_room_telos(
 mod tests {
     use super::*;
     #[test]
-    fn specialist_policy_keeps_interactive_requests_explicit_and_zero_unbounded() {
+    fn specialist_policy_keeps_interactive_requests_explicit_and_zero_uses_idle_default() {
         let policy = |agent: &str, object: Value| {
             let mut params = json!({});
             apply_turn_policy(&mut params, agent, object.as_object().unwrap(), false);
@@ -1280,7 +1284,7 @@ mod tests {
         };
         assert_eq!(
             policy("codex", json!({})),
-            json!({"allowAll":true,"approvalScope":"turn","approvalPolicy":"never","sandbox":"workspace-write","timeoutMs":0,"timeoutUnbounded":true})
+            json!({"allowAll":true,"approvalScope":"turn","approvalPolicy":"never","sandbox":"workspace-write","timeoutMs":900000,"idleTimeoutMs":900000})
         );
         assert_eq!(
             policy("codex", json!({"timeoutMs": 30_000}))["timeoutMs"],
@@ -1290,7 +1294,7 @@ mod tests {
             let request = policy("devin", json!({"permissionMode":mode,"timeoutMs":0}));
             assert_eq!(
                 request,
-                json!({"permissionMode":"normal","timeoutMs":0,"timeoutUnbounded":true})
+                json!({"permissionMode":"normal","timeoutMs":900000,"idleTimeoutMs":900000})
             );
         }
         for mode in ["auto", "autonomous", "bypass", "workspace-write"] {
@@ -1398,9 +1402,14 @@ mod tests {
                 assert!(params.get("sessionId").is_none());
                 if agent == "codex" {
                     assert_eq!(params["sandbox"], "read-only");
-                    assert_eq!(params["text"], "Review");
+                    assert!(params["text"].as_str().unwrap().ends_with("Review"));
                 } else {
-                    assert_eq!(params["text"], format!("{READ_ONLY_BOUNDARY}\n\nReview"));
+                    assert!(
+                        params["text"]
+                            .as_str()
+                            .unwrap()
+                            .ends_with(&format!("{READ_ONLY_BOUNDARY}\n\nReview"))
+                    );
                 }
                 Ok(json!({"ok":true,"sessionId":"read-only","output":"inspection"}))
             })
@@ -1437,8 +1446,7 @@ mod tests {
         store
             .write_room_blackboard(&room.id, "shared facts", Some(0), None)
             .unwrap();
-        let block =
-            "[Room Shared Blackboard — revision 1]\nshared facts\n[End Room Shared Blackboard]\n\n";
+        let block = "<lico-wake>\nBoard: shared facts";
         for posture in ["speech", "backstage", "workcard"] {
             for ids in [vec![], vec![source.id.clone()]] {
                 let args = json!({"conversationId":room.id,"agentId":"pi","prompt":"instruction","sourceEventIds":ids,"posture":posture});
@@ -1538,8 +1546,8 @@ mod tests {
         assert_eq!(classify_model_tier("opencode", "flash"), "scout");
         assert_eq!(classify_model_tier("codex", "GPT-6.3-ASTRA"), "heavy");
         assert_eq!(
-            roster_models("codex", Some(&json!({"models":["astra"]})))[0]["sandboxOptional"],
-            true
+            roster_models("codex", Some(&json!({"models":["astra"]})))[0]["tier"],
+            "heavy"
         );
     }
 }

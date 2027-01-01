@@ -8,6 +8,7 @@ pub mod execution;
 pub mod host;
 pub mod live;
 pub mod observation;
+pub(crate) mod rotation;
 
 pub use adoption::{AdoptionPolicy, AdoptionStage};
 pub use cognition::{UnavailableInterpretationService, interpretation_port};

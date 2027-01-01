@@ -174,6 +174,7 @@ pub(super) fn configure_connection(connection: &Connection) -> StoreResult<()> {
 
 pub(super) fn initialize_schema(connection: &mut Connection) -> StoreResult<()> {
     configure_connection(connection)?;
+    prism::upgrade_runs(connection)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure_current_layout(&transaction)?;
     normalize_existing_groups(&transaction)?;
@@ -188,6 +189,7 @@ fn ensure_current_layout(connection: &Connection) -> StoreResult<()> {
     connection.execute_batch(blind_room_bindings::TABLE)?;
     connection.execute_batch(prism::TABLES)?;
     connection.execute_batch(native_sessions::TABLE)?;
+    connection.execute_batch(rotation::TABLES)?;
     connection.execute_batch(admission_keys::TABLE)?;
     ensure_column(connection, "event_parts", "execution_kind", "TEXT")?;
     ensure_column(

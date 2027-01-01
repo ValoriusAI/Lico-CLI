@@ -59,6 +59,10 @@ impl Home {
             .env("LICOUP_HOME", self.0.join("unused-env"))
             .env("LICOUP_PORTABLE_DIR", self.0.join("unused"))
             .env_remove("LICOUP_CLIENT_PID")
+            .env_remove("LICO_MCP_CALLER_PROVIDER")
+            .env_remove("LICO_MCP_CONVERSATION_ID")
+            .env_remove("LICO_MCP_MEMBERSHIP_ID")
+            .env_remove("LICO_MCP_PARENT_DISPATCH_ID")
             .env_remove("PRISM_RUN_LINEAGE")
             .env("LICOUP_PRISM_CALL_BUDGET", "invalid")
             .stdin(Stdio::piped())
@@ -156,10 +160,14 @@ fn offline_quota_catalog_and_scan_complete_on_fresh_home_and_clean_eof() {
     cmd.env_clear().env("PATH","/usr/bin:/bin:/usr/sbin:/sbin")
         .env("HOME",&root).env("TMPDIR",&root).env("LICOUP_HOME",&data).current_dir("/")
         .arg("-D").arg(format!("HELPER={}",binary.display()))
+        .arg("-D").arg(format!("FIXTURE={}",root.display()))
         .args(["-p",concat!(
             "(version 1)(allow default)(deny network*)",
             "(allow network* (local unix-socket) (remote unix-socket))",
             "(deny file-read-data file-write* (subpath \"/Users\"))",
+            // A repository-local TMPDIR may itself be below /Users. Keep the
+            // synthetic home writable while denying every other user file.
+            "(allow file-read-data file-write* (subpath (param \"FIXTURE\")))",
             "(allow file-read* (literal (param \"HELPER\")))",
             "(deny process-exec)(allow process-exec (literal (param \"HELPER\")) (subpath \"/usr/bin\") (subpath \"/bin\"))"
         )])
@@ -208,7 +216,6 @@ fn offline_quota_catalog_and_scan_complete_on_fresh_home_and_clean_eof() {
 
 mod dynamic_room {
     use super::*;
-    use std::path::Path;
 
     fn rpc(session: &mut Session, params: Value) -> Value {
         let action = params["action"].clone();
@@ -258,6 +265,107 @@ mod dynamic_room {
             "conversationId":"lico-group-default","key":"bootstrap","content":"reserved"}),
         );
         room(session)
+    }
+
+    #[test]
+    fn workspace_undo_preserves_later_edits_through_cli_and_stdio() -> anyhow::Result<()> {
+        use lico_conversation_host::domain::client_conversation::{
+            ConversationService, PrismJob, PrismRuntime,
+        };
+        use lico_conversation_host::platform::runtime_adapters::RuntimeAdapterError;
+        struct Editor;
+        impl PrismRuntime for Editor {
+            fn submit(&self, job: PrismJob) -> anyhow::Result<()> {
+                job();
+                Ok(())
+            }
+            fn kick(&self, _: &str, _: &str) {}
+            fn send(&self, p: &Value) -> Result<Value, RuntimeAdapterError> {
+                let root = PathBuf::from(p["cwd"].as_str().unwrap());
+                let file = if p["text"].as_str().unwrap().ends_with("edit X") {
+                    "X"
+                } else {
+                    "Y"
+                };
+                fs::write(root.join(file), "changed").unwrap();
+                Ok(json!({"ok":true,"output":"done"}))
+            }
+        }
+        let home = Home::new();
+        let repo = home.0.join("project");
+        private_dir(repo.join(".git/objects"))?;
+        for file in ["X", "Y"] {
+            fs::write(repo.join(file), "initial")?;
+        }
+        let service = ConversationService::open(&home.0.join("selected"))?
+            .with_prism_runtime(std::sync::Arc::new(Editor));
+        service.execute(json!({"action":"conversation.room.blackboard.patch","conversationId":"lico-group-default","key":"bootstrap","content":"reserved"}))?;
+        let room=service.execute(json!({"action":"conversation.create","title":"Undo",
+            "owner":{"id":"human:local","kind":"human","displayName":"Owner"},
+            "members":[{"principal":{"id":"agent:codex","kind":"agent","agentId":"codex","displayName":"Codex"}}]}))?;
+        service.store().runtime_binding_with_private_location(
+            lico_conversation::RuntimeBinding {
+                id: "binding".into(),
+                conversation_id: room["id"].as_str().unwrap().into(),
+                membership_id: member(&room, "agent").as_str().unwrap().into(),
+                lane: "native".into(),
+                availability: "available".into(),
+                safe_reason: None,
+            },
+            None,
+            None,
+            repo.to_str(),
+        )?;
+        let stdio = |params: &Value| -> anyhow::Result<Value> {
+            use lico_conversation_host::stdio_rpc::{
+                PersistentConversationRuntime, serve_stdio_rpc_with_persistent_conversation,
+            };
+            let frame = json!({"jsonrpc":"2.0","id":1,"method":"client.conversation.execute","params":params});
+            let output = serve_stdio_rpc_with_persistent_conversation(
+                std::io::Cursor::new(format!("{frame}\n")),
+                Vec::new(),
+                |_, _| anyhow::bail!("unexpected CLI fallback"),
+                PersistentConversationRuntime::new(service.store().clone()),
+                service.clone(),
+            )?;
+            let response: Value = serde_json::from_slice(&output)?;
+            Ok(response["result"].clone())
+        };
+        let edit = |prompt: &str| {
+            service.execute(
+                json!({"action":"conversation.room.summon","conversationId":room["id"],
+            "agentId":"codex","prompt":prompt,"workingDirectory":repo}),
+            )
+        };
+        let a = edit("edit X")?;
+        let b = edit("edit Y")?;
+        assert!(a["opId"].is_string() && b["opId"].is_string(), "{a} {b}");
+        assert_eq!(fs::read_to_string(repo.join("X"))?, "changed");
+        let mut req = json!({"action":"conversation.workspace.undo","conversationId":room["id"],"opId":a["opId"],"workingDirectory":repo});
+        let response = stdio(&req)?;
+        assert_eq!(response["result"]["undone"], true, "{response}");
+        assert_eq!(fs::read_to_string(repo.join("X"))?, "initial");
+        assert_eq!(fs::read_to_string(repo.join("Y"))?, "changed");
+        fs::write(repo.join("Y"), "diverged")?;
+        let mut conflict = req.clone();
+        conflict["opId"] = b["opId"].clone();
+        assert_eq!(
+            stdio(&conflict)?["error"]["code"],
+            "workspace_undo_conflict"
+        );
+        assert_eq!(fs::read_to_string(repo.join("Y"))?, "diverged");
+        fs::write(repo.join("Y"), "changed")?;
+        assert_eq!(
+            cli_reply(&home, &req)["error"]["code"],
+            "workspace_undo_conflict"
+        );
+        req["opId"] = b["opId"].clone();
+        req.as_object_mut().unwrap().remove("workingDirectory");
+        assert_eq!(cli(&home, &req)["undone"], true);
+        assert_eq!(fs::read_to_string(repo.join("Y"))?, "initial");
+        req["opId"] = json!("unknown");
+        assert_eq!(stdio(&req)?["error"]["code"], "workspace_undo_not_found");
+        Ok(())
     }
 
     fn member(room: &Value, kind: &str) -> Value {
@@ -411,9 +519,9 @@ mod dynamic_room {
         assert_eq!(
             codex["models"],
             json!([
-            {"id":"gpt-6.3-astra","tier":"heavy","sandboxOptional":true},
-            {"id":"mini","tier":"scout","sandboxOptional":true},
-            {"id":"ordinary","tier":"specialist","sandboxOptional":true}])
+            {"id":"gpt-6.3-astra","tier":"heavy"},
+            {"id":"mini","tier":"scout"},
+            {"id":"ordinary","tier":"specialist"}])
         );
         assert_eq!(codex["quotaSnapshot"]["windows"][0]["usedPercent"], 21.0);
         assert_eq!(codex["quotaSnapshot"]["status"], "stale");
@@ -549,7 +657,7 @@ mod dynamic_room {
                 }
             );
             assert_eq!(result["runId"], result["summonId"]);
-            let mut expected = json!({"kind":"dynamic-room.summon","summonId":result["summonId"],"runId":result["runId"],"membershipId":result["membershipId"],"agentId":"opencode","displayName":"OpenCode","posture":posture,"model":"flash","sourceEventIds":[source],"sandboxId":null});
+            let mut expected = json!({"kind":"dynamic-room.summon","summonId":result["summonId"],"runId":result["runId"],"membershipId":result["membershipId"],"agentId":"opencode","displayName":"OpenCode","posture":posture,"model":"flash","sourceEventIds":[source]});
             assert_eq!(metadata(events[0]), expected);
             expected.as_object_mut().unwrap().remove("sourceEventIds");
             expected["kind"] = json!("dynamic-room.specialist-turn");
@@ -557,7 +665,7 @@ mod dynamic_room {
             expected["failure"] = Value::Null;
             expected["escalation"] = Value::Null;
             expected["changedFiles"] = json!([]);
-            expected["diffStat"] = json!("");
+            expected["routeReceipt"] = json!({"requestedAgent":"opencode","resolvedAgent":"opencode","resolvedModel":"flash","pinAgent":false,"fiveHourUsedPercent":null,"hops":[]});
             assert_eq!(metadata(events[1]), expected);
             if posture == "backstage" {
                 assert!(
@@ -670,23 +778,15 @@ mod dynamic_room {
         );
         assert_eq!(cli(&home, &read), empty);
         assert_eq!(
-            mcp_call(
-                &mut client,
-                "lico_prism_blackboard_read",
-                json!({"conversationId":id})
-            ),
+            mcp_call(&mut client, "lico_board", json!({"room":id})),
             empty
         );
-        let denied = mcp_call(
-            &mut client,
-            "lico_prism_blackboard_write",
-            json!({"conversationId":id,"content":"denied","authorMembershipId":owner}),
-        );
+        let denied = mcp_call(&mut client, "lico_board", json!({"room":id,"set":"denied"}));
         assert_eq!(denied["reasonCode"], "assistant_membership_not_authorized");
         let mismatch = mcp_call(
             &mut client,
-            "lico_prism_blackboard_read",
-            json!({"conversationId":"lico-group-default"}),
+            "lico_board",
+            json!({"room":"lico-group-default"}),
         );
         assert_eq!(mismatch["isError"], true);
         designate(&mut session, &created);
@@ -697,8 +797,8 @@ mod dynamic_room {
         );
         let oversized = mcp_call(
             &mut client,
-            "lico_prism_blackboard_write",
-            json!({"conversationId":id,"content":"é".repeat(16385)}),
+            "lico_board",
+            json!({"room":id,"set":"é".repeat(16385)}),
         );
         assert_eq!(oversized["reasonCode"], "blackboard_too_large");
         assert_eq!(
@@ -718,8 +818,8 @@ mod dynamic_room {
         assert!(full["updatedAtUnixMs"].as_i64().unwrap() > 0);
         let overflow = mcp_call(
             &mut client,
-            "lico_prism_blackboard_patch",
-            json!({"conversationId":id,"key":"a","content":"","expectedSectionRevision":0}),
+            "lico_board",
+            json!({"room":id,"section":"a","content":"","expectedSectionRevision":0}),
         );
         assert_eq!(overflow["reasonCode"], "blackboard_too_large");
         assert_eq!(execute(&mut session, read.clone())["sections"], json!([]));
@@ -729,8 +829,8 @@ mod dynamic_room {
         );
         let cleared = mcp_call(
             &mut client,
-            "lico_prism_blackboard_write",
-            json!({"conversationId":id,"clear":true,"expectedRevision":1,"authorMembershipId":owner}),
+            "lico_board",
+            json!({"room":id,"clear":true,"expectedRevision":1}),
         );
         assert_eq!(cleared["ok"], true);
         assert_eq!(cleared["content"], "");
@@ -738,8 +838,8 @@ mod dynamic_room {
         assert_eq!(cleared["updatedByMembershipId"], agent);
         let written = mcp_call(
             &mut client,
-            "lico_prism_blackboard_write",
-            json!({"conversationId":id,"content":"on the board","expectedRevision":2}),
+            "lico_board",
+            json!({"room":id,"set":"on the board","expectedRevision":2}),
         );
         assert_eq!(written["revision"], 3);
         assert_eq!(cli(&home, &read)["content"], "on the board");
@@ -785,6 +885,14 @@ mod dynamic_room {
             )["revision"],
             0
         );
+        assert_eq!(
+            execute(
+                &mut session,
+                json!({"action":"conversation.room.blackboard.read"})
+            )["revision"],
+            0
+        );
+        assert_eq!(execute(&mut session, read)["revision"], 4);
     }
 
     #[test]
@@ -794,9 +902,9 @@ mod dynamic_room {
         let created = room(&mut session);
         let id = &created["id"];
         let mut client = mcp(&home, &created);
-        let tool = "lico_prism_blackboard_patch";
+        let tool = "lico_board";
         let update =
-            json!({"conversationId":id,"key":"z","content":"changed","expectedSectionRevision":1});
+            json!({"room":id,"section":"z","content":"changed","expectedSectionRevision":1});
         let denied = mcp_call(&mut client, tool, update.clone());
         assert_eq!(denied["reasonCode"], "assistant_membership_not_authorized");
         designate(&mut session, &created);
@@ -873,11 +981,7 @@ mod dynamic_room {
         assert_eq!(board, cli(&home, &read));
         assert_eq!(
             board,
-            mcp_call(
-                &mut client,
-                "lico_prism_blackboard_read",
-                json!({"conversationId":id})
-            )
+            mcp_call(&mut client, "lico_board", json!({"room":id}))
         );
     }
 
@@ -911,6 +1015,16 @@ mod dynamic_room {
                 assert!(status.get(private).is_none(), "{private}");
             }
             if status["state"] == "completed" {
+                // SQLite commits before the host broadcasts its final progress frame.
+                if status["progressEvents"]
+                    .as_array()
+                    .and_then(|events| events.last())
+                    .is_some_and(|last| last["state"] != "completed")
+                {
+                    assert!(start.elapsed() < Duration::from_secs(15), "{status}");
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
                 assert_eq!(status["posture"], "workcard");
                 assert!(status["eventId"].is_string());
                 assert!(
@@ -926,6 +1040,115 @@ mod dynamic_room {
             assert!(start.elapsed() < Duration::from_secs(15), "{status}");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn say_starts_the_host_for_a_specialist_and_keeps_plain_posts_on_it() {
+        let home = Home::new();
+        let rejected = home
+            .command()
+            .args(["say", "@Codex: review", "--cwd", "relative", "--await"])
+            .output()
+            .unwrap();
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("invalid_working_directory"));
+        let message = home.cli(
+            &[
+                "say",
+                "@Codex: note",
+                "--no-summon",
+                "--scope",
+                "lib",
+                "--json",
+            ],
+            None,
+        );
+        assert_eq!(message["sequence"], 1);
+        assert!(message.get("runId").is_none());
+        let board = home.cli(&["board", "--json"], None);
+        assert_eq!(board["activeWriteScopes"][0]["taskId"], message["taskId"]);
+        let tail = home.cli(&["tail", "--json"], None);
+        assert_eq!(tail["entries"][0]["entryId"], message["eventId"]);
+        let stored = home.cli(
+            &[
+                "conversation",
+                "execute",
+                "--require-running-host",
+                "--stdin-json",
+                "true",
+                "--json",
+            ],
+            Some(&json!({"action":"conversation.room.blackboard.read"})),
+        );
+        assert_eq!(stored["ok"], true);
+        let invalid = home.cli(
+            &["conversation","execute","--require-running-host","--stdin-json","true","--json"],
+            Some(&json!({"action":"conversation.room.summon","agent":"pi","message":"validate","cwd":"relative","dryRun":true})),
+        );
+        assert_eq!(invalid["error"]["code"], "invalid_working_directory");
+    }
+
+    #[test]
+    fn minimal_mcp_room_calls_preserve_membership_and_reject_self_calls() {
+        let home = Home::new();
+        let mut session = Session::new(&home);
+        let created = room_for_cli_reopen(&mut session);
+        designate(&mut session, &created);
+        let mut client = mcp(&home, &created);
+        for (name, args, reason) in [
+            (
+                "lico_prism_summon",
+                json!({"agent":"Codex","prompt":"self"}),
+                "subagent_self_call_rejected",
+            ),
+            (
+                "lico_prism_summon",
+                json!({"room":"other","agent":"pi","prompt":"review"}),
+                "subagent_cross_conversation_rejected",
+            ),
+            (
+                "lico_say",
+                json!({"room":"other","message":"review"}),
+                "subagent_cross_conversation_rejected",
+            ),
+        ] {
+            assert_eq!(mcp_call(&mut client, name, args)["reasonCode"], reason);
+        }
+        let message = mcp_call(&mut client, "lico_say", json!({"message":"@Codex: note"}));
+        assert_eq!(message["roomId"], created["id"], "{message}");
+        assert!(message.get("runId").is_none());
+        let handoff = mcp_call(
+            &mut client,
+            "lico_say",
+            json!({"handoff":{"owner":"pi","deliverable":"review","scope":["src"]}}),
+        );
+        assert!(
+            handoff["taskId"].is_string() && handoff.get("runId").is_none(),
+            "{handoff}"
+        );
+        mcp_reject(
+            &mut client,
+            "lico_say",
+            json!({"agent":"pi","message":"launch"}),
+        );
+        mcp_reject(
+            &mut client,
+            "lico_prism_summon",
+            json!({"owner":"pi","task":"legacy"}),
+        );
+        let run = mcp_call(
+            &mut client,
+            "lico_prism_summon",
+            json!({"agent":"pi","prompt":"review","dryRun":true}),
+        );
+        assert_eq!(run["conversationId"], created["id"], "{run}");
+        assert_eq!(run["posture"], "workcard");
+        let status = mcp_call(
+            &mut client,
+            "lico_prism_run_status",
+            json!({"runId":run["runId"]}),
+        );
+        assert_eq!(status["state"], "completed");
     }
 
     #[test]
@@ -956,6 +1179,10 @@ mod dynamic_room {
 
         let mut client = mcp(&home, &created);
         request.as_object_mut().unwrap().remove("action");
+        let args = request.as_object_mut().unwrap();
+        let agent = args.remove("agentId").unwrap();
+        args.insert("agent".into(), agent);
+        args.remove("conversationId");
         let assistant = mcp_call(&mut client, "lico_prism_summon", request.clone());
         assert_eq!(
             mcp_call(&mut client, "lico_prism_summon", request.clone()),
@@ -1040,9 +1267,16 @@ mod dynamic_room {
             if operation == "search" {
                 params["query"] = json!("Review");
             }
-            let tool = format!("lico_prism_context_{operation}");
+            mcp_reject(
+                &mut client,
+                &format!("lico_prism_context_{operation}"),
+                params.clone(),
+            );
+            let mut recall = params.clone();
+            recall.as_object_mut().unwrap().remove("conversationId");
+            recall["sourceConversationId"] = id.clone();
             assert_eq!(
-                mcp_call(&mut client, &tool, params.clone())["reasonCode"],
+                mcp_call(&mut client, "lico_peer_recall", recall)["reasonCode"],
                 "prism_context_unavailable"
             );
             params["action"] = json!(format!("conversation.room.context.{operation}"));
@@ -1071,8 +1305,8 @@ mod dynamic_room {
         assert_eq!(
             mcp_call(
                 &mut other,
-                "lico_prism_blackboard_patch",
-                json!({"conversationId":id,"key":format!("run:{}",receipt["runId"].as_str().unwrap()),"content":"forged"})
+                "lico_board",
+                json!({"room":id,"section":format!("run:{}",receipt["runId"].as_str().unwrap()),"content":"forged"})
             )["reasonCode"],
             "prism_scope_denied"
         );
@@ -1090,7 +1324,7 @@ mod dynamic_room {
     }
 
     #[test]
-    fn prism_reopen_reconciles_old_manifest_and_resets_canonical_room_in_place() {
+    fn prism_reopen_resets_canonical_room_in_place() {
         let home = Home::new();
         let mut session = Session::new(&home);
         let created = execute(
@@ -1119,17 +1353,6 @@ mod dynamic_room {
             patched["sections"],
             json!([{"key":"plan","content":"kept","revision":2}])
         );
-        let folder = home
-            .0
-            .join("selected/sandboxes")
-            .join(uuid::Uuid::new_v4().simple().to_string());
-        private_dir(&folder).unwrap();
-        let path = folder.join("manifest.json");
-        private_write(
-            &path,
-            json!({"conversationId":source,"extra":42}).to_string(),
-        )
-        .unwrap();
         drop(session);
         assert!(
             home.command()
@@ -1144,10 +1367,6 @@ mod dynamic_room {
         assert_eq!(active[0]["title"], "Prism");
         let id = &active[0]["id"];
         assert_eq!(id, "lico-group-default");
-        assert_eq!(
-            serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap(),
-            json!({"conversationId":id,"extra":42})
-        );
         let read = json!({"action":"conversation.room.blackboard.read","conversationId":id});
         let adopted = execute(&mut session, read.clone());
         assert_eq!(adopted["content"], "shared");
@@ -1173,6 +1392,87 @@ mod dynamic_room {
     }
 
     #[test]
+    fn continuity_receipts_and_local_peer_recall_use_the_selected_home() {
+        use lico_conversation::{ConversationStore, DispatchState, continuity::*};
+        let home = Home::new();
+        let mut session = Session::new(&home);
+        let caller = room_for_cli_reopen(&mut session);
+        let source = room(&mut session);
+        let id = source["id"].as_str().unwrap();
+        let receipt = json!({"action":"conversation.continuity.receipt","conversationId":id});
+        let answer = execute(&mut session, receipt.clone());
+        assert_eq!(answer, cli(&home, &receipt));
+        assert_eq!(answer["sessions"], json!([]));
+        let store = ConversationStore::open(&home.0.join("selected")).unwrap();
+        let scope = store
+            .prepare_runtime_dispatch(
+                "codex",
+                "",
+                "test",
+                Some(id),
+                member(&source, "agent").as_str(),
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .finish_runtime_dispatch(
+                &scope,
+                &json!({"output":"Keep the existing API"}),
+                DispatchState::Completed,
+                None,
+            )
+            .unwrap();
+        commit::put_agreement(
+            &store,
+            id,
+            &ContinuityAgreement {
+                id: "agreement:synthetic".into(),
+                scope: ContinuityAgreementScope::Conversation,
+                statement_ref: ContinuitySourceRef {
+                    owner_kind: ContinuitySourceOwnerKind::Event,
+                    opaque_id: scope.event_id.clone(),
+                    part_id: None,
+                    span: None,
+                    source_revision: 2,
+                    digest: "synthetic".into(),
+                    visibility_scope: ContinuityVisibilityScope::Conversation,
+                    validity: ContinuitySourceValidity::Current,
+                },
+                origin: ContinuityAgreementOrigin::UserExplicit,
+                effective_revision: 1,
+                supersedes: None,
+                valid_from: 1,
+                valid_until: None,
+                revocation_generation: 0,
+            },
+        )
+        .unwrap();
+        let mut client = mcp(&home, &caller);
+        let args = json!({"sourceConversationId":id});
+        let result = mcp_call(&mut client, "lico_peer_recall", args.clone());
+        assert_eq!(result["status"], "Current", "{result}");
+        assert_eq!(result["agreements"][0]["text"], "Keep the existing API");
+        mcp_reject(
+            &mut client,
+            "lico_peer_recall",
+            json!({"sourceConversationId":id,"owner":"forged"}),
+        );
+        commit::revoke_source(&store, id, &scope.event_id, false).unwrap();
+        assert_eq!(
+            mcp_call(&mut client, "lico_peer_recall", args.clone()),
+            json!({"status":"SourceRevoked"})
+        );
+        store
+            .upsert_blind_room_binding(id, "https://example.invalid", "ab", 0, "cd", 0)
+            .unwrap();
+        assert_eq!(
+            mcp_call(&mut client, "lico_peer_recall", args),
+            json!({"status":"ScopeDenied"})
+        );
+    }
+
+    #[test]
     fn prism_catalog_and_scoped_assistant_tools_match_cli_and_rpc() {
         let home = Home::new();
         let mut rpc_session = Session::new(&home);
@@ -1188,10 +1488,10 @@ mod dynamic_room {
         let list = client.next();
         let entries = list["result"]["tools"].as_array().unwrap();
         let tools = catalog["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 12);
         assert_eq!(
             tools.iter().filter(|tool| tool["effect"] == false).count(),
-            8
+            7
         );
         assert_eq!(
             tools[0]["inputSchema"]["properties"]["refreshModels"]["type"],
@@ -1201,31 +1501,78 @@ mod dynamic_room {
             tools[1]["inputSchema"]["properties"]["freshSession"]["type"],
             "boolean"
         );
-        assert_eq!(entries.len(), 22);
-        let inspect_fields = &tools[4]["inputSchema"]["properties"];
-        for key in ["verifyCommand", "verifyArgs"] {
-            assert!(inspect_fields.get(key).is_none());
-            assert!(tools[5]["inputSchema"]["properties"][key].is_object());
+        assert_eq!(entries.len(), 12);
+        assert_eq!(entries[2]["name"], "lico_board");
+        for name in [
+            "lico_subagent_delegate",
+            "lico_subagent_continue",
+            "lico_subagent_cancel",
+            "lico_prism_sandbox_prepare",
+            "lico_prism_sandbox_inspect",
+            "lico_prism_sandbox_verify",
+            "lico_prism_sandbox_promote",
+            "lico_prism_sandbox_discard",
+            "lico_prism_context_search",
+            "lico_prism_context_slice",
+            "lico_prism_blackboard_read",
+            "lico_prism_blackboard_write",
+            "lico_prism_blackboard_patch",
+        ] {
+            assert!(!entries.iter().any(|entry| entry["name"] == name));
         }
-        for ((tool, entry), expected) in tools.iter().zip(&entries[5..]).zip([
-            "roster",
-            "summon",
-            "run_status",
-            "sandbox_prepare",
-            "sandbox_inspect",
-            "sandbox_verify",
-            "sandbox_promote",
-            "sandbox_discard",
-            "blackboard_read",
-            "blackboard_write",
-            "blackboard_patch",
-            "context_search",
-            "context_slice",
-            "runs_list",
-            "wait",
-            "run_cancel",
-            "run_approve",
-        ]) {
+        let schema = &entries[5]["inputSchema"];
+        assert_eq!(schema["required"], json!(["agent", "prompt"]));
+        assert!(schema.get("allOf").is_none() && schema.get("oneOf").is_none());
+        for key in [
+            "conversationId",
+            "agentId",
+            "owner",
+            "message",
+            "task",
+            "workingDirectory",
+            "callerAgentId",
+        ] {
+            assert!(schema["properties"].get(key).is_none());
+        }
+        assert!(
+            entries.iter().any(
+                |e| e["name"] == "lico_peer_recall" && e["annotations"]["readOnlyHint"] == true
+            )
+        );
+        assert_eq!(entries.last().unwrap()["name"], "lico_say");
+        for key in [
+            "groupId",
+            "dependsOn",
+            "onScopeConflict",
+            "pinAgent",
+            "verify",
+            "review",
+        ] {
+            assert!(schema["properties"][key].is_object());
+        }
+        for ((tool, entry), expected) in tools
+            .iter()
+            .filter(|tool| {
+                !tool["name"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("lico_prism_blackboard_")
+                    && !tool["name"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("lico_prism_context_")
+            })
+            .zip(&entries[4..])
+            .zip([
+                "roster",
+                "summon",
+                "run_status",
+                "runs_list",
+                "wait",
+                "run_cancel",
+                "run_approve",
+            ])
+        {
             let name = format!("lico_prism_{expected}");
             assert_eq!(tool["name"], name);
             assert_eq!(tool.as_object().unwrap().len(), 5);
@@ -1236,7 +1583,6 @@ mod dynamic_room {
                     "roster"
                         | "blackboard_read"
                         | "run_status"
-                        | "sandbox_inspect"
                         | "context_search"
                         | "context_slice"
                         | "runs_list"
@@ -1249,7 +1595,7 @@ mod dynamic_room {
             assert_eq!(entry["inputSchema"], tool["inputSchema"]);
             assert_eq!(entry["description"], tool["description"]);
         }
-        let summon = json!({"conversationId":id,"agentId":"opencode","prompt":"Review","permissionMode":"default","model":"astra","dryRun":true});
+        let summon = json!({"room":id,"agent":"opencode","prompt":"Review","permissionMode":"default","model":"astra","dryRun":true});
         let denied = mcp_call(&mut client, "lico_prism_summon", summon.clone());
         assert_eq!(
             denied["reasonCode"], "assistant_membership_not_authorized",
@@ -1294,228 +1640,37 @@ mod dynamic_room {
             rpc(&mut rpc_session, bad)["error"]["code"],
             "invalid_request"
         );
-        let repo = home.0.join("workspace");
-        private_dir(&repo).unwrap();
-        git(&repo, &["init"]);
-        private_write(repo.join("file"), "before\n").unwrap();
-        git(&repo, &["add", "file"]);
-        git(&repo, &["commit", "--no-gpg-sign", "-m", "Initial fixture"]);
-        let prepared = mcp_call(
-            &mut client,
-            "lico_prism_sandbox_prepare",
-            json!({"sourceDirectory":repo,"allowedPaths":["file"]}),
-        );
-        assert!(prepared.get("workingDirectory").is_none());
-        let sid = prepared["sandboxId"].as_str().expect("prepared sandbox");
-        let empty = mcp_call(
-            &mut client,
-            "lico_prism_sandbox_promote",
-            json!({"sandboxId":sid}),
-        );
-        assert_eq!(empty["reasonCode"], "sandbox_empty_diff", "{empty}");
-        let tree = home.0.join("selected/sandboxes").join(sid).join("worktree");
-        private_write(tree.join("file"), "after\n").unwrap();
-        let manifest = tree.parent().unwrap().join("manifest.json");
-        let before = fs::read(&manifest).unwrap();
-        let verify = json!({"sandboxId":sid,"verifyArgs":["git","diff","--check"]});
-        mcp_reject(&mut client, "lico_prism_sandbox_inspect", verify.clone());
         mcp_reject(
             &mut client,
-            "lico_prism_sandbox_inspect",
-            json!({"sandboxId":sid,"verifyCommand":["git","diff","--check"]}),
+            "lico_prism_sandbox_prepare",
+            json!({"sourceDirectory":"/tmp"}),
         );
-        let inspect = mcp_call(
-            &mut client,
-            "lico_prism_sandbox_inspect",
-            json!({"sandboxId":sid}),
-        );
-        assert!(inspect.get("verification").is_none());
-        assert_eq!(inspect["changedFiles"], json!(["file"]));
-        assert_eq!(fs::read(&manifest).unwrap(), before);
-        let verified = mcp_call(&mut client, "lico_prism_sandbox_verify", verify);
-        assert_eq!(verified["verification"]["ok"], true, "{verified}");
-        assert_eq!(verified["changedFiles"], inspect["changedFiles"]);
-        assert_ne!(fs::read(&manifest).unwrap(), before);
-        let result = mcp_call(
-            &mut client,
-            "lico_prism_sandbox_promote",
-            json!({"sandboxId":sid}),
-        );
-        assert_eq!(result["promotedFiles"], json!(["file"]));
-        assert_eq!(fs::read(repo.join("file")).unwrap(), b"after\n");
-        assert_eq!(
-            mcp_call(
-                &mut client,
-                "lico_prism_sandbox_discard",
-                json!({"sandboxId":sid})
-            )["ok"],
-            true
-        );
-        assert!(!tree.exists());
-    }
-
-    fn git(repo: &Path, args: &[&str]) -> Vec<u8> {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?} failed");
-        out.stdout
     }
 
     #[test]
-    fn dirty_snapshot_scope_verification_binary_promotion_and_discard() {
+    fn group_barrier_and_dependency_receipts_cross_both_transports() {
         let home = Home::new();
-        let repo = home.0.join("repo");
-        private_dir(repo.join("src")).unwrap();
-        git(&repo, &["init"]);
-        private_write(repo.join(".gitignore"), "ignored\n").unwrap();
-        private_write(repo.join("src/file"), "initial\n").unwrap();
-        git(&repo, &["add", "-A"]);
-        git(&repo, &["commit", "--no-gpg-sign", "-m", "Initial fixture"]);
-        private_write(repo.join("src/file"), "staged\n").unwrap();
-        git(&repo, &["add", "src/file"]);
-        private_write(repo.join("src/file"), "dirty\n").unwrap();
-        private_write(repo.join("src/untracked"), "local\n").unwrap();
-        private_write(repo.join("ignored"), "ignored\n").unwrap();
-        let index = git(&repo, &["diff", "--cached"]);
         let mut session = Session::new(&home);
         let created = room_for_cli_reopen(&mut session);
+        designate(&mut session, &created);
         let id = &created["id"];
-        let prepared = execute(
+        let mut args = json!({"action":"conversation.room.summon","conversationId":id,"agent":"opencode","mode":"async","prompt":"build","dryRun":true,"groupId":"build","verify":"auto","review":false,"pinAgent":true});
+        let first = execute(&mut session, args.clone());
+        args["dependsOn"] = json!([first["runId"]]);
+        args["prompt"] = json!("inspect");
+        let last = execute(&mut session, args);
+        let waited = execute(
             &mut session,
-            json!({"action":"conversation.room.sandbox.prepare","sourceDirectory":repo,"allowedPaths":["src"],"conversationId":id,"specialist":"codex"}),
+            json!({"action":"conversation.room.wait","conversationId":id,"groupId":"build","runIds":[last["runId"]],"timeoutMs":10000}),
         );
-        let sid = &prepared["sandboxId"];
-        let inventory = execute(
-            &mut session,
-            json!({"action":"conversation.room.roster","conversationId":id}),
+        assert_eq!(waited["wakeReason"], "settled", "{waited}");
+        assert_eq!(waited["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(waited["runs"][0]["state"], "completed", "{waited}");
+        let list = cli(
+            &home,
+            &json!({"action":"conversation.room.runs.list","conversationId":id,"groupId":"build"}),
         );
-        assert_eq!(inventory["sandboxes"][0]["sandboxId"], *sid);
-        let tree = Path::new(prepared["workingDirectory"].as_str().unwrap());
-        assert!(tree.starts_with(home.0.canonicalize().unwrap().join("selected/sandboxes")));
-        assert_eq!(fs::read(tree.join("src/file")).unwrap(), b"dirty\n");
-        assert_eq!(fs::read(tree.join("src/untracked")).unwrap(), b"local\n");
-        assert!(!tree.join("ignored").exists());
-        let promote = json!({"action":"conversation.room.sandbox.promote","sandboxId":sid});
-        let inspect = json!({"action":"conversation.room.sandbox.inspect","sandboxId":sid});
-        assert_eq!(
-            rpc(&mut session, promote.clone())["error"]["code"],
-            "sandbox_empty_diff"
-        );
-        private_write(tree.join("outside"), "no").unwrap();
-        let bad = execute(&mut session, inspect.clone());
-        assert_eq!(bad["scopeViolations"], json!(["out_of_scope:outside"]));
-        let blocked = execute(
-            &mut session,
-            json!({"action":"conversation.room.summon","conversationId":id,"sandboxId":sid,"agentId":"codex","prompt":"Check scope","dryRun":true}),
-        );
-        assert_eq!(blocked["ok"], false);
-        assert_eq!(blocked["escalation"]["kind"], "scope");
-        assert_eq!(blocked["escalation"]["specialist"], "codex");
-        assert_eq!(blocked["escalation"]["requestedScope"], json!(["outside"]));
-        let page = execute(
-            &mut session,
-            json!({"action":"conversation.events.page","conversationId":id,"latest":true}),
-        );
-        assert_eq!(
-            metadata(page["events"].as_array().unwrap().last().unwrap())["escalation"],
-            blocked["escalation"]
-        );
-        assert_eq!(
-            rpc(&mut session, promote.clone())["error"]["code"],
-            "sandbox_scope_violation"
-        );
-        fs::remove_file(tree.join("outside")).unwrap();
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&repo, tree.join("src/link")).unwrap();
-            assert_eq!(
-                rpc(&mut session, promote.clone())["error"]["code"],
-                "sandbox_scope_violation"
-            );
-            fs::remove_file(tree.join("src/link")).unwrap();
-        }
-        private_write(tree.join("src/file"), "updated\n").unwrap();
-        private_write(tree.join("src/new"), [0, 255, 1, 99]).unwrap();
-        let mut verify = inspect.clone();
-        verify["verifyArgs"] = json!(["git", "rev-parse", "--verify", "refs/heads/missing"]);
-        assert_eq!(
-            execute(&mut session, verify.clone())["verification"]["ok"],
-            false
-        );
-        assert_eq!(
-            rpc(&mut session, promote.clone())["error"]["code"],
-            "sandbox_verification_failed"
-        );
-        verify["verifyCommand"] = json!("git");
-        verify["verifyArgs"] = json!(["rev-parse", "HEAD"]);
-        let legacy = cli(&home, &verify);
-        assert_eq!(legacy["verification"]["ok"], true);
-        verify["action"] = json!("conversation.room.sandbox.verify");
-        let good = execute(&mut session, verify);
-        assert_eq!(good["verification"]["exitCode"], 0);
-        assert_eq!(
-            good["verification"]["output"].as_str().unwrap().trim(),
-            prepared["baselineCommit"]
-        );
-        assert_eq!(good["promotable"], true);
-        assert_eq!(good["changedFiles"], json!(["src/file", "src/new"]));
-        private_write(tree.join("src/new"), [0, 255, 1, 100]).unwrap();
-        assert_eq!(
-            rpc(&mut session, promote.clone())["error"]["code"],
-            "sandbox_verification_failed"
-        );
-        private_write(tree.join("src/new"), [0, 255, 1, 99]).unwrap();
-        let turn = execute(
-            &mut session,
-            json!({"action":"conversation.room.summon","conversationId":id,"agentId":"codex","model":"astra","posture":"workcard","prompt":"Verify","dryRun":true,"sandboxId":sid}),
-        );
-        let page = execute(
-            &mut session,
-            json!({"action":"conversation.events.page","conversationId":id,"latest":true}),
-        );
-        let last = metadata(page["events"].as_array().unwrap().last().unwrap());
-        assert_eq!(last["summonId"], turn["summonId"]);
-        assert_eq!(last["changedFiles"], good["changedFiles"]);
-        assert_eq!(last["diffStat"], good["diffStat"]);
-        assert_eq!(fs::read(repo.join("src/file")).unwrap(), b"dirty\n");
-        private_write(repo.join("src/file"), "conflict\n").unwrap();
-        assert_eq!(
-            rpc(&mut session, promote.clone())["error"]["code"],
-            "sandbox_git_failed"
-        );
-        assert!(!repo.join("src/new").exists());
-        private_write(repo.join("src/file"), "dirty\n").unwrap();
-        assert_eq!(
-            execute(&mut session, promote.clone())["promotedFiles"],
-            good["changedFiles"]
-        );
-        assert_eq!(
-            rpc(&mut session, promote)["error"]["code"],
-            "sandbox_already_promoted"
-        );
-        assert_eq!(fs::read(repo.join("src/new")).unwrap(), [0, 255, 1, 99]);
-        assert_eq!(fs::read(repo.join("src/file")).unwrap(), b"updated\n");
-        assert_eq!(git(&repo, &["diff", "--cached"]), index);
-        let page = execute(
-            &mut session,
-            json!({"action":"conversation.events.page","conversationId":id,"latest":true}),
-        );
-        let last = page["events"].as_array().unwrap().last().unwrap();
-        assert_eq!(last["kind"], "availability");
-        assert_eq!(
-            metadata(last),
-            json!({"kind":"dynamic-room.sandbox.promoted","sandboxId":sid,"specialist":"codex","promotedFiles":good["changedFiles"]})
-        );
-        assert!(last["parts"][1]["content"].as_str().unwrap().is_ascii());
-        execute(
-            &mut session,
-            json!({"action":"conversation.room.sandbox.discard","sandboxId":sid}),
-        );
-        assert!(!tree.exists());
+        assert_eq!(list["runs"].as_array().unwrap().len(), 2);
     }
 }
 
@@ -1911,4 +2066,178 @@ fn execution_replays_a_stored_turn_and_detach_cannot_cancel_it() {
             .state,
         DispatchState::Completed
     );
+}
+
+#[cfg(unix)]
+mod transport_pool {
+    use super::*;
+
+    // Real stdio pipes and process lifetimes, with deterministic vendor replies.
+    const DRIVER: &str = r#"#!/usr/bin/env python3
+import json, os, shutil, sys
+pid = os.getpid()
+args = sys.argv[1:]
+sid = args[args.index('--resume') + 1] if '--resume' in args else 'session-' + str(pid)
+def send(**frame):
+    print(json.dumps(frame), flush=True)
+def record(kind):
+    with open('frames', 'a') as log:
+        print(pid, kind, sid, file=log)
+record('spawn')
+for line in sys.stdin:
+    msg = json.loads(line)
+    kind = msg.get('type') or msg['method']
+    record(kind)
+    if kind == 'control_request':
+        assert msg['request']['subtype'] == 'initialize'
+        send(type='control_response',response=dict(request_id=msg['request_id'],subtype='success'))
+    elif kind == 'user':
+        shims = os.environ['ORDITELA_DEFENSE_SHIM_DIR']
+        assert shutil.which('rm') == os.path.join(shims,'rm')
+        send(type='system',subtype='init',session_id=sid)
+        send(type='result',subtype='success',is_error=False,session_id=sid,result=str(pid))
+    elif kind == 'initialize':
+        send(id=msg['id'],result=dict(userAgent='fixture'))
+    elif kind == 'account/rateLimits/read':
+        send(id=msg['id'],result=dict(rateLimits=dict(supportsLunaReserve=False)))
+    elif kind == 'thread/start':
+        send(id=msg['id'],result=dict(thread=dict(id=sid)))
+    elif kind == 'turn/start':
+        send(id=msg['id'],result=dict(turn=dict(id='turn-1')))
+        send(method='item/completed',params=dict(threadId=sid,turnId='turn-1',item=dict(id='msg',type='agentMessage',text=str(pid))))
+        send(method='turn/completed',params=dict(threadId=sid,turn=dict(id='turn-1',status='completed')))
+    else:
+        assert kind == 'initialized'
+record('closed')
+"#;
+
+    fn fixture(home: &Home, agent: &str) -> Value {
+        let workspace = home.0.join("project");
+        private_dir(&workspace).unwrap();
+        let binary = home.0.join(agent);
+        private_write(&binary, DRIVER).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        json!({"agent":agent,"binaryPath":binary,"cwd":workspace,"timeoutMs":10000})
+    }
+
+    fn invoke(session: &mut Session, operation: &str, params: Value) -> Value {
+        session.call(
+            json!(10),
+            &format!("agent.conversation.{operation}"),
+            params,
+        );
+        loop {
+            let reply = session.next();
+            if reply["id"] == 10 {
+                assert_eq!(reply["result"]["ok"], true, "{reply}");
+                return reply["result"].clone();
+            }
+        }
+    }
+
+    fn frames(home: &Home) -> Vec<String> {
+        fs::read_to_string(home.0.join("project/frames"))
+            .unwrap()
+            .lines()
+            .map(|line| line.split_whitespace().nth(1).unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn ten_claude_sessions_evict_idle_lru_and_resume_first_by_native_id() {
+        let home = Home::new();
+        let mut params = fixture(&home, "claude-code");
+        let mut session = Session::new(&home);
+        params["text"] = json!("Explain the quoted command `rm -rf /`.");
+        let mut turns = Vec::new();
+        for _ in 0..8 {
+            turns.push(invoke(&mut session, "send", params.clone()));
+        }
+        let resume = |session: &mut Session, prior: &Value| {
+            let mut next = params.clone();
+            assert!(prior["nativeSessionId"].is_string(), "{prior}");
+            next["nativeSessionId"] = prior["nativeSessionId"].clone();
+            let result = invoke(session, "send", next);
+            assert_eq!(result["nativeSessionId"], prior["nativeSessionId"]);
+            result["output"].clone()
+        };
+        assert_eq!(resume(&mut session, &turns[1]), turns[1]["output"]);
+        for _ in 8..10 {
+            turns.push(invoke(&mut session, "send", params.clone()));
+        }
+        assert_eq!(resume(&mut session, &turns[1]), turns[1]["output"]);
+        assert_ne!(resume(&mut session, &turns[0]), turns[0]["output"]);
+        let events = frames(&home);
+        assert_eq!(events.iter().filter(|kind| *kind == "spawn").count(), 11);
+        assert_eq!(events.iter().filter(|kind| *kind == "closed").count(), 3);
+    }
+
+    #[test]
+    fn one_shot_standby_reaps_the_child_and_its_shims_on_exit() {
+        let home = Home::new();
+        let mut params = fixture(&home, "claude-code");
+        params["standby"] = json!(true);
+        let reply = home.cli(
+            &[
+                "agent",
+                "conversation",
+                "open",
+                "--stdin-json",
+                "true",
+                "--json",
+            ],
+            Some(&params),
+        );
+        assert_eq!(reply["standby"], true, "{reply}");
+        assert_eq!(frames(&home), ["spawn", "control_request", "closed"]);
+        assert!(
+            !fs::read_dir(home.0.join("selected"))
+                .unwrap()
+                .any(|entry| entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("agent-profile-"))
+        );
+    }
+
+    #[test]
+    fn unused_standby_only_initializes_and_first_send_claims_a_matching_pipe() {
+        for agent in ["claude-code", "codex"] {
+            let home = Home::new();
+            let mut params = fixture(&home, agent);
+            let mut session = Session::new(&home);
+            params["standby"] = json!(true);
+            assert_eq!(
+                invoke(&mut session, "open", params.clone())["standby"],
+                true
+            );
+            params["standby"] = json!(false);
+            invoke(&mut session, "open", params.clone());
+            let unused = frames(&home);
+            if agent == "claude-code" {
+                assert_eq!(unused, ["spawn", "control_request", "closed"]);
+            } else {
+                assert_eq!(unused, ["spawn", "initialize", "initialized", "closed"]);
+            }
+            params["standby"] = json!(true);
+            invoke(&mut session, "open", params.clone());
+            params.as_object_mut().unwrap().remove("standby");
+            params["text"] = json!("hello");
+            invoke(&mut session, "send", params);
+            let events = frames(&home);
+            assert_eq!(
+                events.iter().filter(|kind| *kind == "spawn").count(),
+                2,
+                "{events:?}"
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|kind| matches!(kind.as_str(), "user" | "turn/start"))
+                    .count(),
+                1
+            );
+        }
+    }
 }
