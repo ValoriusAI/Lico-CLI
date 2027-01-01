@@ -138,9 +138,9 @@ acop-usage-source = "=0.3.0"
 acop-usage-core = "=0.1.0"
 credential-lease = "=0.3.0"
 credential-lease-keychain = "=0.1.0"
-fairliny-gateway = "=0.1.0"
+fairliny-gateway = "=0.2.0"
 fairliny-registrar = "=0.2.0"
-metera-sdk = "=0.3.0"
+metera-sdk = "=0.3.1"
 agent-statistics = "=0.5.0"
 balance-detector = "=0.3.1"
 collection-store = "=0.2.1"
@@ -179,7 +179,7 @@ trash = "5.2"
 ureq = { version = "2.10", features = ["json"] }
 url = "2.5"
 uuid = { version = "1.11", features = ["v4", "serde"] }
-wasmi = { version = "2.0.0", default-features = false, features = ["stable", "std", "validate", "memory64", "auto-dispatch"] }
+wasmi = { version = "~2.0.6", default-features = false, features = ["stable", "std", "validate", "memory64", "auto-dispatch"] }
 zeroize = { version = "1.8", features = ["derive"] }
 zip = { version = "9.0.3", default-features = false, features = ["deflate"] }
 # The DeepSeek Harness records a session as a concatenated Zstandard container,
