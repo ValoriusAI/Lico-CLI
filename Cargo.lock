@@ -525,24 +525,12 @@ dependencies = [
 
 [[package]]
 name = "acop-usage-source"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88dc00c4049b773c52cf4ed4a8644f30a87a8e9d81b964867c404e114b9cde6a"
-dependencies = [
- "acop 0.2.1",
- "metera-sdk 0.1.0",
- "serde_json",
- "token-usage-detector 0.2.2",
-]
-
-[[package]]
-name = "acop-usage-source"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3599a915c515ae5c73d4a3d937eb9b2a1a72ee876510411e39f4b040e60328d9"
 dependencies = [
  "acop 0.2.1",
- "metera-sdk 0.3.0",
+ "metera-sdk",
  "serde_json",
  "sha2 0.10.9",
  "token-usage-detector 0.3.1",
@@ -628,36 +616,17 @@ dependencies = [
 
 [[package]]
 name = "agent-statistics"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fd629c7f6f409357b7385c3059aede6310d5663125c0ab80451bfd03960b597"
-dependencies = [
- "acativa 0.2.1",
- "acop 0.2.1",
- "acop-usage-source 0.1.0",
- "anyhow",
- "collection-store 0.1.1",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "time",
- "token-usage-detector 0.2.2",
-]
-
-[[package]]
-name = "agent-statistics"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c4074e3274c1f30c9206a777c4680f8c0400b8be1ccddc2e98f26b6c53ac927"
 dependencies = [
  "acativa 0.2.1",
  "acop 0.2.1",
- "acop-usage-source 0.3.0",
+ "acop-usage-source",
  "anyhow",
- "collection-store 0.2.1",
+ "collection-store",
  "libc",
- "metera-sdk 0.3.0",
+ "metera-sdk",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1400,18 +1369,6 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "collection-store"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5649738db0d2b36830fb96e5f9b68ddcb718be2205f0cd93d6a47b4375a2e8eb"
-dependencies = [
- "anyhow",
- "libc",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "collection-store"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "652f42681c8aab12a4ec4e476806e80f0da3507d677bd0e24eba651f9ef56f7b"
@@ -2053,22 +2010,23 @@ dependencies = [
 
 [[package]]
 name = "fairliny-gateway"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c80b7c0ad50bba493bbf524d745c0f43582b3cc64e1c45d5b0f300d20470643"
+checksum = "325072292029bd5d357686b691ec8b176d55f07d57569fb80f40db64787e53f4"
 dependencies = [
  "a4mp",
- "agent-statistics 0.3.0",
+ "agent-statistics",
  "anyhow",
  "async-trait",
- "collection-store 0.1.1",
+ "collection-store",
  "credential-lease",
  "futures-core",
+ "libc",
  "serde",
  "serde_json",
  "thiserror",
  "time",
- "token-usage-detector 0.2.2",
+ "token-usage-detector 0.3.1",
  "tokio",
  "zeroize",
 ]
@@ -3030,8 +2988,8 @@ dependencies = [
  "acop-openclaw",
  "acop-opencode",
  "acop-pi",
- "acop-usage-source 0.3.0",
- "agent-statistics 0.5.0",
+ "acop-usage-source",
+ "agent-statistics",
  "ahe",
  "anyhow",
  "balance-detector",
@@ -3086,7 +3044,7 @@ dependencies = [
  "lico-workflow-runtime",
  "lico-workflow-store",
  "log",
- "metera-sdk 0.3.0",
+ "metera-sdk",
  "mime_guess",
  "nix 0.27.1",
  "objc2",
@@ -3256,7 +3214,7 @@ name = "lico-client-state"
 version = "0.6.3"
 dependencies = [
  "anyhow",
- "collection-store 0.2.1",
+ "collection-store",
  "fs2",
  "lico-foundation",
  "nix 0.27.1",
@@ -3337,8 +3295,8 @@ dependencies = [
  "acop-openclaw",
  "acop-opencode",
  "acop-pi",
- "acop-usage-source 0.3.0",
- "agent-statistics 0.5.0",
+ "acop-usage-source",
+ "agent-statistics",
  "ahe",
  "anyhow",
  "balance-detector",
@@ -3375,7 +3333,7 @@ dependencies = [
  "lico-workflow-runtime",
  "lico-workflow-store",
  "log",
- "metera-sdk 0.3.0",
+ "metera-sdk",
  "nix 0.27.1",
  "orditela-sdk",
  "rand_chacha 0.3.1",
@@ -3606,7 +3564,7 @@ name = "lico-private-gateway"
 version = "0.6.3"
 dependencies = [
  "a4mp",
- "agent-statistics 0.5.0",
+ "agent-statistics",
  "anyhow",
  "async-trait",
  "base64 0.22.1",
@@ -3828,22 +3786,9 @@ dependencies = [
 
 [[package]]
 name = "metera-sdk"
-version = "0.1.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a00d23fd1baa040055c2aeb4578e8aa11d646f8a978cbd29ea4dccc2ac3ce342"
-dependencies = [
- "acop-usage-core",
- "serde",
- "serde_json",
- "thiserror",
- "wasmi",
-]
-
-[[package]]
-name = "metera-sdk"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "99e4829390dec12f74ad08a241a7b50717d82d812a19dfa77282bb64ae65b186"
+checksum = "ec3ccf6faf9be885b544be5a3ff683671607cacd1662dbb54989b00da3aa538d"
 dependencies = [
  "acop-usage-core",
  "serde",
@@ -4327,9 +4272,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkcs8"
@@ -6035,9 +5980,9 @@ dependencies = [
 
 [[package]]
 name = "wasmi"
-version = "2.0.0"
+version = "2.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78693fcdd618e0fc34af59c6b8efa9ac5d58c68df940beff4bedddb6acfe7c27"
+checksum = "f3f534336d3e3b8dbb46536709482591cfecfc1efa060424242c2a7b0ad1a5ce"
 dependencies = [
  "spin",
  "wasmi_collections",
@@ -6048,27 +5993,27 @@ dependencies = [
 
 [[package]]
 name = "wasmi_collections"
-version = "2.0.0"
+version = "2.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a8be2aa467cf2d29e96ff759472c36eeb44a3c81c67fc9cb76c9a24c519c557"
+checksum = "8b07dc3cdaeec8e0502b5fb00e92dbf1db10ee8c5324972b7045e68f896289f3"
 dependencies = [
  "string-interner",
 ]
 
 [[package]]
 name = "wasmi_core"
-version = "2.0.0"
+version = "2.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69372d5fda3ea3d1e0aa6603c7888110e0187e88ea17cd8fc2e2df0a0e1f37fa"
+checksum = "330754f7444461731da70bfb6f675be079745f1489effa33050907dda71a0a4e"
 dependencies = [
  "libm",
 ]
 
 [[package]]
 name = "wasmi_ir"
-version = "2.0.0"
+version = "2.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f17b774caa13c618c7244f1ee51fe23c5e7b8538a471fa46d9949779758aed6"
+checksum = "1087dd09108e51ea829e584f80443c1c424b811898eda4a832c660294051a3b0"
 dependencies = [
  "wasmi_core",
 ]
