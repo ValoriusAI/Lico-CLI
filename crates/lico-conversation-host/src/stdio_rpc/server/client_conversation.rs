@@ -6,6 +6,7 @@ pub(super) fn requires_worker(params: &Value) -> bool {
         action == "room.say"
             || action == "conversation.workspace.undo"
             || action == "conversation.dispatch.after-post"
+            || action == "conversation.queue.steer"
             || action == "conversation.room.mcp"
             || action.starts_with("conversation.room.orditela.")
             || lico_application::room::RoomCapability::by_action(action).is_some()
@@ -163,6 +164,10 @@ fn subagent_host_error_code(error: &anyhow::Error) -> &'static str {
         "thread_root_mismatch" => "thread_root_mismatch",
         "subagent_thread_root_required" => "subagent_thread_root_required",
         "subagent_requires_assistant_thread_root" => "subagent_requires_assistant_thread_root",
+        "local_owner_required" => "local_owner_required",
+        "queue_item_already_dispatched" => "queue_item_already_dispatched",
+        "steer_attachments_unsupported" => "steer_attachments_unsupported",
+        "steer_unsupported" => "steer_unsupported",
         "subagent_self_call_rejected" => "subagent_self_call_rejected",
         "subagent_caller_membership_inactive" => "subagent_caller_membership_inactive",
         "subagent_target_membership_inactive" => "subagent_target_membership_inactive",

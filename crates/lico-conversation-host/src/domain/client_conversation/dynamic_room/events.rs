@@ -1208,6 +1208,54 @@ impl PrismEventHub {
         self.changed.notify_all();
     }
 
+    /// Record a crisp programmatic steer progress bullet directly on a live
+    /// Prism run so `棱镜房间` reflects in-flight user steering immediately.
+    pub fn record_steer_step(
+        &self,
+        conversation_id: &str,
+        run_id: &str,
+        agent_id: &str,
+        model: Option<&str>,
+        guidance_text: &str,
+    ) {
+        let first_line = guidance_text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or_default();
+        let clean_excerpt = sanitize_bounded(&scrub_paths_to_basenames(first_line), 96);
+        let step = if clean_excerpt.is_empty() {
+            "收到插话引导".to_owned()
+        } else {
+            format!("收到插话引导 · {clean_excerpt}")
+        };
+        let now = now_ms();
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let (state_owned, model_owned) = if let Some(run) = guard.runs.get_mut(run_id) {
+            run.last_activity_at_ms = now;
+            run.event_count += 1;
+            run.last_kind = "agent.turn.steered".to_owned();
+            run.last_summary = sanitize_summary(&step);
+            run.latest_commentary = step.clone();
+            push_commentary_step(&mut run.commentary_log, step.clone());
+            (run.state.clone(), run.model.clone())
+        } else {
+            ("running".to_owned(), model.map(str::to_owned))
+        };
+        guard.push_event(
+            conversation_id,
+            run_id,
+            agent_id,
+            model_owned,
+            "agent.turn.steered",
+            &state_owned,
+            &step,
+            now,
+        );
+        drop(guard);
+        self.changed.notify_all();
+    }
+
     /// Records how a permission request of a run was settled, both as an event
     /// and with the run, so that a reader who arrives later still sees it.
     pub fn record_decision(

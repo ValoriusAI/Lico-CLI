@@ -1198,6 +1198,41 @@ impl ConversationStore {
         })
     }
 
+    /// When a specialist's Prism run settles and no other unsettled run remains
+    /// for that specialist seat in the room, return its `seat_id` if it has any
+    /// pending `direct_turns` waiting to drain at the run boundary.
+    pub fn prism_run_seat_with_pending_turn(
+        &self,
+        room: &str,
+        run_id: &str,
+    ) -> StoreResult<Option<String>> {
+        self.with_connection(|db| {
+            db.query_row(
+                "SELECT r.seat_id
+                 FROM prism_runs r
+                 WHERE r.conversation_id=?1
+                   AND r.id=?2
+                   AND r.settled_at IS NOT NULL
+                   AND NOT EXISTS (
+                     SELECT 1 FROM prism_runs other
+                     WHERE other.conversation_id=r.conversation_id
+                       AND other.seat_id=r.seat_id
+                       AND other.settled_at IS NULL
+                   )
+                   AND EXISTS (
+                     SELECT 1 FROM direct_turns t
+                     WHERE t.conversation_id=r.conversation_id
+                       AND t.membership_id=r.seat_id
+                       AND t.state='pending'
+                   )",
+                params![room, run_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+    }
+
     pub fn list_prism_runs(
         &self,
         room: &str,

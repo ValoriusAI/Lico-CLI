@@ -1,5 +1,34 @@
 use super::*;
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedMessageEntry {
+    pub queue_id: String,
+    pub event_id: String,
+    pub turn_ids: Vec<String>,
+    pub membership_ids: Vec<String>,
+    pub agent_ids: Vec<String>,
+    pub preview: String,
+    pub text: String,
+    pub has_images: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_root_event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_event_id: Option<String>,
+    pub created_at_unix_ms: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CancelQueuedOutcome {
+    Cancelled {
+        event_id: String,
+        text: String,
+        thread_root_event_id: Option<String>,
+        reply_to_event_id: Option<String>,
+    },
+    AlreadyDispatched,
+}
+
 pub(super) struct ThreadEventMeta {
     pub(super) thread_root_event_id: Option<String>,
     pub(super) author_membership_id: Option<String>,
@@ -1331,6 +1360,253 @@ impl ConversationStore {
             let context = direct_turn_execution_context(&transaction, &turn_id)?;
             transaction.commit()?;
             Ok(Some(context))
+        })
+    }
+
+    pub fn verify_conversation_owner(
+        &self,
+        conversation_id: &str,
+        owner_membership_id: &str,
+    ) -> StoreResult<()> {
+        validate_identifier(conversation_id, "conversation_id")?;
+        validate_identifier(owner_membership_id, "membership_id")?;
+        self.with_connection(|connection| {
+            ensure_conversation(connection, conversation_id)?;
+            ensure_local_owner(connection, conversation_id, owner_membership_id)
+        })
+    }
+
+    /// Authoritative ordered snapshot of pending queued messages for a
+    /// conversation, grouped by `source_event_id` in ascending event sequence.
+    pub fn queued_messages(&self, conversation_id: &str) -> StoreResult<Vec<QueuedMessageEntry>> {
+        validate_identifier(conversation_id, "conversation_id")?;
+        self.with_connection(|connection| {
+            ensure_conversation(connection, conversation_id)?;
+            let mut stmt = connection.prepare(
+                "SELECT t.id, t.source_event_id, t.membership_id, p.agent_id,
+                        e.thread_root_event_id, e.reply_to_event_id, e.created_at
+                 FROM direct_turns t
+                 JOIN events e ON e.id=t.source_event_id AND e.conversation_id=t.conversation_id
+                 JOIN memberships m ON m.id=t.membership_id
+                 JOIN principals p ON p.id=m.principal_id
+                 WHERE t.conversation_id=?1
+                   AND t.state='pending'
+                   AND e.kind='message'
+                   AND NOT EXISTS (SELECT 1 FROM prism_wakes w WHERE w.turn_id=t.id)
+                 ORDER BY e.sequence ASC, t.ordinal ASC, t.id ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![conversation_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, i64>(6)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+
+            let mut entries: Vec<QueuedMessageEntry> = Vec::new();
+            let mut index_by_event: HashMap<String, usize> = HashMap::new();
+            for (turn_id, event_id, membership_id, agent_id, thread_root, reply_to, created_at) in
+                rows
+            {
+                if let Some(&idx) = index_by_event.get(&event_id) {
+                    let entry = &mut entries[idx];
+                    if !entry.turn_ids.contains(&turn_id) {
+                        entry.turn_ids.push(turn_id);
+                    }
+                    if !entry.membership_ids.contains(&membership_id) {
+                        entry.membership_ids.push(membership_id);
+                    }
+                    if let Some(agent) =
+                        agent_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                        && !entry.agent_ids.iter().any(|existing| existing == agent)
+                    {
+                        entry.agent_ids.push(agent.to_owned());
+                    }
+                    continue;
+                }
+
+                let mut text_stmt = connection.prepare(
+                    "SELECT content FROM event_parts
+                     WHERE event_id=?1 AND kind='text' AND runtime_cursor IS NULL
+                     ORDER BY ordinal ASC",
+                )?;
+                let text_parts = text_stmt
+                    .query_map(params![&event_id], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                drop(text_stmt);
+                let image_count: i64 = connection.query_row(
+                    "SELECT COUNT(*) FROM event_parts
+                     WHERE event_id=?1 AND kind='image' AND runtime_cursor IS NULL",
+                    params![&event_id],
+                    |r| r.get(0),
+                )?;
+                let raw_text = text_parts.join("\n");
+                let clean_preview = extract_clean_notice_summary(&text_parts);
+                let preview = if !clean_preview.is_empty() {
+                    clean_preview
+                } else if image_count > 0 {
+                    format!("{image_count} 张图片")
+                } else {
+                    String::new()
+                };
+                let agent_ids = agent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| vec![s.to_owned()])
+                    .unwrap_or_default();
+                index_by_event.insert(event_id.clone(), entries.len());
+                entries.push(QueuedMessageEntry {
+                    queue_id: event_id.clone(),
+                    event_id,
+                    turn_ids: vec![turn_id],
+                    membership_ids: vec![membership_id],
+                    agent_ids,
+                    preview,
+                    text: raw_text,
+                    has_images: image_count > 0,
+                    thread_root_event_id: thread_root.filter(|s| !s.trim().is_empty()),
+                    reply_to_event_id: reply_to.filter(|s| !s.trim().is_empty()),
+                    created_at_unix_ms: created_at,
+                });
+            }
+            Ok(entries)
+        })
+    }
+
+    /// Atomically cancel/recall all pending `direct_turns` for `(conversation_id, event_id)`.
+    /// If no turn for `event_id` has already been claimed/dispatched, also removes
+    /// the unexecuted user `events` row (without touching unrelated events or
+    /// quote-replies) and returns its original text and thread coordinates for recall.
+    pub fn cancel_queued_message(
+        &self,
+        conversation_id: &str,
+        owner_membership_id: &str,
+        event_id: &str,
+    ) -> StoreResult<CancelQueuedOutcome> {
+        validate_identifier(conversation_id, "conversation_id")?;
+        validate_identifier(owner_membership_id, "membership_id")?;
+        validate_identifier(event_id, "event_id")?;
+        let now = now_ms();
+        self.with_connection(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            ensure_conversation(&transaction, conversation_id)?;
+            ensure_local_owner(&transaction, conversation_id, owner_membership_id)?;
+            let pending_count: i64 = transaction.query_row(
+                "SELECT COUNT(*) FROM direct_turns
+                 WHERE conversation_id=?1 AND source_event_id=?2 AND state='pending'",
+                params![conversation_id, event_id],
+                |row| row.get(0),
+            )?;
+            if pending_count == 0 {
+                transaction.commit()?;
+                return Ok(CancelQueuedOutcome::AlreadyDispatched);
+            }
+            let dispatched_count: i64 = transaction.query_row(
+                "SELECT COUNT(*) FROM direct_turns
+                 WHERE conversation_id=?1 AND source_event_id=?2 AND state<>'pending'",
+                params![conversation_id, event_id],
+                |row| row.get(0),
+            )?;
+            let event_meta: Option<(Option<String>, Option<String>)> = transaction
+                .query_row(
+                    "SELECT thread_root_event_id, reply_to_event_id
+                     FROM events WHERE id=?1 AND conversation_id=?2",
+                    params![event_id, conversation_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let mut text_stmt = transaction.prepare(
+                "SELECT content FROM event_parts
+                 WHERE event_id=?1 AND kind='text' AND runtime_cursor IS NULL
+                 ORDER BY ordinal ASC",
+            )?;
+            let text_parts = text_stmt
+                .query_map(params![event_id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(text_stmt);
+            let original_text = text_parts.join("\n");
+
+            transaction.execute(
+                "DELETE FROM direct_turns
+                 WHERE conversation_id=?1 AND source_event_id=?2 AND state='pending'",
+                params![conversation_id, event_id],
+            )?;
+
+            if dispatched_count == 0 {
+                let has_derived: bool = transaction.query_row(
+                    "SELECT EXISTS(
+                       SELECT 1 FROM events WHERE conversation_id=?1 AND causation_id=?2
+                     )",
+                    params![conversation_id, event_id],
+                    |row| row.get(0),
+                )?;
+                let eligible_user_event: bool = transaction.query_row(
+                    "SELECT EXISTS(
+                       SELECT 1 FROM events e
+                       LEFT JOIN memberships m ON m.id=e.author_membership_id
+                       LEFT JOIN principals p ON p.id=m.principal_id
+                       WHERE e.id=?1 AND e.conversation_id=?2 AND e.kind='message'
+                         AND (e.author_membership_id IS NULL OR p.kind='human')
+                     )",
+                    params![event_id, conversation_id],
+                    |row| row.get(0),
+                )?;
+                if !has_derived && eligible_user_event {
+                    transaction.execute(
+                        "DELETE FROM event_search WHERE event_id=?1",
+                        params![event_id],
+                    )?;
+                    transaction.execute(
+                        "DELETE FROM events WHERE id=?1 AND conversation_id=?2",
+                        params![event_id, conversation_id],
+                    )?;
+                }
+            }
+            bump_revision(&transaction, conversation_id, now)?;
+            transaction.commit()?;
+            let (thread_root_event_id, reply_to_event_id) = event_meta.unwrap_or((None, None));
+            Ok(CancelQueuedOutcome::Cancelled {
+                event_id: event_id.to_owned(),
+                text: original_text,
+                thread_root_event_id: thread_root_event_id.filter(|s| !s.trim().is_empty()),
+                reply_to_event_id: reply_to_event_id.filter(|s| !s.trim().is_empty()),
+            })
+        })
+    }
+
+    /// Consume a single `pending` `direct_turn` row after an immediate steer
+    /// has been accepted by the active turn/run. Returns `true` if a pending
+    /// row was removed.
+    pub fn consume_pending_direct_turn(
+        &self,
+        conversation_id: &str,
+        turn_id: &str,
+    ) -> StoreResult<bool> {
+        validate_identifier(conversation_id, "conversation_id")?;
+        validate_identifier(turn_id, "direct_turn_id")?;
+        let now = now_ms();
+        self.with_connection(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let deleted = transaction.execute(
+                "DELETE FROM direct_turns
+                 WHERE conversation_id=?1 AND id=?2 AND state='pending'",
+                params![conversation_id, turn_id],
+            )?;
+            if deleted > 0 {
+                bump_revision(&transaction, conversation_id, now)?;
+            }
+            transaction.commit()?;
+            Ok(deleted > 0)
         })
     }
 }

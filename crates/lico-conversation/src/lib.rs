@@ -19,12 +19,12 @@ pub use state_machine::{
     TurnTransition,
 };
 pub use store::{
-    ColdRecoverableConversationStore, ColdRecoveryReport, ConversationRepository,
-    ConversationRuntimeScope, ConversationStore, DEFAULT_CONVERSATION_POOL_SIZE,
-    DEFAULT_EVENT_PAGE_SIZE, DirectTurnExecutionContext, DispatchRepository, EventAppendOutcome,
-    EventPagePosition, EventRepository, EventThreadLink, ImageAttachmentReference,
-    MAX_EVENT_PAGE_SIZE, MAX_SUBAGENT_INVOCATION_DEPTH, NewEventPart, PrismActor, PrismAdmission,
-    PrismBinding, PrismReceipt, PrismRun, PrismSessionPolicy, PrismStart, PrismTerminal,
-    RoomBlackboard, RoomSection, SectionPatch, StoreError, StoreResult,
-    resolve_portable_root_from_db_path,
+    CancelQueuedOutcome, ColdRecoverableConversationStore, ColdRecoveryReport,
+    ConversationRepository, ConversationRuntimeScope, ConversationStore,
+    DEFAULT_CONVERSATION_POOL_SIZE, DEFAULT_EVENT_PAGE_SIZE, DirectTurnExecutionContext,
+    DispatchRepository, EventAppendOutcome, EventPagePosition, EventRepository, EventThreadLink,
+    ImageAttachmentReference, MAX_EVENT_PAGE_SIZE, MAX_SUBAGENT_INVOCATION_DEPTH, NewEventPart,
+    PrismActor, PrismAdmission, PrismBinding, PrismReceipt, PrismRun, PrismSessionPolicy,
+    PrismStart, PrismTerminal, QueuedMessageEntry, RoomBlackboard, RoomSection, SectionPatch,
+    StoreError, StoreResult, resolve_portable_root_from_db_path,
 };

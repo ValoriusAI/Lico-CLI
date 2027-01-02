@@ -853,6 +853,7 @@ mod membership_profiles;
 
 #[path = "event_writes.rs"]
 mod event_writes;
+pub use event_writes::{CancelQueuedOutcome, QueuedMessageEntry};
 
 #[path = "bindings_and_export.rs"]
 mod bindings_and_export;

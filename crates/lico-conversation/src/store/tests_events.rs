@@ -1353,3 +1353,151 @@ fn group_speaking_permission_and_thread_notices_enforce_assistant_rooting() -> S
     assert_eq!(dm_msg.thread_root_event_id, None);
     Ok(())
 }
+
+#[test]
+fn queued_messages_group_multi_mentions_and_cancel_recalls_text_and_thread_coords()
+-> StoreResult<()> {
+    let store = ConversationStore::open_in_memory()?;
+    let group = store.ensure_default_local_group()?;
+    let owner_id = membership_of(&group, PrincipalKind::Human).id;
+    let assistant = store.add_member(
+        &group.id,
+        Principal {
+            id: "agent:antigravity".into(),
+            kind: PrincipalKind::Agent,
+            display_name: "Antigravity".into(),
+            agent_id: Some("antigravity".into()),
+            created_at_unix_ms: 1,
+        },
+        MembershipAccess::Member,
+    )?;
+    let codex = store.add_member(
+        &group.id,
+        Principal {
+            id: "agent:codex".into(),
+            kind: PrincipalKind::Agent,
+            display_name: "Codex".into(),
+            agent_id: Some("codex".into()),
+            created_at_unix_ms: 2,
+        },
+        MembershipAccess::Member,
+    )?;
+    let rev = store.get(&group.id)?.revision;
+    store.set_conversation_assistant(&group.id, &owner_id, rev, Some(&assistant.id))?;
+
+    let (asst_root, _) = store.post_room_message(
+        &group.id,
+        Some(&assistant.id),
+        "Root thread",
+        None,
+        MessageTargets {
+            membership_ids: &[],
+            specialists: &[],
+        },
+        &[],
+        EventThreadLink::default(),
+    )?;
+
+    // Multi-mention queued post inside Thread.
+    let (multi_ev, multi_turns) = store.post_room_message(
+        &group.id,
+        Some(&owner_id),
+        "## Follow up\nCheck **schema** carefully",
+        None,
+        MessageTargets {
+            membership_ids: &[assistant.id.clone(), codex.id.clone()],
+            specialists: &[],
+        },
+        &[],
+        EventThreadLink {
+            thread_root_event_id: None,
+            reply_to_event_id: Some(&asst_root.id),
+        },
+    )?;
+    assert_eq!(multi_turns.len(), 2);
+
+    // Image-only queued post.
+    let img1 = ImageAttachment {
+        path: "fixtures/a.png".into(),
+        name: "a.png".into(),
+        media_type: "image/png".into(),
+        byte_size: 42,
+    };
+    let img2 = ImageAttachment {
+        path: "fixtures/b.png".into(),
+        name: "b.png".into(),
+        media_type: "image/png".into(),
+        byte_size: 84,
+    };
+    let (img_ev, img_turns) = store.post_room_message(
+        &group.id,
+        Some(&owner_id),
+        "",
+        None,
+        MessageTargets {
+            membership_ids: std::slice::from_ref(&codex.id),
+            specialists: &[],
+        },
+        &[img1, img2],
+        EventThreadLink::default(),
+    )?;
+    assert_eq!(img_turns.len(), 1);
+
+    let queued = store.queued_messages(&group.id)?;
+    assert_eq!(queued.len(), 2);
+    assert_eq!(queued[0].queue_id, multi_ev.id);
+    assert_eq!(queued[0].event_id, multi_ev.id);
+    assert_eq!(queued[0].turn_ids.len(), 2);
+    assert_eq!(
+        queued[0].membership_ids,
+        vec![assistant.id.clone(), codex.id.clone()]
+    );
+    assert_eq!(queued[0].agent_ids, vec!["antigravity", "codex"]);
+    assert_eq!(queued[0].preview, "Follow up");
+    assert_eq!(queued[0].text, "## Follow up\nCheck **schema** carefully");
+    assert!(!queued[0].has_images);
+    assert_eq!(
+        queued[0].thread_root_event_id.as_deref(),
+        Some(asst_root.id.as_str())
+    );
+    assert_eq!(
+        queued[0].reply_to_event_id.as_deref(),
+        Some(asst_root.id.as_str())
+    );
+
+    assert_eq!(queued[1].event_id, img_ev.id);
+    assert!(queued[1].has_images);
+    assert_eq!(queued[1].preview, "2 张图片");
+    assert_eq!(queued[1].text, "");
+
+    // Non-owner cannot cancel queued messages.
+    let err = store
+        .cancel_queued_message(&group.id, &codex.id, &multi_ev.id)
+        .unwrap_err();
+    assert_eq!(err.to_string(), "local_owner_required");
+
+    // Owner cancels multi_ev: deletes pending turns AND unexecuted user event, recalls text + thread coords.
+    let cancelled = store.cancel_queued_message(&group.id, &owner_id, &multi_ev.id)?;
+    assert_eq!(
+        cancelled,
+        CancelQueuedOutcome::Cancelled {
+            event_id: multi_ev.id.clone(),
+            text: "## Follow up\nCheck **schema** carefully".to_owned(),
+            thread_root_event_id: Some(asst_root.id.clone()),
+            reply_to_event_id: Some(asst_root.id.clone()),
+        }
+    );
+    assert!(store.event(&group.id, &multi_ev.id)?.is_none());
+    assert!(store.event(&group.id, &asst_root.id)?.is_some());
+    assert_eq!(store.queued_messages(&group.id)?.len(), 1);
+
+    // Once claimed/running, cancel returns AlreadyDispatched and preserves the event.
+    let claimed = store
+        .claim_next_pending_direct_turn(&group.id, &codex.id)?
+        .expect("img turn should claim");
+    assert_eq!(claimed.turn.source_event_id, img_ev.id);
+    let late = store.cancel_queued_message(&group.id, &owner_id, &img_ev.id)?;
+    assert_eq!(late, CancelQueuedOutcome::AlreadyDispatched);
+    assert!(store.event(&group.id, &img_ev.id)?.is_some());
+    Ok(())
+}

@@ -889,7 +889,70 @@ impl ConversationService {
                 if let Some(continuity) = &self.continuity {
                     continuity.enrich_get(&mut value, conversation_id);
                 }
+                value["queuedMessages"] =
+                    serde_json::to_value(self.store.queued_messages(conversation_id)?)?;
                 Ok(value)
+            }
+            "conversation.queue.list" => {
+                let conversation_id = required_string(object, "conversationId")?;
+                let queued = self.store.queued_messages(conversation_id)?;
+                Ok(json!({
+                    "ok": true,
+                    "conversationId": conversation_id,
+                    "queuedMessages": queued,
+                }))
+            }
+            "conversation.queue.cancel" => {
+                let conversation_id = required_string(object, "conversationId")?;
+                let owner_membership_id = required_string(object, "ownerMembershipId")?;
+                let event_id = optional_trimmed_string(object, "eventId")?
+                    .or(optional_trimmed_string(object, "queueId")?)
+                    .ok_or_else(|| anyhow!("invalid_request"))?;
+                let outcome = self.store.cancel_queued_message(
+                    conversation_id,
+                    owner_membership_id,
+                    event_id,
+                )?;
+                if let Some(hub) = self.host.prism.as_ref().and_then(|rt| rt.event_hub()) {
+                    hub.notify_durable_event(conversation_id);
+                }
+                let queued = self.store.queued_messages(conversation_id)?;
+                match outcome {
+                    lico_conversation::CancelQueuedOutcome::Cancelled {
+                        event_id,
+                        text,
+                        thread_root_event_id,
+                        reply_to_event_id,
+                    } => {
+                        let mut out = json!({
+                            "ok": true,
+                            "cancelled": true,
+                            "eventId": event_id,
+                            "text": text,
+                            "queuedMessages": queued,
+                        });
+                        if let Some(root) = thread_root_event_id {
+                            out["threadRootEventId"] = json!(root);
+                        }
+                        if let Some(reply_to) = reply_to_event_id {
+                            out["replyToEventId"] = json!(reply_to);
+                        }
+                        Ok(out)
+                    }
+                    lico_conversation::CancelQueuedOutcome::AlreadyDispatched => Ok(json!({
+                        "ok": false,
+                        "code": "queue_item_already_dispatched",
+                        "queuedMessages": queued,
+                    })),
+                }
+            }
+            "conversation.queue.steer" => {
+                let conversation_id = required_string(object, "conversationId")?;
+                let owner_membership_id = required_string(object, "ownerMembershipId")?;
+                let event_id = optional_trimmed_string(object, "eventId")?
+                    .or(optional_trimmed_string(object, "queueId")?)
+                    .ok_or_else(|| anyhow!("invalid_request"))?;
+                self.steer_queued_message(conversation_id, owner_membership_id, event_id)
             }
             "conversation.events.page" => Ok(serde_json::to_value(
                 self.store.page_events_window(
@@ -1622,6 +1685,14 @@ impl ConversationService {
             .store
             .posted_event_has_images(conversation_id, event_id)
             .unwrap_or(false);
+        let posted_event = self.store.event(conversation_id, event_id)?;
+        let reply_target_event = match posted_event
+            .as_ref()
+            .and_then(|ev| ev.reply_to_event_id.as_deref())
+        {
+            Some(target_id) => self.store.event(conversation_id, target_id)?,
+            None => None,
+        };
         let conversation = self.store.get(conversation_id)?;
         let assistant_membership_id = conversation.assistant_membership_id.as_deref();
         let mut mention_ids = Vec::new();
@@ -1666,26 +1737,60 @@ impl ConversationService {
         // host's raw view may still list a turn the store has closed, and
         // steering into one of those would drop the message silently.
         let active = self.routable_turns(conversation_id)?;
-        let assistant_ids = if mention_ids.is_empty() && !suppress_assistant {
-            conversation
-                .assistant_membership_id
-                .as_deref()
-                .filter(|membership_id| {
+        let reply_preferred_run_id = reply_target_event
+            .as_ref()
+            .and_then(|target| target.correlation_id.as_deref());
+        let default_addressed_ids = if mention_ids.is_empty() && !suppress_assistant {
+            let reply_agent_author = reply_target_event
+                .as_ref()
+                .and_then(|target| target.author_membership_id.as_deref())
+                .filter(|author_id| {
                     conversation.memberships.iter().any(|membership| {
-                        membership.id == **membership_id
+                        membership.id == *author_id
                             && membership.status == MembershipStatus::Active
                             && membership.principal.kind == PrincipalKind::Agent
                     })
                 })
-                .map(|membership_id| vec![membership_id.to_owned()])
-                .unwrap_or_default()
+                .map(str::to_owned);
+            if let Some(target_membership_id) = reply_agent_author {
+                vec![target_membership_id]
+            } else {
+                conversation
+                    .assistant_membership_id
+                    .as_deref()
+                    .filter(|membership_id| {
+                        conversation.memberships.iter().any(|membership| {
+                            membership.id == **membership_id
+                                && membership.status == MembershipStatus::Active
+                                && membership.principal.kind == PrincipalKind::Agent
+                        })
+                    })
+                    .map(|membership_id| vec![membership_id.to_owned()])
+                    .unwrap_or_default()
+            }
         } else {
             Vec::new()
         };
         let mut addressed = mention_ids.clone();
-        for assistant_id in &assistant_ids {
-            if !addressed.contains(assistant_id) {
-                addressed.push(assistant_id.clone());
+        for default_id in &default_addressed_ids {
+            if !addressed.contains(default_id) {
+                addressed.push(default_id.clone());
+            }
+        }
+        let mut active_prism_by_member = std::collections::HashMap::new();
+        for membership_id in &addressed {
+            if active
+                .iter()
+                .any(|turn| turn.membership_id == *membership_id)
+            {
+                continue;
+            }
+            if let Some(run) = self.find_active_prism_run_for_member(
+                &conversation,
+                membership_id,
+                reply_preferred_run_id,
+            ) {
+                active_prism_by_member.insert(membership_id.clone(), run);
             }
         }
         let start_ids = addressed
@@ -1694,6 +1799,7 @@ impl ConversationService {
                 !active
                     .iter()
                     .any(|turn| turn.membership_id == **membership_id)
+                    && !active_prism_by_member.contains_key(membership_id.as_str())
             })
             .filter(|membership_id| {
                 self.store
@@ -1719,6 +1825,7 @@ impl ConversationService {
         let mut direct_receipts = Vec::new();
         let mut boundary_queue_ids = Vec::new();
         let mut dispatch_error = None;
+        let mut steered = false;
         if !addressed.is_empty() {
             for membership_id in &addressed {
                 if let Some(turn) = active
@@ -1751,7 +1858,9 @@ impl ConversationService {
                         }
                     };
                     match disposition {
-                        SteerDisposition::Accepted => {}
+                        SteerDisposition::Accepted => {
+                            steered = true;
+                        }
                         SteerDisposition::QueueAtBoundary => {
                             boundary_queue_ids.push(turn.membership_id.clone());
                         }
@@ -1760,6 +1869,36 @@ impl ConversationService {
                         }
                     }
                     merge_live_turn(&mut live_turns, turn.to_json());
+                } else if let Some(prism_run) = active_prism_by_member.get(membership_id.as_str()) {
+                    if self
+                        .store
+                        .direct_turn_for_source(conversation_id, event_id, membership_id)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    let disposition = if delivery_mode == Some("queue")
+                        || has_images
+                        || configured_mentions.contains(membership_id)
+                        || prism_run
+                            .native_session_id
+                            .as_deref()
+                            .is_none_or(|s| s.trim().is_empty())
+                    {
+                        SteerDisposition::QueueAtBoundary
+                    } else {
+                        self.steer_live_prism_run(prism_run, &content)
+                    };
+                    match disposition {
+                        SteerDisposition::Accepted => {
+                            steered = true;
+                        }
+                        SteerDisposition::QueueAtBoundary | SteerDisposition::Unknown => {
+                            boundary_queue_ids.push(membership_id.clone());
+                        }
+                    }
                 }
             }
             let dispatched = self.execute_direct_turns(sender, pending_turns)?;
@@ -1793,7 +1932,9 @@ impl ConversationService {
                         }
                     };
                     match disposition {
-                        SteerDisposition::Accepted => {}
+                        SteerDisposition::Accepted => {
+                            steered = true;
+                        }
                         SteerDisposition::QueueAtBoundary => {
                             boundary_queue_ids.push(turn.membership_id.clone());
                         }
@@ -1828,8 +1969,8 @@ impl ConversationService {
             let queued =
                 self.store
                     .enqueue_mention_turns(conversation_id, event_id, &boundary_queue_ids)?;
-            // The original turn can finish between lookup and enqueue. Once
-            // queued, the atomic claim arbitrates with the settlement callback.
+            // The original turn or Prism run can finish between lookup and enqueue.
+            // Once queued, the atomic claim arbitrates with the settlement callback.
             let still_active = self.routable_turns(conversation_id)?;
             for turn in queued {
                 live_turns.retain(|live| live["membershipId"] != turn.membership_id);
@@ -1838,6 +1979,16 @@ impl ConversationService {
                     .find(|live| live.membership_id == turn.membership_id)
                 {
                     merge_live_turn(&mut live_turns, live.to_json());
+                    let current = self.store.direct_turn(&turn.id)?;
+                    direct_receipts.push(json!({"id": current.id, "state": current.state}));
+                } else if self
+                    .find_active_prism_run_for_member(
+                        &conversation,
+                        &turn.membership_id,
+                        reply_preferred_run_id,
+                    )
+                    .is_some()
+                {
                     let current = self.store.direct_turn(&turn.id)?;
                     direct_receipts.push(json!({"id": current.id, "state": current.state}));
                 } else {
@@ -1864,17 +2015,234 @@ impl ConversationService {
                 "stage": "conversation/dispatch",
             }));
         }
+        let queued_messages = self.store.queued_messages(conversation_id)?;
         let dispatch_pending = !live_turns.is_empty();
         let mut payload = json!({
             "event": {"id": event_id, "state": "finalized"},
             "directTurns": direct_receipts,
             "turns": live_turns,
             "dispatchPending": dispatch_pending,
+            "steered": steered,
+            "queuedMessages": queued_messages,
         });
         if let Some(error) = dispatch_error {
             payload["strategyError"] = error;
         }
         Ok(payload)
+    }
+
+    fn find_active_prism_run_for_member(
+        &self,
+        conversation: &super::Conversation,
+        membership_id: &str,
+        preferred_run_id: Option<&str>,
+    ) -> Option<super::dynamic_room::events::LiveRunSnapshot> {
+        let hub = self.host.prism.as_ref().and_then(|rt| rt.event_hub())?;
+        let live_runs = hub.live_runs_for_room(&conversation.id);
+        let is_active = |state: &str| {
+            !matches!(
+                state,
+                "completed" | "failed" | "escalated" | "cancelled" | "interrupted"
+            )
+        };
+        if let Some(run_id) = preferred_run_id.filter(|s| !s.trim().is_empty())
+            && let Some(run) = live_runs.get(run_id)
+            && is_active(&run.state)
+        {
+            return Some(run.clone());
+        }
+        let agent_id = conversation
+            .memberships
+            .iter()
+            .find(|m| m.id == membership_id && m.status == MembershipStatus::Active)
+            .and_then(|m| m.principal.agent_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        live_runs
+            .into_values()
+            .filter(|run| is_active(&run.state) && run.agent_id.eq_ignore_ascii_case(agent_id))
+            .max_by_key(|run| {
+                (
+                    run.native_session_id
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                    run.last_activity_at_ms,
+                    run.started_at_ms,
+                )
+            })
+    }
+
+    fn steer_live_prism_run(
+        &self,
+        run: &super::dynamic_room::events::LiveRunSnapshot,
+        text: &str,
+    ) -> SteerDisposition {
+        let Some(session_id) = run
+            .native_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return SteerDisposition::QueueAtBoundary;
+        };
+        let Some(steer_turn) = self.host.steer_turn.as_ref() else {
+            return SteerDisposition::QueueAtBoundary;
+        };
+        let mut params = json!({
+            "agent": run.agent_id,
+            "agentId": run.agent_id,
+            "sessionId": session_id,
+            "conversationId": run.conversation_id,
+            "text": text,
+        });
+        if let Some(turn_id) = run
+            .native_turn_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            params["turnId"] = json!(turn_id);
+        }
+        let Ok(receipt) = steer_turn(&params) else {
+            return SteerDisposition::QueueAtBoundary;
+        };
+        if receipt.get("ok").and_then(Value::as_bool) == Some(true) {
+            if let Some(hub) = self.host.prism.as_ref().and_then(|rt| rt.event_hub()) {
+                hub.record_steer_step(
+                    &run.conversation_id,
+                    &run.run_id,
+                    &run.agent_id,
+                    run.model.as_deref(),
+                    text,
+                );
+            }
+            SteerDisposition::Accepted
+        } else {
+            SteerDisposition::QueueAtBoundary
+        }
+    }
+
+    fn steer_queued_message(
+        &self,
+        conversation_id: &str,
+        owner_membership_id: &str,
+        event_id: &str,
+    ) -> Result<Value> {
+        self.store
+            .verify_conversation_owner(conversation_id, owner_membership_id)?;
+        let queued_before = self.store.queued_messages(conversation_id)?;
+        let Some(entry) = queued_before
+            .into_iter()
+            .find(|item| item.event_id == event_id)
+        else {
+            let queued = self.store.queued_messages(conversation_id)?;
+            return Ok(json!({
+                "ok": false,
+                "code": "queue_item_already_dispatched",
+                "queuedMessages": queued,
+            }));
+        };
+        if entry.has_images {
+            let queued = self.store.queued_messages(conversation_id)?;
+            return Ok(json!({
+                "ok": false,
+                "code": "steer_attachments_unsupported",
+                "queuedMessages": queued,
+            }));
+        }
+        let conversation = self.store.get(conversation_id)?;
+        let reply_preferred_run_id = match entry.reply_to_event_id.as_deref() {
+            Some(target_id) => self
+                .store
+                .event(conversation_id, target_id)?
+                .and_then(|ev| ev.correlation_id),
+            None => None,
+        };
+        let active = self.routable_turns(conversation_id)?;
+        let mut steered_count = 0usize;
+        let mut dispatched_count = 0usize;
+        let mut unsupported = false;
+
+        for turn_id in &entry.turn_ids {
+            let Some(turn) = self.store.direct_turn_record(turn_id)? else {
+                continue;
+            };
+            if turn.state != lico_conversation::TurnState::Pending {
+                continue;
+            }
+            if let Some(live) = active
+                .iter()
+                .find(|candidate| candidate.membership_id == turn.membership_id)
+            {
+                match self.steer_active_turn(live, &entry.text) {
+                    SteerDisposition::Accepted => {
+                        if self
+                            .store
+                            .consume_pending_direct_turn(conversation_id, &turn.id)?
+                        {
+                            steered_count += 1;
+                        }
+                    }
+                    SteerDisposition::QueueAtBoundary | SteerDisposition::Unknown => {
+                        unsupported = true;
+                    }
+                }
+            } else if let Some(prism_run) = self.find_active_prism_run_for_member(
+                &conversation,
+                &turn.membership_id,
+                reply_preferred_run_id.as_deref(),
+            ) {
+                match self.steer_live_prism_run(&prism_run, &entry.text) {
+                    SteerDisposition::Accepted => {
+                        if self
+                            .store
+                            .consume_pending_direct_turn(conversation_id, &turn.id)?
+                        {
+                            steered_count += 1;
+                        }
+                    }
+                    SteerDisposition::QueueAtBoundary | SteerDisposition::Unknown => {
+                        unsupported = true;
+                    }
+                }
+            } else if let Some(sender) = self.host.native_turn_sender.as_ref() {
+                let outcomes = self.execute_direct_turns(sender, vec![turn])?;
+                if !outcomes.is_empty() {
+                    dispatched_count += 1;
+                }
+            } else {
+                return Err(anyhow!(super::PERSISTENT_TRANSPORT_REQUIRED));
+            }
+        }
+        if let Some(hub) = self.host.prism.as_ref().and_then(|rt| rt.event_hub()) {
+            hub.notify_durable_event(conversation_id);
+        }
+        let queued_after = self.store.queued_messages(conversation_id)?;
+        if steered_count > 0 {
+            Ok(json!({
+                "ok": true,
+                "disposition": "steered",
+                "queuedMessages": queued_after,
+            }))
+        } else if dispatched_count > 0 {
+            Ok(json!({
+                "ok": true,
+                "disposition": "dispatched",
+                "queuedMessages": queued_after,
+            }))
+        } else if unsupported {
+            Ok(json!({
+                "ok": false,
+                "code": "steer_unsupported",
+                "queuedMessages": queued_after,
+            }))
+        } else {
+            Ok(json!({
+                "ok": false,
+                "code": "queue_item_already_dispatched",
+                "queuedMessages": queued_after,
+            }))
+        }
     }
 
     /// Resolve mentioned Agent Memberships from the stored Event text. Each
@@ -2839,6 +3207,21 @@ fn ensure_allowed_fields(action: &str, object: &serde_json::Map<String, Value>) 
             "eventId",
             "suppressAssistant",
             "deliveryMode",
+        ],
+        "conversation.queue.list" => &["action", "conversationId"],
+        "conversation.queue.cancel" => &[
+            "action",
+            "conversationId",
+            "ownerMembershipId",
+            "eventId",
+            "queueId",
+        ],
+        "conversation.queue.steer" => &[
+            "action",
+            "conversationId",
+            "ownerMembershipId",
+            "eventId",
+            "queueId",
         ],
         "conversation.event.part.append" => &["action", "eventId", "part"],
         "conversation.event.finalize" => &["action", "eventId"],
@@ -7281,5 +7664,514 @@ mod tests {
         assert_eq!(say_notice["ok"], true);
         assert_eq!(say_notice["threadRootEventId"], assistant_root_id);
         assert!(say_notice["threadNoticeEventId"].as_str().is_some());
+    }
+
+    #[test]
+    fn queue_rpcs_list_cancel_and_promote_to_steer_across_routable_and_idle_turns() {
+        let base = ConversationService::from_store(ConversationStore::open_in_memory().unwrap());
+        let (conversation_id, owner_id, assistant_id) = group_fixture(&base);
+        base.execute(json!({
+            "action": "conversation.assistant.set",
+            "conversationId": conversation_id,
+            "ownerMembershipId": owner_id,
+            "membershipId": assistant_id,
+        }))
+        .unwrap();
+
+        let active_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let steer_supported = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let steered_texts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let started_texts = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let active_flag_cb = Arc::clone(&active_flag);
+        let steer_supported_cb = Arc::clone(&steer_supported);
+        let steered_texts_cb = Arc::clone(&steered_texts);
+        let started_texts_cb = Arc::clone(&started_texts);
+        let active_conv = conversation_id.clone();
+        let active_member = assistant_id.clone();
+
+        let service = base
+            .with_native_turn_sender(move |params| {
+                started_texts_cb
+                    .lock()
+                    .unwrap()
+                    .push(params["text"].as_str().unwrap_or_default().to_owned());
+                Ok(json!({
+                    "ok": true,
+                    "accepted": true,
+                    "turnHandle": format!("dispatch:{}", params["dispatchId"].as_str().unwrap_or("new")),
+                    "conversationId": params["conversationId"],
+                    "membershipId": params["membershipId"],
+                }))
+            })
+            .with_active_turns(move |_| {
+                if active_flag_cb.load(std::sync::atomic::Ordering::Acquire) {
+                    json!({"turns": [{
+                        "turnHandle": "dispatch:live-asst",
+                        "conversationId": active_conv,
+                        "membershipId": active_member,
+                        "agent": "antigravity"
+                    }]})
+                } else {
+                    json!({"turns": []})
+                }
+            })
+            .with_steer_turn(move |params| {
+                if steer_supported_cb.load(std::sync::atomic::Ordering::Acquire) {
+                    steered_texts_cb
+                        .lock()
+                        .unwrap()
+                        .push(params["text"].as_str().unwrap_or_default().to_owned());
+                    Ok(json!({"ok": true, "status": "accepted"}))
+                } else {
+                    Ok(json!({"ok": false, "status": "unsupported"}))
+                }
+            });
+
+        let root_post = service
+            .execute(json!({
+                "action": "conversation.message.post",
+                "conversationId": conversation_id,
+                "authorMembershipId": assistant_id,
+                "content": "Assistant root",
+            }))
+            .unwrap();
+        let root_id = root_post["event"]["id"].as_str().unwrap().to_owned();
+
+        // Queue 3 messages (q1 inside thread, q2 plain text, q3 with image attachment).
+        let q1 = service
+            .execute(json!({
+                "action": "conversation.message.post",
+                "conversationId": conversation_id,
+                "authorMembershipId": owner_id,
+                "content": "Recall this queued thread reply",
+                "replyToEventId": root_id,
+            }))
+            .unwrap();
+        let q1_id = q1["event"]["id"].as_str().unwrap().to_owned();
+        let d1 = service
+            .execute(json!({
+                "action": "conversation.dispatch.after-post",
+                "conversationId": conversation_id,
+                "eventId": q1_id,
+                "deliveryMode": "queue",
+            }))
+            .unwrap();
+        assert_eq!(d1["queuedMessages"].as_array().unwrap().len(), 1);
+        assert_eq!(d1["queuedMessages"][0]["eventId"], q1_id);
+        assert_eq!(d1["queuedMessages"][0]["threadRootEventId"], root_id);
+        assert_eq!(d1["queuedMessages"][0]["replyToEventId"], root_id);
+
+        let q2 = service
+            .execute(json!({
+                "action": "conversation.message.post",
+                "conversationId": conversation_id,
+                "authorMembershipId": owner_id,
+                "content": "Promote me to steer",
+            }))
+            .unwrap();
+        let q2_id = q2["event"]["id"].as_str().unwrap().to_owned();
+        service
+            .execute(json!({
+                "action": "conversation.dispatch.after-post",
+                "conversationId": conversation_id,
+                "eventId": q2_id,
+                "deliveryMode": "queue",
+            }))
+            .unwrap();
+
+        let q3 = service
+            .execute(json!({
+                "action": "conversation.message.post",
+                "conversationId": conversation_id,
+                "authorMembershipId": owner_id,
+                "content": "Dispatch me when idle",
+            }))
+            .unwrap();
+        let q3_id = q3["event"]["id"].as_str().unwrap().to_owned();
+        service
+            .execute(json!({
+                "action": "conversation.dispatch.after-post",
+                "conversationId": conversation_id,
+                "eventId": q3_id,
+                "deliveryMode": "queue",
+            }))
+            .unwrap();
+
+        // Image attachment queued item to test `steer_attachments_unsupported`.
+        let temp_dir = tempfile::tempdir().unwrap();
+        let img_path = temp_dir.path().join("snap.png");
+        std::fs::write(&img_path, b"\x89PNG\r\n\x1a\n").unwrap();
+        let q4 = service
+            .execute(json!({
+                "action": "conversation.message.post",
+                "conversationId": conversation_id,
+                "authorMembershipId": owner_id,
+                "content": "With screenshot",
+                "attachments": [{
+                    "name": "snap.png",
+                    "mediaType": "image/png",
+                    "path": img_path.to_str().unwrap(),
+                }],
+            }))
+            .unwrap();
+        let q4_id = q4["event"]["id"].as_str().unwrap().to_owned();
+        service
+            .execute(json!({
+                "action": "conversation.dispatch.after-post",
+                "conversationId": conversation_id,
+                "eventId": q4_id,
+                "deliveryMode": "queue",
+            }))
+            .unwrap();
+
+        // `conversation.get` and `conversation.queue.list` return all 4 in order.
+        let got = service
+            .execute(json!({"action": "conversation.get", "conversationId": conversation_id}))
+            .unwrap();
+        let listed = service
+            .execute(
+                json!({"action": "conversation.queue.list", "conversationId": conversation_id}),
+            )
+            .unwrap();
+        assert_eq!(got["queuedMessages"], listed["queuedMessages"]);
+        assert_eq!(listed["queuedMessages"].as_array().unwrap().len(), 4);
+
+        // Cancel/recall q1 using `queueId` alias.
+        let cancelled = service
+            .execute(json!({
+                "action": "conversation.queue.cancel",
+                "conversationId": conversation_id,
+                "ownerMembershipId": owner_id,
+                "queueId": q1_id,
+            }))
+            .unwrap();
+        assert_eq!(cancelled["ok"], true);
+        assert_eq!(cancelled["cancelled"], true);
+        assert_eq!(cancelled["text"], "Recall this queued thread reply");
+        assert_eq!(cancelled["threadRootEventId"], root_id);
+        assert_eq!(cancelled["replyToEventId"], root_id);
+        assert_eq!(cancelled["queuedMessages"].as_array().unwrap().len(), 3);
+
+        // Cancelling again reports `queue_item_already_dispatched`.
+        let again = service
+            .execute(json!({
+                "action": "conversation.queue.cancel",
+                "conversationId": conversation_id,
+                "ownerMembershipId": owner_id,
+                "eventId": q1_id,
+            }))
+            .unwrap();
+        assert_eq!(again["ok"], false);
+        assert_eq!(again["code"], "queue_item_already_dispatched");
+
+        // Promote q4 (with image) rejects with `steer_attachments_unsupported` and keeps it queued.
+        let img_steer = service
+            .execute(json!({
+                "action": "conversation.queue.steer",
+                "conversationId": conversation_id,
+                "ownerMembershipId": owner_id,
+                "eventId": q4_id,
+            }))
+            .unwrap();
+        assert_eq!(img_steer["ok"], false);
+        assert_eq!(img_steer["code"], "steer_attachments_unsupported");
+        assert_eq!(img_steer["queuedMessages"].as_array().unwrap().len(), 3);
+
+        // Promote q2 when driver cannot steer -> `steer_unsupported`, pending turn remains intact.
+        let unsup = service
+            .execute(json!({
+                "action": "conversation.queue.steer",
+                "conversationId": conversation_id,
+                "ownerMembershipId": owner_id,
+                "eventId": q2_id,
+            }))
+            .unwrap();
+        assert_eq!(unsup["ok"], false);
+        assert_eq!(unsup["code"], "steer_unsupported");
+        assert_eq!(unsup["queuedMessages"].as_array().unwrap().len(), 3);
+
+        // Enable steer support -> promote q2 succeeds and consumes its pending turn.
+        steer_supported.store(true, std::sync::atomic::Ordering::Release);
+        let steered = service
+            .execute(json!({
+                "action": "conversation.queue.steer",
+                "conversationId": conversation_id,
+                "ownerMembershipId": owner_id,
+                "queueId": q2_id,
+            }))
+            .unwrap();
+        assert_eq!(steered["ok"], true);
+        assert_eq!(steered["disposition"], "steered");
+        assert_eq!(steered["queuedMessages"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            steered_texts.lock().unwrap().as_slice(),
+            ["Promote me to steer"]
+        );
+
+        // Active turn settles -> promote q3 dispatches immediately instead of failing.
+        active_flag.store(false, std::sync::atomic::Ordering::Release);
+        let dispatched = service
+            .execute(json!({
+                "action": "conversation.queue.steer",
+                "conversationId": conversation_id,
+                "ownerMembershipId": owner_id,
+                "eventId": q3_id,
+            }))
+            .unwrap();
+        assert_eq!(dispatched["ok"], true);
+        assert_eq!(dispatched["disposition"], "dispatched");
+        assert_eq!(dispatched["queuedMessages"].as_array().unwrap().len(), 1);
+        assert!(
+            started_texts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|t| t.contains("Dispatch me when idle"))
+        );
+    }
+
+    #[test]
+    fn quote_reply_to_thread_subagent_addresses_specialist_and_steers_or_queues_active_prism_run() {
+        use crate::domain::client_conversation::{
+            PrismEventHub, PrismRuntime, dynamic_room::runs::PrismJob,
+        };
+
+        struct MockPrismRuntime {
+            hub: Arc<PrismEventHub>,
+        }
+        impl PrismRuntime for MockPrismRuntime {
+            fn submit(&self, _: PrismJob) -> Result<()> {
+                Ok(())
+            }
+            fn kick(&self, _: &str, _: &str) {}
+            fn event_hub(&self) -> Option<&Arc<PrismEventHub>> {
+                Some(&self.hub)
+            }
+        }
+
+        let hub = Arc::new(PrismEventHub::new());
+        let base = ConversationService::from_store(ConversationStore::open_in_memory().unwrap());
+        let (conversation_id, owner_id, assistant_id) = group_fixture(&base);
+        base.execute(json!({
+            "action": "conversation.assistant.set",
+            "conversationId": conversation_id,
+            "ownerMembershipId": owner_id,
+            "membershipId": assistant_id,
+        }))
+        .unwrap();
+        let codex = base
+            .execute(json!({
+                "action": "conversation.membership.add",
+                "conversationId": conversation_id,
+                "principal": {
+                    "id": "agent:codex",
+                    "kind": "agent",
+                    "displayName": "Codex",
+                    "agentId": "codex",
+                    "createdAtUnixMs": 2
+                },
+                "access": "member"
+            }))
+            .unwrap();
+        let codex_id = codex["id"].as_str().unwrap().to_owned();
+
+        let captured_steers = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured_steers_cb = Arc::clone(&captured_steers);
+        let started_members = Arc::new(Mutex::new(Vec::<String>::new()));
+        let started_members_cb = Arc::clone(&started_members);
+
+        let service = base
+            .with_prism_runtime(Arc::new(MockPrismRuntime {
+                hub: Arc::clone(&hub),
+            }))
+            .with_native_turn_sender(move |params| {
+                started_members_cb.lock().unwrap().push(
+                    params["membershipId"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                );
+                Ok(json!({
+                    "ok": true,
+                    "accepted": true,
+                    "turnHandle": "dispatch:codex-direct",
+                    "conversationId": params["conversationId"],
+                    "membershipId": params["membershipId"],
+                }))
+            })
+            .with_active_turns(|_| json!({"turns": []}))
+            .with_steer_turn(move |params| {
+                captured_steers_cb.lock().unwrap().push(params.clone());
+                Ok(json!({"ok": true, "status": "accepted"}))
+            });
+
+        // Assistant posts Thread root; Codex posts a Thread reply correlated to its live Prism run.
+        let root_post = service
+            .execute(json!({
+                "action": "conversation.message.post",
+                "conversationId": conversation_id,
+                "authorMembershipId": assistant_id,
+                "content": "Launching Codex audit.",
+            }))
+            .unwrap();
+        let root_id = root_post["event"]["id"].as_str().unwrap().to_owned();
+
+        let codex_reply = service
+            .execute(json!({
+                "action": "conversation.message.post",
+                "conversationId": conversation_id,
+                "authorMembershipId": codex_id,
+                "content": "Scanning schema tables...",
+                "threadRootEventId": root_id,
+                "correlationId": "summon:codex-live-1",
+            }))
+            .unwrap();
+        let codex_reply_id = codex_reply["event"]["id"].as_str().unwrap().to_owned();
+
+        // Register active LivePrismRun with native session + turn id.
+        hub.register_run(
+            &conversation_id,
+            "summon:codex-live-1",
+            "codex",
+            Some("gpt-5.4"),
+            Some("high"),
+            "running",
+            "run started",
+        );
+        hub.record_stream_frame(
+            &conversation_id,
+            "summon:codex-live-1",
+            "codex",
+            Some("gpt-5.4"),
+            &json!({
+                "event": "session.started",
+                "sessionId": "codex-native-sess-88",
+                "turnId": "codex-native-turn-7"
+            }),
+        );
+
+        // 1. User quote-replies to Codex WITHOUT `@codex` -> auto-addresses Codex & steers active LivePrismRun!
+        let steer_post = service
+            .execute(json!({
+                "action": "conversation.message.post",
+                "conversationId": conversation_id,
+                "authorMembershipId": owner_id,
+                "content": "Also inspect /Users/alice/repo/schema.rs",
+                "replyToEventId": codex_reply_id,
+            }))
+            .unwrap();
+        let steer_dispatch = service
+            .execute(json!({
+                "action": "conversation.dispatch.after-post",
+                "conversationId": conversation_id,
+                "eventId": steer_post["event"]["id"],
+            }))
+            .unwrap();
+        assert_eq!(steer_dispatch["steered"], true);
+        assert!(started_members.lock().unwrap().is_empty());
+        assert_eq!(
+            steer_dispatch["queuedMessages"].as_array().unwrap().len(),
+            0
+        );
+        {
+            let calls = captured_steers.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0]["agentId"], "codex");
+            assert_eq!(calls[0]["sessionId"], "codex-native-sess-88");
+            assert_eq!(calls[0]["turnId"], "codex-native-turn-7");
+        }
+        let snap = hub.live_run("summon:codex-live-1").unwrap();
+        assert!(
+            snap.commentary_log
+                .iter()
+                .any(|b| b == "收到插话引导 · Also inspect schema.rs"),
+            "expected scrubbed steer bullet in commentary_log, got {:?}",
+            snap.commentary_log
+        );
+
+        // 2. Explicit `deliveryMode: "queue"` on quote-reply to active Prism specialist queues pending direct_turn targeting Codex!
+        let queued_post = service
+            .execute(json!({
+                "action": "conversation.message.post",
+                "conversationId": conversation_id,
+                "authorMembershipId": owner_id,
+                "content": "Run clippy after you finish",
+                "replyToEventId": codex_reply_id,
+            }))
+            .unwrap();
+        let queued_ev_id = queued_post["event"]["id"].as_str().unwrap().to_owned();
+        let queued_dispatch = service
+            .execute(json!({
+                "action": "conversation.dispatch.after-post",
+                "conversationId": conversation_id,
+                "eventId": queued_ev_id,
+                "deliveryMode": "queue",
+            }))
+            .unwrap();
+        assert_eq!(queued_dispatch["steered"], false);
+        assert!(started_members.lock().unwrap().is_empty());
+        assert_eq!(
+            queued_dispatch["queuedMessages"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            queued_dispatch["queuedMessages"][0]["eventId"],
+            queued_ev_id
+        );
+        assert_eq!(
+            queued_dispatch["queuedMessages"][0]["membershipIds"],
+            json!([codex_id])
+        );
+        assert_eq!(
+            queued_dispatch["queuedMessages"][0]["agentIds"],
+            json!(["codex"])
+        );
+        assert_eq!(
+            queued_dispatch["queuedMessages"][0]["threadRootEventId"],
+            root_id
+        );
+
+        // Promoting that queued item via `conversation.queue.steer` steers into the active Prism run!
+        let promoted = service
+            .execute(json!({
+                "action": "conversation.queue.steer",
+                "conversationId": conversation_id,
+                "ownerMembershipId": owner_id,
+                "eventId": queued_ev_id,
+            }))
+            .unwrap();
+        assert_eq!(promoted["ok"], true);
+        assert_eq!(promoted["disposition"], "steered");
+        assert_eq!(promoted["queuedMessages"].as_array().unwrap().len(), 0);
+        assert_eq!(captured_steers.lock().unwrap().len(), 2);
+
+        // 3. After Prism run settles, a quote-reply to Codex starts a direct turn for Codex (not Assistant).
+        hub.transition_run(
+            &conversation_id,
+            "summon:codex-live-1",
+            "codex",
+            Some("gpt-5.4"),
+            "completed",
+            "completed",
+            "done",
+        );
+        let idle_quote = service
+            .execute(json!({
+                "action": "conversation.message.post",
+                "conversationId": conversation_id,
+                "authorMembershipId": owner_id,
+                "content": "One last check please",
+                "replyToEventId": codex_reply_id,
+            }))
+            .unwrap();
+        let _ = service
+            .execute(json!({
+                "action": "conversation.dispatch.after-post",
+                "conversationId": conversation_id,
+                "eventId": idle_quote["event"]["id"],
+            }))
+            .unwrap();
+        assert_eq!(started_members.lock().unwrap().as_slice(), [codex_id]);
     }
 }

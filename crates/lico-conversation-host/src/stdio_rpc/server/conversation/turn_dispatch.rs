@@ -598,10 +598,52 @@ impl PersistentConversationRuntime {
         &self,
         params: &Value,
     ) -> std::result::Result<Value, RuntimeAdapterError> {
-        let params = self
-            .scoped_control_params(params)
-            .map_err(|_| RuntimeAdapterError::ConversationDispatchFailed)?;
-        crate::steer_agent_turn(&params)
+        let has_handle = params
+            .get("turnHandle")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let resolved = if has_handle {
+            self.scoped_control_params(params)
+                .map_err(|_| RuntimeAdapterError::ConversationDispatchFailed)?
+        } else {
+            // Direct native steer targeting an active Prism specialist run
+            // identified by `(agentId, sessionId, optional turnId)`.
+            let agent = params
+                .get("agent")
+                .or_else(|| params.get("agentId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or(RuntimeAdapterError::ConversationDispatchFailed)?;
+            let session_id = params
+                .get("sessionId")
+                .or_else(|| params.get("nativeSessionId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or(RuntimeAdapterError::ConversationDispatchFailed)?;
+            let text = params
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or(RuntimeAdapterError::ConversationDispatchFailed)?;
+            let mut direct = json!({
+                "agent": agent,
+                "agentId": agent,
+                "sessionId": session_id,
+                "text": text,
+            });
+            if let Some(turn_id) = params
+                .get("turnId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                direct["turnId"] = json!(turn_id);
+            }
+            direct
+        };
+        crate::steer_agent_turn(&resolved)
     }
 
     pub(super) fn begin_accepted(

@@ -47,7 +47,10 @@ pub(super) fn handle_conversation_execute(mut command: AdmittedCommand) -> Resul
     // Dispatch-type work needs the persistent host runtime. A one-shot
     // process would open a turn no observer can attach, so it fails closed
     // with the typed transport rejection and performs no Agent work.
-    if input.get("action").and_then(Value::as_str) == Some("conversation.dispatch.after-post") {
+    if matches!(
+        input.get("action").and_then(Value::as_str),
+        Some("conversation.dispatch.after-post" | "conversation.queue.steer")
+    ) {
         return Err(anyhow!(
             crate::domain::client_conversation::PERSISTENT_TRANSPORT_REQUIRED
         ));

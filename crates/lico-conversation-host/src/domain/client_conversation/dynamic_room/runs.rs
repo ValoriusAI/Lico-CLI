@@ -1718,15 +1718,28 @@ fn after_run(
                 store.fail_prism_run(&start.receipt.run_id, "summon_dispatch_rejected")?;
             }
         }
-        for assistant in store.take_prism_kicks(room, &start.receipt.run_id)? {
-            rt.kick(room, &assistant);
+        let mut failed_kicks = store.take_prism_kicks(room, &start.receipt.run_id)?;
+        if let Some(seat_id) =
+            store.prism_run_seat_with_pending_turn(room, &start.receipt.run_id)?
+            && !failed_kicks.iter().any(|existing| existing == &seat_id)
+        {
+            failed_kicks.push(seat_id);
+        }
+        for membership_id in failed_kicks {
+            rt.kick(room, &membership_id);
         }
     }
     if let Some(h) = rt.event_hub() {
         h.notify_durable_event(room);
     }
-    for assistant in store.take_prism_kicks(room, cause)? {
-        rt.kick(room, &assistant);
+    let mut kicked = store.take_prism_kicks(room, cause)?;
+    if let Some(seat_id) = store.prism_run_seat_with_pending_turn(room, cause)?
+        && !kicked.iter().any(|existing| existing == &seat_id)
+    {
+        kicked.push(seat_id);
+    }
+    for membership_id in kicked {
+        rt.kick(room, &membership_id);
     }
     Ok(())
 }
@@ -4476,5 +4489,123 @@ mod tests {
         )
         .unwrap();
         assert_eq!(inflight_res["threadRootEventId"], inflight_assistant.id);
+    }
+
+    #[test]
+    fn settled_prism_specialist_run_kicks_pending_boundary_direct_turn() {
+        struct KickRecordingRuntime {
+            hub: Arc<super::super::events::PrismEventHub>,
+            kicked: Arc<Mutex<Vec<(String, String)>>>,
+        }
+        impl PrismRuntime for KickRecordingRuntime {
+            fn submit(&self, _: PrismJob) -> Result<()> {
+                Ok(())
+            }
+            fn kick(&self, room: &str, membership_id: &str) {
+                self.kicked
+                    .lock()
+                    .unwrap()
+                    .push((room.to_owned(), membership_id.to_owned()));
+            }
+            fn event_hub(&self) -> Option<&Arc<super::super::events::PrismEventHub>> {
+                Some(&self.hub)
+            }
+        }
+
+        let (service, room, _) = fixture();
+        let store = service.store().clone();
+        let hub = Arc::new(super::super::events::PrismEventHub::new());
+        let kicked = Arc::new(Mutex::new(Vec::new()));
+        let rt: Arc<dyn PrismRuntime> = Arc::new(KickRecordingRuntime {
+            hub: Arc::clone(&hub),
+            kicked: Arc::clone(&kicked),
+        });
+        let owner_id = store
+            .get(&room)
+            .unwrap()
+            .memberships
+            .into_iter()
+            .find(|m| m.principal.kind == PrincipalKind::Human)
+            .unwrap()
+            .id;
+
+        // Admit a Prism specialist run for codex.
+        let start = store
+            .admit_prism_run(&PrismAdmission {
+                room: &room,
+                actor: &PrismActor::Owner,
+                principal: principal("codex", "Codex"),
+                request_id: None,
+                request_hash: "wake-specialist",
+                mode: "async",
+                dry_run: true,
+                posture: "workcard",
+                group_id: None,
+                depends_on: &[],
+                source_ids: &[],
+                thread_root_event_id: None,
+                handoff: None,
+                budget: 2,
+                session_policy: PrismSessionPolicy::Isolated,
+                lineage_digest: "wake-specialist",
+                notice: json!({"kind": "dynamic-room.summon"}),
+                invitation: None,
+                contract: json!({}),
+                capabilities: json!({}),
+            })
+            .unwrap();
+        let run_id = start.receipt.run_id.clone();
+        let seat_id = start.receipt.seat_id.clone();
+
+        // User queues a pending direct turn for that specialist while its Prism run is running.
+        let (queued_ev, _) = store
+            .post_room_message(
+                &room,
+                Some(&owner_id),
+                "Follow-up once your current run completes",
+                None,
+                lico_conversation::store::MessageTargets {
+                    membership_ids: std::slice::from_ref(&seat_id),
+                    specialists: &[],
+                },
+                &[],
+                lico_conversation::EventThreadLink::default(),
+            )
+            .unwrap();
+        assert_eq!(store.queued_messages(&room).unwrap().len(), 1);
+        assert_eq!(
+            store.queued_messages(&room).unwrap()[0].event_id,
+            queued_ev.id
+        );
+
+        // Settle the Prism run and invoke `after_run`: it must kick `seat_id` to drain the queued turn!
+        store
+            .settle_prism_run(&PrismTerminal {
+                run_id: &run_id,
+                state: "completed",
+                failure_code: None,
+                parts: &[NewEventPart {
+                    id: String::new(),
+                    kind: EventPartKind::Text,
+                    content: "finished".into(),
+                }],
+                private_result: None,
+                session: None,
+                turn: None,
+                context_window: None,
+                rotate: None,
+            })
+            .unwrap();
+        after_run(&store, &room, &run_id, &rt).unwrap();
+
+        assert!(
+            kicked
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(r, m)| r == &room && m == &seat_id),
+            "expected after_run to kick specialist seat {seat_id}, kicked={:?}",
+            kicked.lock().unwrap()
+        );
     }
 }
