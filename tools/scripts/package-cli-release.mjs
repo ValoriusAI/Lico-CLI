@@ -131,7 +131,7 @@ function main() {
   const sha256 = createHash('sha256').update(archive).digest('hex');
   const dir = path.resolve(values['out-dir'] ?? path.join(root, 'build/cli-release'), `v${cliVersion}`);
   mkdirSync(dir, { recursive: true });
-  const filename = `licoup-${cliVersion}-${target}.tar.gz`;
+  const filename = `lico-${cliVersion}-${target}.tar.gz`;
   const archivePath = path.join(dir, filename);
   writeFileSync(archivePath, archive);
   writeFileSync(`${archivePath}.sha256`, `${sha256}  ${filename}\n`);

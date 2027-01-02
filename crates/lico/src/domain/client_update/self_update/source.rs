@@ -20,7 +20,7 @@ pub(super) struct Source {
 
 impl Source {
     pub(super) fn new(params: &Value) -> Result<Self> {
-        let repo = params["repo"].as_str().unwrap_or("LicoLand/Lico-CLI");
+        let repo = params["repo"].as_str().unwrap_or("ValoriusAI/Lico-CLI");
         let (org, name) = repo
             .split_once('/')
             .context("invalid CLI update repository")?;
@@ -38,7 +38,7 @@ impl Source {
             local: params["manifestPath"].as_str().map(PathBuf::from),
             agent: ureq::AgentBuilder::new()
                 .redirects(0)
-                .user_agent("licoup-self-update")
+                .user_agent("lico-self-update")
                 .build(),
             force: bool_param(params, "force")?,
         })
@@ -49,8 +49,9 @@ impl Source {
             return document(path);
         }
         parse_document(self.get(&format!(
-            "{GITHUB_ORIGIN}/{}/releases/latest/download/licoup-update-manifest.json",
-            self.repo
+            "{GITHUB_ORIGIN}/{}/releases/latest/download/{}",
+            self.repo,
+            super::manifest::FILE_NAME
         ))?)
     }
 

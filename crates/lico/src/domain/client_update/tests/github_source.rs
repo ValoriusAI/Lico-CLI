@@ -26,11 +26,11 @@ fn github_release_source_uses_fixed_nightly_tag_and_latest_stable() {
 
     assert_eq!(
         super::super::github_source::release_metadata_path_for_test(ReleaseTrack::Nightly),
-        "/repos/LicoLand/Lico/releases/tags/nightly"
+        "/repos/ValoriusAI/Lico/releases/tags/nightly"
     );
     assert_eq!(
         super::super::github_source::release_metadata_path_for_test(ReleaseTrack::Stable),
-        "/repos/LicoLand/Lico/releases/latest"
+        "/repos/ValoriusAI/Lico/releases/latest"
     );
 }
 
@@ -57,7 +57,7 @@ fn redirect_host_allowlist_rejects_foreign_hosts_and_accepts_github_and_loopback
         assert!(super::super::github_source::validate_redirect_host_allowed_for_test(url).is_err());
     }
     for url in [
-        "https://github.com/LicoLand/Lico/releases/download/v1/a.zip",
+        "https://github.com/ValoriusAI/Lico/releases/download/v1/a.zip",
         "https://objects.githubusercontent.com/x",
         "https://api.github.com/x",
         "https://raw.githubusercontent.com/x",
@@ -165,16 +165,16 @@ fn read_request(stream: &mut TcpStream) -> CapturedRequest {
 fn github_release_json(manifest_url: &str) -> String {
     serde_json::to_string(&json!({
         "tag_name": "v0.2.0",
-        "html_url": "https://github.com/LicoLand/Lico/releases/tag/v0.2.0",
+        "html_url": "https://github.com/ValoriusAI/Lico/releases/tag/v0.2.0",
         "assets": [
             {
-                "name": "LicoUp-update-manifest.json",
+                "name": "Lico-update-manifest.json",
                 "browser_download_url": manifest_url,
                 "size": 1024,
             },
             {
-                "name": "LicoUp-macos-arm64-update.zip",
-                "browser_download_url": "https://github.com/LicoLand/Lico/releases/download/v0.2.0/LicoUp-macos-arm64-update.zip",
+                "name": "Lico-macos-arm64-update.zip",
+                "browser_download_url": "https://github.com/ValoriusAI/Lico/releases/download/v0.2.0/Lico-macos-arm64-update.zip",
                 "size": 4096,
             },
         ],
@@ -189,7 +189,7 @@ fn github_params(
 ) -> Value {
     json!({
         "source": "github",
-        "repo": "LicoLand/Lico",
+        "repo": "ValoriusAI/Lico",
         "githubApiBase": server.base,
         "targetReleaseTrack": "stable",
         "targetId": TARGET_ID,
@@ -203,7 +203,7 @@ fn manifest_routes(manifest: Value) -> impl FnOnce(&str) -> Vec<FixtureRoute> {
     move |base| {
         vec![
             FixtureRoute {
-                path: "/repos/LicoLand/Lico/releases/latest".to_string(),
+                path: "/repos/ValoriusAI/Lico/releases/latest".to_string(),
                 reply: FixtureReply::Body(github_release_json(&format!("{base}/manifest.json"))),
             },
             FixtureRoute {
@@ -287,14 +287,14 @@ fn client_update_github_check_fetches_verifies_and_caches_the_signed_manifest() 
     assert_eq!(checked["githubReleaseTag"], "v0.2.0");
     assert_eq!(
         checked["githubReleaseUrl"],
-        "https://github.com/LicoLand/Lico/releases/tag/v0.2.0"
+        "https://github.com/ValoriusAI/Lico/releases/tag/v0.2.0"
     );
     assert_eq!(checked["artifactReceipt"]["targetId"], TARGET_ID);
     let requests = server.finish();
     assert!(
         requests
             .iter()
-            .any(|request| request.user_agent.starts_with("LicoUpClientUpdate/"))
+            .any(|request| request.user_agent.starts_with("LicoClientUpdate/"))
     );
 
     // The second check must hit the fresh cache: no server is reachable now.
@@ -346,7 +346,7 @@ fn client_update_github_check_distinguishes_unavailable_metadata_from_no_new_rel
         let server = serve(|_| {
             vec![FixtureRoute {
                 path: format!(
-                    "/repos/LicoLand/Lico/releases/{}",
+                    "/repos/ValoriusAI/Lico/releases/{}",
                     if track == "stable" {
                         "latest"
                     } else {
@@ -386,7 +386,7 @@ fn client_update_github_check_distinguishes_unavailable_metadata_from_no_new_rel
 fn release_without_manifest(tag: &str) -> Value {
     json!({
         "tag_name": tag,
-        "html_url": format!("https://github.com/LicoLand/Lico/releases/tag/{tag}"),
+        "html_url": format!("https://github.com/ValoriusAI/Lico/releases/tag/{tag}"),
         "draft": false,
         "prerelease": false,
         "assets": [],
@@ -409,7 +409,7 @@ fn client_update_github_public_version_observation_requires_canonical_stable_met
         let release = release_without_manifest(tag);
         assert_eq!(
             stable_metadata_has_no_newer_release(
-                "LicoLand/Lico",
+                "ValoriusAI/Lico",
                 &release,
                 tag,
                 release["html_url"].as_str().unwrap(),
@@ -425,7 +425,7 @@ fn client_update_github_public_version_observation_requires_canonical_stable_met
         let mut invalid = release.clone();
         invalid[field] = json!(true);
         assert!(!stable_metadata_has_no_newer_release(
-            "LicoLand/Lico",
+            "ValoriusAI/Lico",
             &invalid,
             tag,
             url,
@@ -440,7 +440,7 @@ fn client_update_github_public_version_observation_requires_canonical_stable_met
         &current
     ));
     assert!(!stable_metadata_has_no_newer_release(
-        "LicoLand/Lico",
+        "ValoriusAI/Lico",
         &release,
         tag,
         "https://example.invalid/release",
@@ -455,7 +455,7 @@ fn client_update_github_check_keeps_http_failures_as_failures() {
         let state_root = fixture.root.join("state");
         let server = serve(|_| {
             vec![FixtureRoute {
-                path: "/repos/LicoLand/Lico/releases/latest".to_string(),
+                path: "/repos/ValoriusAI/Lico/releases/latest".to_string(),
                 reply: FixtureReply::Status(status),
             }]
         });
@@ -471,7 +471,7 @@ fn client_update_github_check_without_any_published_release_is_up_to_date() {
     let state_root = fixture.root.join("state");
     let server = serve(|_| {
         vec![FixtureRoute {
-            path: "/repos/LicoLand/Lico/releases/latest".to_string(),
+            path: "/repos/ValoriusAI/Lico/releases/latest".to_string(),
             reply: FixtureReply::Status(404),
         }]
     });
@@ -496,7 +496,7 @@ fn client_update_github_no_update_observation_invalidates_previous_artifact_rece
     assert!(state_root.join("active-artifact-receipt.json").exists());
     let server = serve(|_| {
         vec![FixtureRoute {
-            path: "/repos/LicoLand/Lico/releases/latest".to_string(),
+            path: "/repos/ValoriusAI/Lico/releases/latest".to_string(),
             reply: FixtureReply::Body(
                 serde_json::to_string(&release_without_manifest("v0.0.0")).unwrap(),
             ),
@@ -552,12 +552,12 @@ fn client_update_github_check_rejects_tampered_manifest() {
     let server = serve(|base| {
         let mut release = release_without_manifest("v0.0.0");
         release["assets"] = json!([{
-            "name": "LicoUp-update-manifest.json",
+            "name": "Lico-update-manifest.json",
             "browser_download_url": format!("{base}/manifest.json"),
         }]);
         vec![
             FixtureRoute {
-                path: "/repos/LicoLand/Lico/releases/latest".to_string(),
+                path: "/repos/ValoriusAI/Lico/releases/latest".to_string(),
                 reply: FixtureReply::Body(serde_json::to_string(&release).unwrap()),
             },
             FixtureRoute {
@@ -597,7 +597,7 @@ fn client_update_github_download_stages_verified_artifact_bytes() {
             .sign_manifest(fixture.unsigned_manifest(json!([release("999.0.0", artifact),])));
         vec![
             FixtureRoute {
-                path: "/repos/LicoLand/Lico/releases/latest".to_string(),
+                path: "/repos/ValoriusAI/Lico/releases/latest".to_string(),
                 reply: FixtureReply::Body(github_release_json(&format!("{base}/manifest.json"))),
             },
             FixtureRoute {
@@ -639,7 +639,7 @@ fn client_update_github_download_replaces_stale_staged_artifact_from_older_relea
     // Pre-populate staging with an older release archive of a different byte length
     // sharing the canonical public asset filename.
     fs::write(
-        fixture.staging.join("LicoUp-macos-arm64-update.zip"),
+        fixture.staging.join("Lico-macos-arm64-update.zip"),
         b"stale-v0.3.1-update-archive-with-different-length",
     )
     .unwrap();
@@ -652,8 +652,8 @@ fn client_update_github_download_replaces_stale_staged_artifact_from_older_relea
             "osFamily": "test",
             "arch": "test",
             "installerStrategy": "portable-replacement",
-            "url": format!("{base}/LicoUp-macos-arm64-update.zip"),
-            "fileName": "LicoUp-macos-arm64-update.zip",
+            "url": format!("{base}/Lico-macos-arm64-update.zip"),
+            "fileName": "Lico-macos-arm64-update.zip",
             "size": artifact_body.len(),
             "sha256": sha256_hex(artifact_body.as_bytes()),
         });
@@ -661,7 +661,7 @@ fn client_update_github_download_replaces_stale_staged_artifact_from_older_relea
             .sign_manifest(fixture.unsigned_manifest(json!([release("999.0.0", artifact),])));
         vec![
             FixtureRoute {
-                path: "/repos/LicoLand/Lico/releases/latest".to_string(),
+                path: "/repos/ValoriusAI/Lico/releases/latest".to_string(),
                 reply: FixtureReply::Body(github_release_json(&format!("{base}/manifest.json"))),
             },
             FixtureRoute {
@@ -669,7 +669,7 @@ fn client_update_github_download_replaces_stale_staged_artifact_from_older_relea
                 reply: FixtureReply::Body(serde_json::to_string(&manifest).unwrap()),
             },
             FixtureRoute {
-                path: "/LicoUp-macos-arm64-update.zip".to_string(),
+                path: "/Lico-macos-arm64-update.zip".to_string(),
                 reply: FixtureReply::Body(artifact_body.clone()),
             },
         ]
@@ -689,7 +689,7 @@ fn client_update_github_download_replaces_stale_staged_artifact_from_older_relea
         sha256_hex(artifact_body.as_bytes())
     );
     assert_eq!(
-        fs::read(fixture.staging.join("LicoUp-macos-arm64-update.zip")).unwrap(),
+        fs::read(fixture.staging.join("Lico-macos-arm64-update.zip")).unwrap(),
         artifact_body.as_bytes()
     );
     server.finish();
@@ -716,7 +716,7 @@ fn client_update_github_download_rejects_size_mismatch() {
             .sign_manifest(fixture.unsigned_manifest(json!([release("999.0.0", artifact),])));
         vec![
             FixtureRoute {
-                path: "/repos/LicoLand/Lico/releases/latest".to_string(),
+                path: "/repos/ValoriusAI/Lico/releases/latest".to_string(),
                 reply: FixtureReply::Body(github_release_json(&format!("{base}/manifest.json"))),
             },
             FixtureRoute {

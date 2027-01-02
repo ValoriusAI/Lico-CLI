@@ -50,7 +50,7 @@ fn unsigned(version: &str, sequence: u64, expiry: &str, archives: &[PathBuf]) ->
         "positive sequence and future RFC3339 expiry required"
     );
     ensure!(!archives.is_empty(), "release archive required");
-    let prefix = format!("licoup-{version}-");
+    let prefix = format!("lico-{version}-");
     let mut targets = BTreeSet::new();
     let mut artifacts = Vec::new();
     for path in archives {
@@ -160,7 +160,7 @@ mod tests {
         let paths: Vec<_> = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
             .iter()
             .map(|target| {
-                let p = root.path().join(format!("licoup-1.0.0-{target}.tar.gz"));
+                let p = root.path().join(format!("lico-1.0.0-{target}.tar.gz"));
                 fs::write(&p, b"synthetic archive bytes").unwrap();
                 p
             })
@@ -191,7 +191,7 @@ mod tests {
         let mut bad_target_doc = sign(unsigned(), &trust, &off, &on).unwrap();
         bad_target_doc["artifacts"][0]["targetId"] = "sparc64-unknown-linux-gnu".into();
         bad_target_doc["artifacts"][0]["fileName"] =
-            "licoup-1.0.0-sparc64-unknown-linux-gnu.tar.gz".into();
+            "lico-1.0.0-sparc64-unknown-linux-gnu.tar.gz".into();
         assert!(manifest::verify(&bad_target_doc, &trust).is_err());
         assert!(!manifest::is_supported_target("sparc64-unknown-linux-gnu").unwrap());
         assert_eq!(manifest::bundled_targets().unwrap().len(), 6);

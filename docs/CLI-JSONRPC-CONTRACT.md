@@ -580,12 +580,12 @@ manually. An omitted RPC id is a notification; an empty string is a request id
 and receives one reply.
 
 The default source is the latest `ValoriusAI/Lico-CLI` release's
-`licoup-update-manifest.json`. This is a required release asset, generated
+`lico-update-manifest.json`. This is a required release asset, generated
 from the final archives using the [release signer](../README.md#release-archives).
 The manifest contains `schemaVersion:
 "licoup-cli-update-1"`, a positive integer `sequence`, RFC3339 `expiresAt`,
 semver `version`, `artifacts`, and `signatures`. Each artifact has `targetId`
-(Rust triple), `fileName` (`licoup-<version>-<targetId>.tar.gz`), byte `size`,
+(Rust triple), `fileName` (`lico-<version>-<targetId>.tar.gz`), byte `size`,
 and hex `sha256`. Archives live in the `v<version>` release, or beside an
 explicit local manifest. The supported tar members are the regular `lico`
 (`lico.exe` on Windows) and optional packager `contract.json`.

@@ -78,7 +78,7 @@ impl Fixture {
     }
 
     fn manifest(&self, bytes: &[u8], sequence: u64) -> Value {
-        let name = format!("licoup-999.0.0-{}.tar.gz", self.target);
+        let name = format!("lico-999.0.0-{}.tar.gz", self.target);
         fs::write(self.root.path().join(&name), bytes).unwrap();
         json!({"schemaVersion":"licoup-cli-update-1","sequence":sequence,"expiresAt":"2099-01-01T00:00:00Z",
             "version":"999.0.0","artifacts":[{"targetId":self.target,"fileName":name,"size":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))}]})
@@ -202,7 +202,7 @@ fn local_signed_manifest_obeys_installed_track_matrix() {
         fs::write(&f.cli, format!("#!/bin/sh\necho lico {installed}\n")).unwrap();
         let mut doc = f.manifest(b"unused", 1);
         doc["version"] = candidate.into();
-        doc["artifacts"][0]["fileName"] = format!("licoup-{candidate}-{}.tar.gz", f.target).into();
+        doc["artifacts"][0]["fileName"] = format!("lico-{candidate}-{}.tar.gz", f.target).into();
         f.sign(&doc);
         let (ok, v) = f.update(true);
         assert_eq!(ok, allowed);

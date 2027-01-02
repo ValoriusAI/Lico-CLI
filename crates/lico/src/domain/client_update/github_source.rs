@@ -29,16 +29,16 @@ use super::{
     staging::{finalize_partial_artifact, prepare_staging_root, staged_artifact_paths},
 };
 
-pub(super) const UPDATE_MANIFEST_ASSET: &str = "LicoUp-update-manifest.json";
+pub(super) const UPDATE_MANIFEST_ASSET: &str = "Lico-update-manifest.json";
 /// Contract constant for the release tooling asset name; the client never
 /// fetches the keys document (keys are bundled at build time).
 #[allow(dead_code)]
-pub(super) const UPDATE_KEYS_ASSET: &str = "LicoUp-update-public-keys.json";
-const DEFAULT_REPO: &str = "LicoLand/Lico";
+pub(super) const UPDATE_KEYS_ASSET: &str = "Lico-update-public-keys.json";
+const DEFAULT_REPO: &str = "ValoriusAI/Lico";
 const MAX_RELEASE_METADATA_BYTES: u64 = 2 * 1024 * 1024;
 const RELEASE_CACHE_TTL_SECONDS: u64 = 6 * 60 * 60;
 const MAX_REDIRECTS: usize = 4;
-const UPDATE_UA: &str = "LicoUpClientUpdate/0.1 (LicoLand; self-update)";
+const UPDATE_UA: &str = "LicoClientUpdate/0.1 (ValoriusAI; self-update)";
 const MAX_ARTIFACT_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const REDIRECT_ALLOWED_HOSTS: &[&str] = &[GITHUB_HOST, GITHUB_API_HOST, GITHUB_CONTENT_HOST];
 

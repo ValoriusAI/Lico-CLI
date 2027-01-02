@@ -9,7 +9,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 pub const SCHEMA: &str = "licoup-cli-update-1";
 pub const TARGETS_SCHEMA: &str = "licoup-cli-release-targets-1";
 pub const MAX_ARCHIVE: u64 = 512 * 1024 * 1024;
-pub const FILE_NAME: &str = "licoup-update-manifest.json";
+pub const FILE_NAME: &str = "lico-update-manifest.json";
 
 const CLI_RELEASE_TARGETS_JSON: &str =
     include_str!("../../../../resources/cli-release-targets.json");
@@ -135,7 +135,7 @@ pub fn verify(document: &Value, trust: &Value) -> Result<(Manifest, Vec<String>)
         );
         ensure!(targets.insert(target), "ambiguous CLI release target");
         ensure!(
-            artifact.file_name == format!("licoup-{version}-{target}.tar.gz")
+            artifact.file_name == format!("lico-{version}-{target}.tar.gz")
                 && artifact.sha256.len() == 64
                 && artifact.sha256.bytes().all(|b| b.is_ascii_hexdigit())
                 && (1..=MAX_ARCHIVE).contains(&artifact.size),
