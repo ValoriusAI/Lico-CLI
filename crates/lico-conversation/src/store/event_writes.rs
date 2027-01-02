@@ -1,5 +1,280 @@
 use super::*;
 
+pub(super) struct ThreadEventMeta {
+    pub(super) thread_root_event_id: Option<String>,
+    pub(super) author_membership_id: Option<String>,
+    pub(super) kind: String,
+}
+
+pub(super) fn lookup_thread_event(
+    connection: &impl CountedSqlite,
+    conversation_id: &str,
+    event_id: &str,
+) -> StoreResult<ThreadEventMeta> {
+    validate_identifier(event_id, "event_id")?;
+    let row: Option<(String, Option<String>, Option<String>, String)> = connection
+        .query_row(
+            "SELECT conversation_id, thread_root_event_id, author_membership_id, kind
+             FROM events WHERE id=?1",
+            params![event_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((owner_conversation_id, thread_root_event_id, author_membership_id, kind)) = row
+    else {
+        return Err(anyhow!("thread_event_not_found"));
+    };
+    if owner_conversation_id != conversation_id {
+        return Err(anyhow!("thread_conversation_mismatch"));
+    }
+    Ok(ThreadEventMeta {
+        thread_root_event_id,
+        author_membership_id,
+        kind,
+    })
+}
+
+/// Resolve flat 2-level Thread coordinates inside an active transaction.
+/// Every reply inside a Thread shares the top-level Thread root regardless of
+/// whether the caller replied to the root or to another reply in that Thread.
+pub(super) fn resolve_thread_link_in_tx(
+    connection: &impl CountedSqlite,
+    conversation_id: &str,
+    thread: EventThreadLink<'_>,
+) -> StoreResult<(Option<String>, Option<String>)> {
+    let req_root = thread
+        .thread_root_event_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let req_reply_to = thread
+        .reply_to_event_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(root) = req_root {
+        validate_identifier(root, "thread_root_event_id")?;
+    }
+    if let Some(reply_to) = req_reply_to {
+        validate_identifier(reply_to, "reply_to_event_id")?;
+    }
+    match (req_root, req_reply_to) {
+        (None, None) => Ok((None, None)),
+        (None, Some(target_id)) => {
+            let target = lookup_thread_event(connection, conversation_id, target_id)?;
+            let effective_root = target
+                .thread_root_event_id
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| target_id.to_owned());
+            Ok((Some(effective_root), Some(target_id.to_owned())))
+        }
+        (Some(root_id), None) => {
+            let root_row = lookup_thread_event(connection, conversation_id, root_id)?;
+            let effective_root = root_row
+                .thread_root_event_id
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| root_id.to_owned());
+            Ok((Some(effective_root), None))
+        }
+        (Some(root_id), Some(target_id)) => {
+            let root_row = lookup_thread_event(connection, conversation_id, root_id)?;
+            let flattened_root = root_row
+                .thread_root_event_id
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| root_id.to_owned());
+            let target = lookup_thread_event(connection, conversation_id, target_id)?;
+            let target_root = target
+                .thread_root_event_id
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| target_id.to_owned());
+            if flattened_root != target_root {
+                return Err(anyhow!("thread_root_mismatch"));
+            }
+            Ok((Some(flattened_root), Some(target_id.to_owned())))
+        }
+    }
+}
+
+/// Group conversation speaking rule:
+/// - Humans and the room's designated Assistant may post top-level bubbles or
+///   Thread replies.
+/// - Non-Assistant Agent members (Subagents / Specialists) posting an ordinary
+///   Message in a group MUST supply a Thread root authored by the room's
+///   designated Assistant.
+pub(super) fn enforce_group_speaking_permission_in_tx(
+    connection: &impl CountedSqlite,
+    conversation_id: &str,
+    author_membership_id: Option<&str>,
+    effective_root: Option<&str>,
+) -> StoreResult<()> {
+    let Some(author_id) = author_membership_id else {
+        return Ok(());
+    };
+    let (is_group, assistant_membership_id): (bool, Option<String>) = connection.query_row(
+        "SELECT is_group<>0, assistant_membership_id FROM conversations WHERE id=?1",
+        params![conversation_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if !is_group {
+        return Ok(());
+    }
+    let author_info: Option<(String, String)> = connection
+        .query_row(
+            "SELECT p.kind, m.status
+             FROM memberships m
+             JOIN principals p ON p.id=m.principal_id
+             WHERE m.id=?1 AND m.conversation_id=?2",
+            params![author_id, conversation_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((principal_kind, status)) = author_info else {
+        return Err(anyhow!("event_author_not_found"));
+    };
+    if status != "active" {
+        return Err(anyhow!("event_author_not_active"));
+    }
+    if principal_kind != "agent" {
+        return Ok(());
+    }
+    if assistant_membership_id.as_deref() == Some(author_id) {
+        return Ok(());
+    }
+    let Some(root_id) = effective_root else {
+        return Err(anyhow!("subagent_thread_root_required"));
+    };
+    let Some(assistant_id) = assistant_membership_id.as_deref().filter(|s| !s.is_empty()) else {
+        return Err(anyhow!("subagent_requires_assistant_thread_root"));
+    };
+    let root_row = lookup_thread_event(connection, conversation_id, root_id)?;
+    if root_row.kind != "message" || root_row.author_membership_id.as_deref() != Some(assistant_id)
+    {
+        return Err(anyhow!("subagent_requires_assistant_thread_root"));
+    }
+    Ok(())
+}
+
+fn extract_clean_notice_summary(parts: &[String]) -> String {
+    const MAX_NOTICE_SUMMARY_CHARS: usize = 120;
+
+    fn strip_markdown_links(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        let bytes = input.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'['
+                && let Some(close_bracket_rel) = input[i + 1..].find(']')
+            {
+                let close_bracket = i + 1 + close_bracket_rel;
+                if bytes.get(close_bracket + 1) == Some(&b'(')
+                    && let Some(close_paren_rel) = input[close_bracket + 2..].find(')')
+                {
+                    let label = &input[i + 1..close_bracket];
+                    out.push_str(label);
+                    i = close_bracket + 2 + close_paren_rel + 1;
+                    continue;
+                }
+            }
+            let ch = input[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+
+    fn strip_leading_markdown(mut line: &str) -> &str {
+        loop {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix('#') {
+                line = rest.trim_start_matches('#').trim_start();
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix('>') {
+                line = rest.trim_start();
+                continue;
+            }
+            if let Some(rest) = trimmed
+                .strip_prefix("- [ ] ")
+                .or_else(|| trimmed.strip_prefix("- [x] "))
+                .or_else(|| trimmed.strip_prefix("- [X] "))
+                .or_else(|| trimmed.strip_prefix("- "))
+                .or_else(|| trimmed.strip_prefix("* "))
+                .or_else(|| trimmed.strip_prefix("+ "))
+            {
+                line = rest.trim_start();
+                continue;
+            }
+            let digit_len = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+            if digit_len > 0
+                && digit_len <= 4
+                && let Some(after_digits) = trimmed.get(digit_len..)
+                && let Some(rest) = after_digits
+                    .strip_prefix(". ")
+                    .or_else(|| after_digits.strip_prefix(") "))
+            {
+                line = rest.trim_start();
+                continue;
+            }
+            return trimmed;
+        }
+    }
+
+    for raw in parts {
+        let mut in_code_fence = false;
+        let trimmed_whole = raw.trim();
+        if (trimmed_whole.starts_with('{') || trimmed_whole.starts_with('['))
+            && serde_json::from_str::<serde_json::Value>(trimmed_whole).is_ok()
+        {
+            continue;
+        }
+        for raw_line in raw.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                in_code_fence = !in_code_fence;
+                continue;
+            }
+            if in_code_fence || trimmed.is_empty() {
+                continue;
+            }
+            if trimmed
+                .chars()
+                .all(|c| matches!(c, '-' | '*' | '_' | '=' | ' '))
+            {
+                continue;
+            }
+            if trimmed.starts_with('<')
+                || trimmed.starts_with('{')
+                || trimmed.starts_with('}')
+                || trimmed.starts_with('[')
+                || trimmed.starts_with(']')
+            {
+                continue;
+            }
+            let stripped = strip_leading_markdown(trimmed);
+            let unlinked = strip_markdown_links(stripped);
+            let cleaned: String = unlinked
+                .replace("**", "")
+                .replace("__", "")
+                .replace("~~", "")
+                .replace('`', "")
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+            if collapsed.is_empty() {
+                continue;
+            }
+            if collapsed.chars().count() <= MAX_NOTICE_SUMMARY_CHARS {
+                return collapsed;
+            }
+            let truncated: String = collapsed
+                .chars()
+                .take(MAX_NOTICE_SUMMARY_CHARS - 1)
+                .collect();
+            return format!("{truncated}…");
+        }
+    }
+    String::new()
+}
+
 impl ConversationStore {
     pub fn add_member(
         &self,
@@ -357,9 +632,11 @@ impl ConversationStore {
                 specialists: &[],
             },
             attachments,
+            EventThreadLink::default(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn post_room_message(
         &self,
         conversation_id: &str,
@@ -368,6 +645,7 @@ impl ConversationStore {
         correlation_id: Option<&str>,
         targets: MessageTargets<'_>,
         attachments: &[ImageAttachment],
+        thread: EventThreadLink<'_>,
     ) -> StoreResult<(ConversationEvent, Vec<DirectTurn>)> {
         let _arrival = self.admit_arrival()?;
         validate_identifier(conversation_id, "conversation_id")?;
@@ -396,6 +674,15 @@ impl ConversationStore {
         self.with_connection(|connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            ensure_conversation(&transaction, conversation_id)?;
+            let (effective_root, effective_reply_to) =
+                resolve_thread_link_in_tx(&transaction, conversation_id, thread)?;
+            enforce_group_speaking_permission_in_tx(
+                &transaction,
+                conversation_id,
+                author_membership_id,
+                effective_root.as_deref(),
+            )?;
             if !targets.specialists.is_empty() {
                 let mut mentions = Vec::new();
                 let mut seen = BTreeSet::new();
@@ -421,7 +708,7 @@ impl ConversationStore {
                     content:serde_json::json!({"kind":"dynamic-room.user-mentions","mentions":mentions}).to_string()
                 });
             }
-            let event = insert_event(
+            let event = insert_event_with_thread(
                 &transaction,
                 &event_id,
                 conversation_id,
@@ -430,6 +717,10 @@ impl ConversationStore {
                 &parts,
                 None,
                 correlation_id,
+                EventThreadLink {
+                    thread_root_event_id: effective_root.as_deref(),
+                    reply_to_event_id: effective_reply_to.as_deref(),
+                },
                 true,
                 true,
                 now,
@@ -442,6 +733,163 @@ impl ConversationStore {
             )?;
             transaction.commit()?;
             Ok((event, turns))
+        })
+    }
+
+    /// Append a finalized room message (used by `room_say`) with flat 2-level
+    /// Thread resolution and group speaking-permission enforcement.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_room_message_in_thread(
+        &self,
+        conversation_id: &str,
+        author_membership_id: Option<&str>,
+        parts: &[NewEventPart],
+        causation_id: Option<&str>,
+        correlation_id: Option<&str>,
+        thread: EventThreadLink<'_>,
+    ) -> StoreResult<ConversationEvent> {
+        validate_identifier(conversation_id, "conversation_id")?;
+        if let Some(author) = author_membership_id {
+            validate_identifier(author, "membership_id")?;
+        }
+        if parts.len() > 4096 {
+            return Err(anyhow!("event_parts_limit_exceeded"));
+        }
+        let event_id = new_id("event");
+        let now = now_ms();
+        self.with_connection(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            ensure_conversation(&transaction, conversation_id)?;
+            let (effective_root, effective_reply_to) =
+                resolve_thread_link_in_tx(&transaction, conversation_id, thread)?;
+            enforce_group_speaking_permission_in_tx(
+                &transaction,
+                conversation_id,
+                author_membership_id,
+                effective_root.as_deref(),
+            )?;
+            let event = insert_event_with_thread(
+                &transaction,
+                &event_id,
+                conversation_id,
+                author_membership_id,
+                EventKind::Message,
+                parts,
+                causation_id,
+                correlation_id,
+                EventThreadLink {
+                    thread_root_event_id: effective_root.as_deref(),
+                    reply_to_event_id: effective_reply_to.as_deref(),
+                },
+                true,
+                true,
+                now,
+            )?;
+            transaction.commit()?;
+            Ok(event)
+        })
+    }
+
+    /// Post a lightweight top-level main-chat Thread jump reminder pointing to
+    /// a specific event inside a Thread. Allowed for Humans, the designated
+    /// Assistant, and Subagents alike; enqueues zero direct turns.
+    pub fn post_thread_notice(
+        &self,
+        conversation_id: &str,
+        author_membership_id: Option<&str>,
+        target_event_id: &str,
+        thread_root_event_id: Option<&str>,
+        summary: Option<&str>,
+    ) -> StoreResult<ConversationEvent> {
+        validate_identifier(conversation_id, "conversation_id")?;
+        validate_identifier(target_event_id, "target_event_id")?;
+        if let Some(author) = author_membership_id {
+            validate_identifier(author, "membership_id")?;
+        }
+        let req_root = thread_root_event_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(root) = req_root {
+            validate_identifier(root, "thread_root_event_id")?;
+        }
+        if let Some(text) = summary {
+            validate_text(text, "thread_notice_summary")?;
+        }
+        let event_id = new_id("event");
+        let now = now_ms();
+        self.with_connection(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            ensure_conversation(&transaction, conversation_id)?;
+            let target = lookup_thread_event(&transaction, conversation_id, target_event_id)?;
+            let resolved_root = target
+                .thread_root_event_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(target_event_id)
+                .to_owned();
+            if let Some(root_id) = req_root {
+                let root_row = lookup_thread_event(&transaction, conversation_id, root_id)?;
+                let flattened_req = root_row
+                    .thread_root_event_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(root_id);
+                if flattened_req != resolved_root {
+                    return Err(anyhow!("thread_root_mismatch"));
+                }
+            }
+            let effective_summary = match summary.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(explicit) => explicit.to_owned(),
+                None => {
+                    let mut stmt = transaction.prepare(
+                        "SELECT content FROM event_parts
+                         WHERE event_id=?1 AND kind='text' AND runtime_cursor IS NULL
+                         ORDER BY ordinal ASC",
+                    )?;
+                    let text_parts = stmt
+                        .query_map(params![target_event_id], |row| row.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    extract_clean_notice_summary(&text_parts)
+                }
+            };
+            let metadata = serde_json::json!({
+                "kind": "dynamic-room.thread-notice",
+                "threadRootEventId": resolved_root,
+                "targetEventId": target_event_id,
+                "summary": effective_summary,
+            });
+            let mut parts = vec![NewEventPart {
+                id: String::new(),
+                kind: EventPartKind::Metadata,
+                content: metadata.to_string(),
+            }];
+            if !effective_summary.is_empty() {
+                parts.push(NewEventPart {
+                    id: String::new(),
+                    kind: EventPartKind::Text,
+                    content: effective_summary,
+                });
+            }
+            let event = insert_event_with_thread(
+                &transaction,
+                &event_id,
+                conversation_id,
+                author_membership_id,
+                EventKind::Message,
+                &parts,
+                None,
+                None,
+                EventThreadLink::default(),
+                true,
+                true,
+                now,
+            )?;
+            transaction.commit()?;
+            Ok(event)
         })
     }
 

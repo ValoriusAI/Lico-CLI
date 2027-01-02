@@ -71,6 +71,7 @@ fn offline_review_resumes_one_turn_on_the_imported_native_thread() -> Result<()>
             group_id: None,
             depends_on: &[],
             source_ids: &[],
+            thread_root_event_id: None,
             handoff: None,
             budget: 1,
             session_policy: PrismSessionPolicy::Isolated,

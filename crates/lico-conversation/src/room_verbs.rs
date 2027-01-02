@@ -6,11 +6,11 @@
 //! `Telostate` authority (`<portable_root>/stores/telostate/`).
 
 use crate::store::{
-    ConciseTimelineEntry, ConversationStore, DecisionOption, DecisionRequest, HandoffCard,
-    NewEventPart, RoomBlackboard, ScopeCollision, SectionPatch, StoreResult, WriteScopeClaim,
-    strip_blob_handle,
+    ConciseTimelineEntry, ConversationStore, DecisionOption, DecisionRequest, EventThreadLink,
+    HandoffCard, NewEventPart, RoomBlackboard, ScopeCollision, SectionPatch, StoreResult,
+    WriteScopeClaim, strip_blob_handle,
 };
-use crate::{DEFAULT_LOCAL_AGENT_GROUP_ID, EventKind, EventPartKind};
+use crate::{DEFAULT_LOCAL_AGENT_GROUP_ID, EventPartKind};
 use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -234,6 +234,23 @@ pub struct SayParams {
     pub resolve_choice: Option<String>,
     #[serde(default)]
     pub resolve_note: Option<String>,
+    /// Optional Thread root event ID (flat 2-level group Thread).
+    #[serde(default)]
+    pub thread_root_event_id: Option<String>,
+    /// Optional direct quote-reply target event ID.
+    #[serde(default)]
+    pub reply_to_event_id: Option<String>,
+    /// When true on a Thread reply, also posts a lightweight main-chat jump
+    /// reminder pointing to the newly created Thread reply.
+    #[serde(default)]
+    pub notify_main_chat: bool,
+    /// Optional target event ID inside a Thread for posting a standalone
+    /// main-chat jump reminder (`dynamic-room.thread-notice`).
+    #[serde(default)]
+    pub thread_notice_target_event_id: Option<String>,
+    /// Optional explicit summary override for a main-chat Thread jump reminder.
+    #[serde(default)]
+    pub thread_notice_summary: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -242,6 +259,12 @@ pub struct SayResult {
     pub ok: bool,
     pub room_id: String,
     pub event_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_root_event_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to_event_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_notice_event_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -325,6 +348,9 @@ pub fn room_say(store: &ConversationStore, params: &SayParams) -> StoreResult<Sa
             ok: true,
             room_id,
             event_id: event.id,
+            thread_root_event_id: event.thread_root_event_id,
+            reply_to_event_id: event.reply_to_event_id,
+            thread_notice_event_id: None,
             run_id: None,
             seat_id: None,
             session_id: None,
@@ -346,6 +372,9 @@ pub fn room_say(store: &ConversationStore, params: &SayParams) -> StoreResult<Sa
             ok: true,
             room_id,
             event_id: event.id,
+            thread_root_event_id: event.thread_root_event_id,
+            reply_to_event_id: event.reply_to_event_id,
+            thread_notice_event_id: None,
             run_id: None,
             seat_id: None,
             session_id: None,
@@ -355,6 +384,76 @@ pub fn room_say(store: &ConversationStore, params: &SayParams) -> StoreResult<Sa
             task_id: Some(task.task_id),
             task_phase: Some(task.phase),
             remaining_suspended_decisions: Some(remaining),
+        });
+    }
+
+    let notice_target = params
+        .thread_notice_target_event_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let notice_summary = params
+        .thread_notice_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let thread_root = params
+        .thread_root_event_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let reply_to = params
+        .reply_to_event_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Standalone main-chat Thread jump reminder (`dynamic-room.thread-notice`)
+    if let Some(target_id) = notice_target
+        && params.handoff.is_none()
+        && params.scope.is_empty()
+        && params.artifact_text.as_deref().unwrap_or("").is_empty()
+    {
+        let summary = notice_summary.or_else(|| {
+            params
+                .message
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+        let notice = store.post_thread_notice(
+            &room_id,
+            params.author_membership_id.as_deref(),
+            target_id,
+            thread_root,
+            summary,
+        )?;
+        let resolved_root = notice
+            .parts
+            .iter()
+            .find(|p| p.kind == EventPartKind::Metadata)
+            .and_then(|p| serde_json::from_str::<Value>(&p.content).ok())
+            .and_then(|v| {
+                v.get("threadRootEventId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+        return Ok(SayResult {
+            ok: true,
+            room_id,
+            event_id: notice.id.clone(),
+            thread_root_event_id: resolved_root,
+            reply_to_event_id: None,
+            thread_notice_event_id: Some(notice.id),
+            run_id: None,
+            seat_id: None,
+            session_id: None,
+            sequence: notice.sequence,
+            blob_handles: Vec::new(),
+            collisions: Vec::new(),
+            task_id: None,
+            task_phase: None,
+            remaining_suspended_decisions: None,
         });
     }
 
@@ -468,14 +567,16 @@ pub fn room_say(store: &ConversationStore, params: &SayParams) -> StoreResult<Sa
         },
     );
 
-    let event = store.append_event(
+    let event = store.append_room_message_in_thread(
         &room_id,
         params.author_membership_id.as_deref(),
-        EventKind::Message,
         &parts,
         handoff.and_then(|h| h.parent_id.as_deref()),
         task_id.as_deref(),
-        true,
+        EventThreadLink {
+            thread_root_event_id: thread_root,
+            reply_to_event_id: reply_to,
+        },
     );
     if event.is_err()
         && let Some(task) = &task_id
@@ -485,10 +586,35 @@ pub fn room_say(store: &ConversationStore, params: &SayParams) -> StoreResult<Sa
     }
     let event = event?;
 
+    let thread_notice_event_id = if let Some(target_id) = notice_target {
+        let notice = store.post_thread_notice(
+            &room_id,
+            params.author_membership_id.as_deref(),
+            target_id,
+            thread_root.or(event.thread_root_event_id.as_deref()),
+            notice_summary,
+        )?;
+        Some(notice.id)
+    } else if params.notify_main_chat && event.thread_root_event_id.is_some() {
+        let notice = store.post_thread_notice(
+            &room_id,
+            params.author_membership_id.as_deref(),
+            &event.id,
+            event.thread_root_event_id.as_deref(),
+            notice_summary,
+        )?;
+        Some(notice.id)
+    } else {
+        None
+    };
+
     Ok(SayResult {
         ok: true,
         room_id,
         event_id: event.id,
+        thread_root_event_id: event.thread_root_event_id,
+        reply_to_event_id: event.reply_to_event_id,
+        thread_notice_event_id,
         run_id: None,
         seat_id: None,
         session_id: None,

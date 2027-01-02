@@ -149,26 +149,6 @@ fn enrich_run_entry(
     (is_active, stalled, has_pending_approval)
 }
 
-fn humanize_seat_tool_step(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "tool" {
-        return "正在调用工具...".to_owned();
-    }
-    if !trimmed.is_ascii() {
-        return trimmed.chars().take(120).collect();
-    }
-    match trimmed {
-        "exec_command" | "run_command" | "bash" | "shell" => "执行终端命令".to_owned(),
-        "read_file" | "view_file" => "读取文件".to_owned(),
-        "edit_file" | "write_file" | "apply_patch" => "修改文件".to_owned(),
-        "search_web" | "web_search" => "检索网络资料".to_owned(),
-        "lico_prism_summon" | "lico_prism_dispatch" => "派发 Prism 并行专员".to_owned(),
-        "lico_prism_wait" => "等待 Prism 专员汇总进展".to_owned(),
-        "lico_prism_status" | "lico_prism_run_status" => "检查 Prism 任务状态".to_owned(),
-        other => format!("调用工具 · {}", other.chars().take(72).collect::<String>()),
-    }
-}
-
 fn clean_inline_preview(raw: &str, max_chars: usize) -> Option<String> {
     let first_line = raw
         .lines()
@@ -195,9 +175,12 @@ fn clean_inline_preview(raw: &str, max_chars: usize) -> Option<String> {
 fn summarize_unfinalized_event_activity(
     ev: &lico_conversation::ConversationEvent,
 ) -> (&'static str, String, Vec<String>) {
-    const MAX_LOG: usize = 8;
+    const MAX_LOG: usize = 12;
     fn push_step(log: &mut Vec<String>, step: &str) {
-        if step.is_empty() || log.last().map(String::as_str) == Some(step) {
+        if step.is_empty()
+            || super::events::is_generic_placeholder_summary(step)
+            || log.iter().rev().take(4).any(|existing| existing == step)
+        {
             return;
         }
         if log.len() >= MAX_LOG {
@@ -213,20 +196,29 @@ fn summarize_unfinalized_event_activity(
     for part in &ev.parts {
         match part.kind {
             EventPartKind::Metadata => {
-                if let Ok(meta) = serde_json::from_str::<Value>(&part.content)
-                    && let Some(stage) = meta.get("lifecycle").and_then(Value::as_str)
-                {
-                    let mapped = match stage {
-                        "responding" => Some("正在生成回复..."),
-                        "processing" => Some("正在思考与处理..."),
-                        "accepted" | "submitted" => Some("已接收消息，正在启动..."),
-                        _ => None,
-                    };
-                    if let Some(label) = mapped {
-                        last_kind = "lifecycle";
-                        last_summary = label.to_owned();
-                        if log.is_empty() || (stage != "accepted" && stage != "submitted") {
-                            push_step(&mut log, label);
+                if let Ok(meta) = serde_json::from_str::<Value>(&part.content) {
+                    if let Some(step) = super::events::extract_programmatic_step(
+                        meta.get("event")
+                            .or_else(|| meta.get("kind"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("metadata"),
+                        &meta,
+                    ) {
+                        last_kind = "tool";
+                        last_summary.clone_from(&step);
+                        push_step(&mut log, &step);
+                        continue;
+                    }
+                    if let Some(stage) = meta.get("lifecycle").and_then(Value::as_str) {
+                        let mapped = match stage {
+                            "responding" => Some("正在生成回复..."),
+                            "processing" => Some("正在思考与处理..."),
+                            "accepted" | "submitted" => Some("已接收消息，正在启动..."),
+                            _ => None,
+                        };
+                        if let Some(label) = mapped {
+                            last_kind = "lifecycle";
+                            last_summary = label.to_owned();
                         }
                     }
                 }
@@ -245,7 +237,7 @@ fn summarize_unfinalized_event_activity(
                 push_step(&mut log, &step);
             }
             EventPartKind::ToolCall => {
-                let step = humanize_seat_tool_step(&part.content);
+                let step = super::events::format_tool_call_part(&part.content);
                 last_kind = "tool";
                 last_summary.clone_from(&step);
                 push_step(&mut log, &step);
@@ -395,6 +387,11 @@ fn collect_live_seat_runs(
                 obj.insert("stalled".to_owned(), json!(false));
                 obj.insert("pendingApprovals".to_owned(), json!([]));
                 obj.insert("approvalDecisions".to_owned(), json!([]));
+                if let Some(ref root) = ev.thread_root_event_id
+                    && !root.trim().is_empty()
+                {
+                    obj.insert("threadRootEventId".to_owned(), json!(root));
+                }
                 seat_runs.push(activity);
                 covered_seats.insert(author_id.to_owned());
                 covered_agents.insert(agent_id.clone());
@@ -407,7 +404,7 @@ fn collect_live_seat_runs(
                 .filter(|&ts| ts > 0)
                 .unwrap_or(ev.created_at_unix_ms);
             let (last_kind, summary, commentary_log) = summarize_unfinalized_event_activity(&ev);
-            seat_runs.push(json!({
+            let mut seat_entry = json!({
                 "runId": format!("seat-turn:{handle}"),
                 "seatId": author_id,
                 "agentId": agent_id,
@@ -429,7 +426,13 @@ fn collect_live_seat_runs(
                 "pendingApprovals": [],
                 "approvalDecisions": [],
                 "cancelRequested": false,
-            }));
+            });
+            if let Some(ref root) = ev.thread_root_event_id
+                && !root.trim().is_empty()
+            {
+                seat_entry["threadRootEventId"] = json!(root);
+            }
+            seat_runs.push(seat_entry);
             covered_seats.insert(author_id.to_owned());
             covered_agents.insert(agent_id.clone());
         }
@@ -649,14 +652,21 @@ pub(super) fn wait_runs(
                             .find(|p| p.kind == EventPartKind::Text)
                             .map(|p| p.content.clone())
                             .unwrap_or_default();
-                        json!({
+                        let mut item = json!({
                             "eventId": ev.id,
                             "sequence": ev.sequence,
                             "kind": ev.kind,
                             "cause": ev.causation_id,
                             "createdAtUnixMs": ev.created_at_unix_ms,
                             "summary": summary.chars().take(160).collect::<String>(),
-                        })
+                        });
+                        if let Some(root) = ev.thread_root_event_id {
+                            item["threadRootEventId"] = json!(root);
+                        }
+                        if let Some(reply_to) = ev.reply_to_event_id {
+                            item["replyToEventId"] = json!(reply_to);
+                        }
+                        item
                     })
                     .collect()
             } else {
@@ -1114,6 +1124,9 @@ fn root_call_budget(store: &ConversationStore) -> Result<u32> {
 }
 
 fn attach_handoff(mut result: Value, start: &PrismStart) -> Value {
+    if let Some(root) = &start.thread_root_event_id {
+        result["threadRootEventId"] = json!(root);
+    }
     if let Some(handoff) = &start.handoff {
         if let Some(terminal) = result.get("eventId") {
             result["resultEventId"] = terminal.clone();
@@ -1362,6 +1375,7 @@ pub(super) fn summon(
                     PrismActor::Owner => None,
                     PrismActor::Member { membership, .. } => Some(membership.clone()),
                 },
+                thread_root_event_id: optional_str(object, "threadRootEventId").map(str::to_owned),
                 ..Default::default()
             },
         )?;
@@ -1437,6 +1451,7 @@ pub(super) fn summon(
             group_id: optional_str(object, "groupId"),
             depends_on: &depends_on,
             source_ids: &source_event_ids,
+            thread_root_event_id: optional_str(object, "threadRootEventId"),
             handoff: handoff.as_ref(),
             budget,
             session_policy: if dry_run || read_only || isolated {
@@ -1737,9 +1752,12 @@ pub(in crate::domain::client_conversation) fn resolve_review(
     };
     let accepted = accepted && isolation["published"] != false;
     let state = if accepted { "completed" } else { "escalated" };
-    let meta = json!({"kind":"dynamic-room.specialist-turn","summonId":id,"runId":id,"membershipId":run.receipt.seat_id,
+    let mut meta = json!({"kind":"dynamic-room.specialist-turn","summonId":id,"runId":id,"membershipId":run.receipt.seat_id,
         "agentId":run.agent_id,"routeReceipt":run.status["routeReceipt"],"posture":run.status["posture"],
         "decisionTaskId":task,"opId":isolation["opId"],"isolation":isolation,"ok":accepted});
+    if let Some(root) = run.status.get("threadRootEventId").filter(|v| !v.is_null()) {
+        meta["threadRootEventId"] = root.clone();
+    }
     let mut parts = vec![part(EventPartKind::Metadata, meta.to_string())];
     if run.status["posture"] != "backstage" {
         parts.push(part(
@@ -2326,6 +2344,9 @@ fn drive(
         "escalation": escalation,
         "changedFiles":usage.modified_files,
     });
+    if let Some(ref root) = start.thread_root_event_id {
+        turn_meta["threadRootEventId"] = json!(root);
+    }
     if let Some(receipt) = &isolation {
         turn_meta["isolation"] = receipt.clone();
         if let Some(id) = receipt.get("opId") {
@@ -4203,5 +4224,257 @@ mod tests {
         assert!(status["totalProgressEvents"].as_u64().unwrap() >= 350);
         assert_eq!(status["truncatedProgressEvents"], true);
         assert!(status["nativeTree"].is_object());
+    }
+
+    #[test]
+    fn prism_summon_resolves_and_propagates_thread_root_across_runs_and_workcards() {
+        let (service, room, assistant_id) = fixture();
+        let store = service.store().clone();
+        let hub = Arc::new(super::super::events::PrismEventHub::new());
+        let rt: Arc<dyn PrismRuntime> = Arc::new(HubOnlyRuntime(Arc::clone(&hub)));
+
+        let owner_id = store
+            .get(&room)
+            .unwrap()
+            .memberships
+            .into_iter()
+            .find(|m| m.principal.kind == PrincipalKind::Human)
+            .unwrap()
+            .id;
+        let (_human_bubble, _) = store
+            .post_room_message(
+                &room,
+                Some(&owner_id),
+                "Human top-level request",
+                None,
+                lico_conversation::store::MessageTargets {
+                    membership_ids: &[],
+                    specialists: &[],
+                },
+                &[],
+                lico_conversation::EventThreadLink::default(),
+            )
+            .unwrap();
+        let (assistant_bubble, _) = store
+            .post_room_message(
+                &room,
+                Some(&assistant_id),
+                "I will dispatch Codex in this thread.",
+                None,
+                lico_conversation::store::MessageTargets {
+                    membership_ids: &[],
+                    specialists: &[],
+                },
+                &[],
+                lico_conversation::EventThreadLink::default(),
+            )
+            .unwrap();
+        let (reply_in_thread, _) = store
+            .post_room_message(
+                &room,
+                Some(&owner_id),
+                "Add extra verification too.",
+                None,
+                lico_conversation::store::MessageTargets {
+                    membership_ids: &[],
+                    specialists: &[],
+                },
+                &[],
+                lico_conversation::EventThreadLink {
+                    thread_root_event_id: None,
+                    reply_to_event_id: Some(&assistant_bubble.id),
+                },
+            )
+            .unwrap();
+
+        // 1. Auto-inference from Assistant-authored sourceEventId.
+        let inferred_args = json!({
+            "conversationId": room,
+            "agentId": "codex",
+            "posture": "workcard",
+            "prompt": "Inspect schema",
+            "sourceEventIds": [assistant_bubble.id],
+            "dryRun": true
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let inferred = summon(
+            &store,
+            &inferred_args,
+            &PrismActor::Owner,
+            Some(&rt),
+            None,
+            |_| unreachable!("dry run"),
+        )
+        .unwrap();
+        let inferred_run_id = inferred["runId"].as_str().unwrap().to_owned();
+        assert_eq!(inferred["threadRootEventId"], assistant_bubble.id);
+
+        // Both notice (`dynamic-room.summon`) and result (`dynamic-room.specialist-turn`)
+        // events carry `thread_root_event_id == assistant_bubble.id`, `correlation_id == run_id`,
+        // and `"threadRootEventId"` inside metadata.
+        let page = store.page_events(&room, None, 50).unwrap();
+        let run_events: Vec<_> = page
+            .events
+            .iter()
+            .filter(|ev| ev.correlation_id.as_deref() == Some(inferred_run_id.as_str()))
+            .collect();
+        assert_eq!(run_events.len(), 2);
+        for ev in &run_events {
+            assert_eq!(
+                ev.thread_root_event_id.as_deref(),
+                Some(assistant_bubble.id.as_str())
+            );
+            let meta: Value = serde_json::from_str(&ev.parts[0].content).unwrap();
+            assert_eq!(meta["threadRootEventId"], assistant_bubble.id);
+            assert_eq!(meta["runId"], inferred_run_id);
+        }
+
+        // `runs.list` and `room.wait` expose `threadRootEventId` on the run object.
+        let listed = list_runs(
+            &store,
+            json!({"conversationId": room}).as_object().unwrap(),
+            &PrismActor::Owner,
+            Some(&rt),
+        )
+        .unwrap();
+        let listed_run = listed["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["runId"] == inferred_run_id)
+            .unwrap();
+        assert_eq!(listed_run["threadRootEventId"], assistant_bubble.id);
+
+        let waited = wait_runs(
+            &store,
+            json!({"conversationId": room, "runIds": [inferred_run_id], "timeoutMs": 50})
+                .as_object()
+                .unwrap(),
+            &PrismActor::Owner,
+            Some(&rt),
+        )
+        .unwrap();
+        assert_eq!(waited["runs"][0]["threadRootEventId"], assistant_bubble.id);
+
+        // 2. Explicit `threadRootEventId` pointing to a reply inside the Thread flattens to the root.
+        let explicit_args = json!({
+            "conversationId": room,
+            "agentId": "pi",
+            "posture": "workcard",
+            "prompt": "Verify follow-up",
+            "threadRootEventId": reply_in_thread.id,
+            "dryRun": true
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let explicit = summon(
+            &store,
+            &explicit_args,
+            &PrismActor::Owner,
+            Some(&rt),
+            None,
+            |_| unreachable!("dry run"),
+        )
+        .unwrap();
+        assert_eq!(explicit["threadRootEventId"], assistant_bubble.id);
+
+        // 3. Zero-burden auto-inference when BOTH threadRootEventId and sourceEventIds
+        //    are omitted while Assistant's top-level bubble is in the active turn chain.
+        let zero_burden_args = json!({
+            "conversationId": room,
+            "agentId": "claude-code",
+            "posture": "workcard",
+            "prompt": "Audit tests without hand-passing threadRootEventId",
+            "dryRun": true
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let zero_burden = summon(
+            &store,
+            &zero_burden_args,
+            &PrismActor::Owner,
+            Some(&rt),
+            None,
+            |_| unreachable!("dry run"),
+        )
+        .unwrap();
+        assert_eq!(zero_burden["threadRootEventId"], assistant_bubble.id);
+
+        // 4. A fresh top-level Human message AFTER the finalized Assistant bubble starts a
+        //    new turn chain: summoning on that new Human message does NOT misattribute to the
+        //    older finalized Assistant bubble.
+        let (fresh_human_bubble, _) = store
+            .post_room_message(
+                &room,
+                Some(&owner_id),
+                "Brand new top-level topic",
+                None,
+                lico_conversation::store::MessageTargets {
+                    membership_ids: &[],
+                    specialists: &[],
+                },
+                &[],
+                lico_conversation::EventThreadLink::default(),
+            )
+            .unwrap();
+        let human_src_args = json!({
+            "conversationId": room,
+            "agentId": "opencode",
+            "posture": "workcard",
+            "prompt": "Top-level task",
+            "sourceEventIds": [fresh_human_bubble.id],
+            "dryRun": true
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let human_src = summon(
+            &store,
+            &human_src_args,
+            &PrismActor::Owner,
+            Some(&rt),
+            None,
+            |_| unreachable!("dry run"),
+        )
+        .unwrap();
+        assert!(human_src.get("threadRootEventId").is_none());
+
+        // 5. An in-flight (unfinalized) Assistant bubble answering the fresh Human message IS
+        //    immediately picked up as the active turn chain's Thread root.
+        let inflight_assistant = store
+            .append_event(
+                &room,
+                Some(&assistant_id),
+                EventKind::Message,
+                &[],
+                Some(&fresh_human_bubble.id),
+                None,
+                false,
+            )
+            .unwrap();
+        let inflight_args = json!({
+            "conversationId": room,
+            "agentId": "codex",
+            "posture": "workcard",
+            "prompt": "Run while Assistant bubble is still streaming",
+            "dryRun": true
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let inflight_res = summon(
+            &store,
+            &inflight_args,
+            &PrismActor::Owner,
+            Some(&rt),
+            None,
+            |_| unreachable!("dry run"),
+        )
+        .unwrap();
+        assert_eq!(inflight_res["threadRootEventId"], inflight_assistant.id);
     }
 }

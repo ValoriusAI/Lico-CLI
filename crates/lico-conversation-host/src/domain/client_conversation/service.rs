@@ -437,6 +437,15 @@ impl ConversationService {
         if let (Some(rt), Some(mut request)) = (runtime, summon) {
             request["conversationId"] = json!(result.room_id);
             request["sourceEventIds"] = json!([result.event_id]);
+            if let Some(root) = result
+                .thread_root_event_id
+                .as_deref()
+                .or(params.thread_root_event_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                request["threadRootEventId"] = json!(root);
+            }
             let scope = params.handoff.as_ref().map_or(&params.scope, |h| &h.scope);
             if !scope.is_empty() {
                 request["scope"] = json!(scope);
@@ -932,7 +941,9 @@ impl ConversationService {
             }
             "conversation.message.post" => {
                 let conversation_id = required_string(object, "conversationId")?;
-                let author = object.get("authorMembershipId").and_then(Value::as_str);
+                let author = optional_trimmed_string(object, "authorMembershipId")?;
+                let thread_root_event_id = optional_trimmed_string(object, "threadRootEventId")?;
+                let reply_to_event_id = optional_trimmed_string(object, "replyToEventId")?;
                 let attachments = admit_post_attachments(object.get("attachments"))?;
                 // The text stays required unless admitted attachments carry the
                 // post: an image-only group message posts empty content.
@@ -971,9 +982,50 @@ impl ConversationService {
                         membership_ids: &mentioned_membership_ids,
                         specialists: &specialists,
                     },
+                    lico_conversation::EventThreadLink {
+                        thread_root_event_id,
+                        reply_to_event_id,
+                    },
                 )?;
                 if let Some(hub) = self.host.prism.as_ref().and_then(|rt| rt.event_hub()) {
                     hub.notify_durable_event(conversation_id);
+                }
+                Ok(out)
+            }
+            "conversation.thread.notice" => {
+                let conversation_id = required_string(object, "conversationId")?;
+                let author = optional_trimmed_string(object, "authorMembershipId")?;
+                let target_event_id = required_string(object, "targetEventId")?;
+                let thread_root_event_id = optional_trimmed_string(object, "threadRootEventId")?;
+                let summary = optional_trimmed_string(object, "summary")?;
+                let event = self.store.post_thread_notice(
+                    conversation_id,
+                    author,
+                    target_event_id,
+                    thread_root_event_id,
+                    summary,
+                )?;
+                if let Some(hub) = self.host.prism.as_ref().and_then(|rt| rt.event_hub()) {
+                    hub.notify_durable_event(conversation_id);
+                }
+                let resolved_root = event
+                    .parts
+                    .iter()
+                    .find(|p| p.kind == lico_conversation::EventPartKind::Metadata)
+                    .and_then(|p| serde_json::from_str::<Value>(&p.content).ok())
+                    .and_then(|v| {
+                        v.get("threadRootEventId")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    });
+                let mut out = json!({
+                    "ok": true,
+                    "event": event,
+                    "eventId": event.id,
+                    "targetEventId": target_event_id,
+                });
+                if let Some(root) = resolved_root {
+                    out["threadRootEventId"] = json!(root);
                 }
                 Ok(out)
             }
@@ -1264,6 +1316,7 @@ impl ConversationService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn persist_posted_message(
         &self,
         conversation_id: &str,
@@ -1272,6 +1325,7 @@ impl ConversationService {
         correlation_id: Option<&str>,
         attachments: &[ImageAttachment],
         targets: lico_conversation::store::MessageTargets<'_>,
+        thread: lico_conversation::EventThreadLink<'_>,
     ) -> Result<Value> {
         let (event, _) = self.store.post_room_message(
             conversation_id,
@@ -1280,6 +1334,7 @@ impl ConversationService {
             correlation_id,
             targets,
             attachments,
+            thread,
         )?;
         let mut ingress = json!(null);
         if let Some(continuity) = &self.continuity
@@ -1301,8 +1356,15 @@ impl ConversationService {
                 }),
             };
         }
+        let mut event_json = json!({"id": event.id, "state": "finalized"});
+        if let Some(root) = event.thread_root_event_id {
+            event_json["threadRootEventId"] = json!(root);
+        }
+        if let Some(reply_to) = event.reply_to_event_id {
+            event_json["replyToEventId"] = json!(reply_to);
+        }
         Ok(json!({
-            "event": {"id": event.id, "state": "finalized"},
+            "event": event_json,
             "directTurns": [],
             "turns": [],
             "dispatchPending": false,
@@ -2703,6 +2765,11 @@ fn ensure_allowed_fields(action: &str, object: &serde_json::Map<String, Value>) 
             "resolveTaskId",
             "resolveChoice",
             "resolveNote",
+            "threadRootEventId",
+            "replyToEventId",
+            "notifyMainChat",
+            "threadNoticeTargetEventId",
+            "threadNoticeSummary",
         ],
         "room.board" => &[
             "action",
@@ -2749,9 +2816,19 @@ fn ensure_allowed_fields(action: &str, object: &serde_json::Map<String, Value>) 
             "mentionedMembershipIds",
             "mentions",
             "attachments",
+            "threadRootEventId",
+            "replyToEventId",
             "callerAgentId",
             "callerSessionId",
             "callerConversationId",
+        ],
+        "conversation.thread.notice" => &[
+            "action",
+            "conversationId",
+            "authorMembershipId",
+            "targetEventId",
+            "threadRootEventId",
+            "summary",
         ],
         "conversation.message.delete" => {
             &["action", "conversationId", "eventId", "ownerMembershipId"]
@@ -2977,6 +3054,20 @@ fn required_string<'a>(object: &'a serde_json::Map<String, Value>, key: &str) ->
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| anyhow!("invalid_request"))
+}
+
+fn optional_trimmed_string<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a str>> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            Ok((!trimmed.is_empty()).then_some(trimmed))
+        }
+        Some(_) => Err(anyhow!("invalid_request")),
+    }
 }
 
 fn event_page_position(object: &serde_json::Map<String, Value>) -> Result<EventPagePosition> {
@@ -7023,5 +7114,172 @@ mod tests {
         let captured = steered.lock().unwrap();
         assert_eq!(captured.len(), 1);
         assert!(captured[0].contains("Steer at next tool settlement"));
+    }
+
+    #[test]
+    fn thread_post_speaking_rules_and_thread_notice_rpc_contract() {
+        let service = ConversationService::from_store(ConversationStore::open_in_memory().unwrap());
+        let (conversation_id, owner_id, assistant_id) = group_fixture(&service);
+        service
+            .execute(json!({
+                "action": "conversation.assistant.set",
+                "conversationId": conversation_id,
+                "ownerMembershipId": owner_id,
+                "membershipId": assistant_id,
+            }))
+            .unwrap();
+        let subagent = service
+            .execute(json!({
+                "action": "conversation.membership.add",
+                "conversationId": conversation_id,
+                "principal": {
+                    "id": "agent:codex",
+                    "kind": "agent",
+                    "displayName": "Codex",
+                    "agentId": "codex",
+                    "createdAtUnixMs": 1
+                },
+                "access": "member"
+            }))
+            .unwrap();
+        let subagent_id = subagent["id"].as_str().unwrap().to_owned();
+
+        // Human & Assistant top-level bubbles succeed.
+        let human_post = service
+            .execute(json!({
+                "action": "conversation.message.post",
+                "conversationId": conversation_id,
+                "authorMembershipId": owner_id,
+                "content": "Kick off the review",
+            }))
+            .unwrap();
+        let human_event_id = human_post["event"]["id"].as_str().unwrap().to_owned();
+
+        let assistant_post = service
+            .execute(json!({
+                "action": "conversation.message.post",
+                "conversationId": conversation_id,
+                "authorMembershipId": assistant_id,
+                "content": "I am launching Codex to inspect the backend.",
+            }))
+            .unwrap();
+        let assistant_root_id = assistant_post["event"]["id"].as_str().unwrap().to_owned();
+        assert!(assistant_post["event"].get("threadRootEventId").is_none());
+
+        // Subagent top-level message is rejected.
+        let err = service
+            .execute(json!({
+                "action": "conversation.message.post",
+                "conversationId": conversation_id,
+                "authorMembershipId": subagent_id,
+                "content": "Top-level subagent spam",
+            }))
+            .unwrap_err();
+        assert_eq!(err.to_string(), "subagent_thread_root_required");
+
+        // Subagent reply under human bubble is rejected.
+        let err = service
+            .execute(json!({
+                "action": "conversation.message.post",
+                "conversationId": conversation_id,
+                "authorMembershipId": subagent_id,
+                "content": "Reply under human",
+                "replyToEventId": human_event_id,
+            }))
+            .unwrap_err();
+        assert_eq!(err.to_string(), "subagent_requires_assistant_thread_root");
+
+        // Subagent reply under Assistant bubble succeeds.
+        let sub_reply = service
+            .execute(json!({
+                "action": "conversation.message.post",
+                "conversationId": conversation_id,
+                "authorMembershipId": subagent_id,
+                "content": "Backend checks passed.",
+                "threadRootEventId": assistant_root_id,
+            }))
+            .unwrap();
+        let sub_reply_id = sub_reply["event"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(sub_reply["event"]["threadRootEventId"], assistant_root_id);
+
+        // Human quote-reply inside the Thread flattens threadRootEventId to assistant_root_id.
+        let human_quote = service
+            .execute(json!({
+                "action": "conversation.message.post",
+                "conversationId": conversation_id,
+                "authorMembershipId": owner_id,
+                "content": "Looks good!",
+                "replyToEventId": sub_reply_id,
+            }))
+            .unwrap();
+        assert_eq!(human_quote["event"]["threadRootEventId"], assistant_root_id);
+        assert_eq!(human_quote["event"]["replyToEventId"], sub_reply_id);
+
+        // Subagent posts a top-level Thread jump reminder via `conversation.thread.notice`.
+        let notice = service
+            .execute(json!({
+                "action": "conversation.thread.notice",
+                "conversationId": conversation_id,
+                "authorMembershipId": subagent_id,
+                "targetEventId": sub_reply_id,
+                "summary": "Backend audit summary ready",
+            }))
+            .unwrap();
+        assert_eq!(notice["ok"], true);
+        assert_eq!(notice["threadRootEventId"], assistant_root_id);
+        assert_eq!(notice["targetEventId"], sub_reply_id);
+        assert!(notice["event"].get("threadRootEventId").is_none());
+        let notice_meta: Value =
+            serde_json::from_str(notice["event"]["parts"][0]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(notice_meta["kind"], "dynamic-room.thread-notice");
+        assert_eq!(notice_meta["threadRootEventId"], assistant_root_id);
+        assert_eq!(notice_meta["targetEventId"], sub_reply_id);
+        assert_eq!(notice_meta["summary"], "Backend audit summary ready");
+
+        // Omitting both `threadRootEventId` and `summary` on `conversation.thread.notice`
+        // auto-resolves root from SQLite and extracts a clean 1-line summary from the target event.
+        let auto_notice = service
+            .execute(json!({
+                "action": "conversation.thread.notice",
+                "conversationId": conversation_id,
+                "authorMembershipId": subagent_id,
+                "targetEventId": sub_reply_id,
+            }))
+            .unwrap();
+        assert_eq!(auto_notice["ok"], true);
+        assert_eq!(auto_notice["threadRootEventId"], assistant_root_id);
+        let auto_meta: Value = serde_json::from_str(
+            auto_notice["event"]["parts"][0]["content"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(auto_meta["summary"], "Backend checks passed.");
+
+        // Mismatched threadRootEventId on thread.notice fails cleanly.
+        let mismatch = service
+            .execute(json!({
+                "action": "conversation.thread.notice",
+                "conversationId": conversation_id,
+                "authorMembershipId": subagent_id,
+                "targetEventId": sub_reply_id,
+                "threadRootEventId": human_event_id,
+            }))
+            .unwrap_err();
+        assert_eq!(mismatch.to_string(), "thread_root_mismatch");
+
+        // Standalone thread notice via `room.say` also works for Subagents.
+        let say_notice = service
+            .execute(json!({
+                "action": "room.say",
+                "room": conversation_id,
+                "authorMembershipId": subagent_id,
+                "threadNoticeTargetEventId": sub_reply_id,
+                "message": "Ping main chat from say",
+            }))
+            .unwrap();
+        assert_eq!(say_notice["ok"], true);
+        assert_eq!(say_notice["threadRootEventId"], assistant_root_id);
+        assert!(say_notice["threadNoticeEventId"].as_str().is_some());
     }
 }

@@ -87,7 +87,16 @@ impl ConversationStore {
             let event = if let Some(runtime_event_id) = runtime_event_id {
                 event_by_id(&transaction, &runtime_event_id)?
             } else {
-                insert_event(
+                let inherited_thread_root: Option<String> = transaction
+                    .query_row(
+                        "SELECT thread_root_event_id FROM events WHERE id=?1 AND conversation_id=?2",
+                        params![source_event_id, conversation_id],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty());
+                insert_event_with_thread(
                     &transaction,
                     &event_id,
                     &conversation_id,
@@ -100,6 +109,10 @@ impl ConversationStore {
                     }],
                     Some(&source_event_id),
                     Some(turn_id),
+                    EventThreadLink {
+                        thread_root_event_id: inherited_thread_root.as_deref(),
+                        reply_to_event_id: None,
+                    },
                     true,
                     false,
                     now,

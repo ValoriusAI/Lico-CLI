@@ -892,3 +892,464 @@ fn direct_writer_and_claim_rollback_together() -> StoreResult<()> {
     );
     Ok(())
 }
+
+#[test]
+fn flat_two_level_thread_resolution_and_validation_preserve_causation_isolation() -> StoreResult<()>
+{
+    let store = ConversationStore::open_in_memory()?;
+    let group = store.ensure_default_local_group()?;
+    let other = store.create_conversation("Other", owner())?;
+    let human_id = membership_of(&group, PrincipalKind::Human).id;
+    let other_human_id = membership_of(&other, PrincipalKind::Human).id;
+
+    // Top-level message A has no thread fields (omitted in serialized JSON).
+    let (root_a, _) = store.post_room_message(
+        &group.id,
+        Some(&human_id),
+        "Root A",
+        None,
+        MessageTargets {
+            membership_ids: &[],
+            specialists: &[],
+        },
+        &[],
+        EventThreadLink::default(),
+    )?;
+    assert_eq!(root_a.thread_root_event_id, None);
+    assert_eq!(root_a.reply_to_event_id, None);
+    assert_eq!(root_a.causation_id, None);
+    let root_json = serde_json::to_value(&root_a)?;
+    assert!(root_json.get("threadRootEventId").is_none());
+    assert!(root_json.get("replyToEventId").is_none());
+
+    // Quote-reply B targeting top-level A sets both replyToEventId and threadRootEventId to A.
+    let (reply_b, _) = store.post_room_message(
+        &group.id,
+        Some(&human_id),
+        "Reply B",
+        None,
+        MessageTargets {
+            membership_ids: &[],
+            specialists: &[],
+        },
+        &[],
+        EventThreadLink {
+            thread_root_event_id: None,
+            reply_to_event_id: Some(&root_a.id),
+        },
+    )?;
+    assert_eq!(
+        reply_b.thread_root_event_id.as_deref(),
+        Some(root_a.id.as_str())
+    );
+    assert_eq!(
+        reply_b.reply_to_event_id.as_deref(),
+        Some(root_a.id.as_str())
+    );
+    assert_eq!(reply_b.causation_id, None);
+
+    // Quote-reply C targeting B flattens threadRootEventId to A while keeping replyToEventId = B.
+    let (reply_c, _) = store.post_room_message(
+        &group.id,
+        Some(&human_id),
+        "Reply C",
+        None,
+        MessageTargets {
+            membership_ids: &[],
+            specialists: &[],
+        },
+        &[],
+        EventThreadLink {
+            thread_root_event_id: None,
+            reply_to_event_id: Some(&reply_b.id),
+        },
+    )?;
+    assert_eq!(
+        reply_c.thread_root_event_id.as_deref(),
+        Some(root_a.id.as_str())
+    );
+    assert_eq!(
+        reply_c.reply_to_event_id.as_deref(),
+        Some(reply_b.id.as_str())
+    );
+    assert_eq!(reply_c.causation_id, None);
+
+    // Passing B as explicit threadRootEventId also flattens to A.
+    let (reply_d, _) = store.post_room_message(
+        &group.id,
+        Some(&human_id),
+        "Reply D",
+        None,
+        MessageTargets {
+            membership_ids: &[],
+            specialists: &[],
+        },
+        &[],
+        EventThreadLink {
+            thread_root_event_id: Some(&reply_b.id),
+            reply_to_event_id: None,
+        },
+    )?;
+    assert_eq!(
+        reply_d.thread_root_event_id.as_deref(),
+        Some(root_a.id.as_str())
+    );
+    assert_eq!(reply_d.reply_to_event_id, None);
+
+    // Verify read paths (page_events, event(), search()) all populate both thread fields.
+    let paged = store.page_events(&group.id, None, 20)?;
+    let paged_c = paged.events.iter().find(|e| e.id == reply_c.id).unwrap();
+    assert_eq!(
+        paged_c.thread_root_event_id.as_deref(),
+        Some(root_a.id.as_str())
+    );
+    assert_eq!(
+        paged_c.reply_to_event_id.as_deref(),
+        Some(reply_b.id.as_str())
+    );
+    let fetched_c = store.event(&group.id, &reply_c.id)?.unwrap();
+    assert_eq!(fetched_c.thread_root_event_id, reply_c.thread_root_event_id);
+    assert_eq!(fetched_c.reply_to_event_id, reply_c.reply_to_event_id);
+    let searched = store.search("Reply C", 10)?;
+    assert_eq!(searched[0].id, reply_c.id);
+    assert_eq!(
+        searched[0].thread_root_event_id.as_deref(),
+        Some(root_a.id.as_str())
+    );
+    assert_eq!(
+        searched[0].reply_to_event_id.as_deref(),
+        Some(reply_b.id.as_str())
+    );
+
+    // Validation failures: missing event, cross-conversation event, and mismatched root/reply.
+    let missing_err = store
+        .post_room_message(
+            &group.id,
+            Some(&human_id),
+            "bad",
+            None,
+            MessageTargets {
+                membership_ids: &[],
+                specialists: &[],
+            },
+            &[],
+            EventThreadLink {
+                thread_root_event_id: None,
+                reply_to_event_id: Some("event:does-not-exist"),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(missing_err.to_string(), "thread_event_not_found");
+
+    let (other_event, _) = store.post_room_message(
+        &other.id,
+        Some(&other_human_id),
+        "Other room msg",
+        None,
+        MessageTargets {
+            membership_ids: &[],
+            specialists: &[],
+        },
+        &[],
+        EventThreadLink::default(),
+    )?;
+    let cross_err = store
+        .post_room_message(
+            &group.id,
+            Some(&human_id),
+            "cross",
+            None,
+            MessageTargets {
+                membership_ids: &[],
+                specialists: &[],
+            },
+            &[],
+            EventThreadLink {
+                thread_root_event_id: Some(&other_event.id),
+                reply_to_event_id: None,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(cross_err.to_string(), "thread_conversation_mismatch");
+
+    let (root_z, _) = store.post_room_message(
+        &group.id,
+        Some(&human_id),
+        "Root Z",
+        None,
+        MessageTargets {
+            membership_ids: &[],
+            specialists: &[],
+        },
+        &[],
+        EventThreadLink::default(),
+    )?;
+    let mismatch_err = store
+        .post_room_message(
+            &group.id,
+            Some(&human_id),
+            "mismatch",
+            None,
+            MessageTargets {
+                membership_ids: &[],
+                specialists: &[],
+            },
+            &[],
+            EventThreadLink {
+                thread_root_event_id: Some(&root_z.id),
+                reply_to_event_id: Some(&reply_b.id),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(mismatch_err.to_string(), "thread_root_mismatch");
+
+    // Critical safety invariant: deleting Root A via delete_posted_message MUST NOT
+    // cascade-delete quote-replies B/C/D because they use thread fields, NOT causation_id!
+    store.delete_posted_message(&group.id, &root_a.id, &human_id)?;
+    assert!(store.event(&group.id, &root_a.id)?.is_none());
+    assert!(store.event(&group.id, &reply_b.id)?.is_some());
+    assert!(store.event(&group.id, &reply_c.id)?.is_some());
+    assert!(store.event(&group.id, &reply_d.id)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn group_speaking_permission_and_thread_notices_enforce_assistant_rooting() -> StoreResult<()> {
+    use crate::room_verbs::{SayParams, room_say};
+
+    let store = ConversationStore::open_in_memory()?;
+    let group = store.ensure_default_local_group()?;
+    let human_id = membership_of(&group, PrincipalKind::Human).id;
+    let assistant = store.add_member(
+        &group.id,
+        Principal {
+            id: "agent:antigravity".into(),
+            kind: PrincipalKind::Agent,
+            display_name: "Antigravity".into(),
+            agent_id: Some("antigravity".into()),
+            created_at_unix_ms: 1,
+        },
+        MembershipAccess::Member,
+    )?;
+    let subagent = store.add_member(
+        &group.id,
+        Principal {
+            id: "agent:codex".into(),
+            kind: PrincipalKind::Agent,
+            display_name: "Codex".into(),
+            agent_id: Some("codex".into()),
+            created_at_unix_ms: 2,
+        },
+        MembershipAccess::Member,
+    )?;
+    let rev = store.get(&group.id)?.revision;
+    store.set_conversation_assistant(&group.id, &human_id, rev, Some(&assistant.id))?;
+
+    // Human and Assistant can post top-level main-chat bubbles.
+    let (human_bubble, _) = store.post_room_message(
+        &group.id,
+        Some(&human_id),
+        "Please split the work",
+        None,
+        MessageTargets {
+            membership_ids: &[],
+            specialists: &[],
+        },
+        &[],
+        EventThreadLink::default(),
+    )?;
+    let (assistant_bubble, _) = store.post_room_message(
+        &group.id,
+        Some(&assistant.id),
+        "Starting parallel audit now.",
+        None,
+        MessageTargets {
+            membership_ids: &[],
+            specialists: &[],
+        },
+        &[],
+        EventThreadLink::default(),
+    )?;
+
+    // Subagent cannot post a top-level main-chat bubble.
+    let top_err = store
+        .post_room_message(
+            &group.id,
+            Some(&subagent.id),
+            "Unauthorized top-level noise",
+            None,
+            MessageTargets {
+                membership_ids: &[],
+                specialists: &[],
+            },
+            &[],
+            EventThreadLink::default(),
+        )
+        .unwrap_err();
+    assert_eq!(top_err.to_string(), "subagent_thread_root_required");
+
+    // Subagent cannot post under a Human-authored Thread root.
+    let human_root_err = store
+        .post_room_message(
+            &group.id,
+            Some(&subagent.id),
+            "Replying under human bubble",
+            None,
+            MessageTargets {
+                membership_ids: &[],
+                specialists: &[],
+            },
+            &[],
+            EventThreadLink {
+                thread_root_event_id: None,
+                reply_to_event_id: Some(&human_bubble.id),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        human_root_err.to_string(),
+        "subagent_requires_assistant_thread_root"
+    );
+
+    // Subagent CAN post inside the Assistant's Thread root.
+    let (subagent_reply, _) = store.post_room_message(
+        &group.id,
+        Some(&subagent.id),
+        "Audit complete: schema looks clean.",
+        None,
+        MessageTargets {
+            membership_ids: &[],
+            specialists: &[],
+        },
+        &[],
+        EventThreadLink {
+            thread_root_event_id: Some(&assistant_bubble.id),
+            reply_to_event_id: None,
+        },
+    )?;
+    assert_eq!(
+        subagent_reply.thread_root_event_id.as_deref(),
+        Some(assistant_bubble.id.as_str())
+    );
+
+    // Subagent CAN also quote-reply to another reply inside the Assistant's Thread via room_say
+    // and opt into a lightweight main-chat jump reminder (`notify_main_chat = true`).
+    let say_out = room_say(
+        &store,
+        &SayParams {
+            room: Some(group.id.clone()),
+            message: Some("Follow-up finding ready for review".into()),
+            author_membership_id: Some(subagent.id.clone()),
+            reply_to_event_id: Some(subagent_reply.id.clone()),
+            notify_main_chat: true,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(
+        say_out.thread_root_event_id.as_deref(),
+        Some(assistant_bubble.id.as_str())
+    );
+    assert_eq!(
+        say_out.reply_to_event_id.as_deref(),
+        Some(subagent_reply.id.as_str())
+    );
+    let notice_id = say_out
+        .thread_notice_event_id
+        .expect("notify_main_chat must emit a top-level thread notice");
+    let notice_event = store.event(&group.id, &notice_id)?.unwrap();
+    assert_eq!(notice_event.thread_root_event_id, None);
+    assert_eq!(notice_event.reply_to_event_id, None);
+    assert_eq!(notice_event.kind, EventKind::Message);
+    assert!(notice_event.finalized);
+    let notice_meta: Value = serde_json::from_str(&notice_event.parts[0].content)?;
+    assert_eq!(notice_meta["kind"], "dynamic-room.thread-notice");
+    assert_eq!(notice_meta["threadRootEventId"], assistant_bubble.id);
+    assert_eq!(notice_meta["targetEventId"], say_out.event_id);
+    assert_eq!(notice_meta["summary"], "Follow-up finding ready for review");
+
+    // Verify 0 direct turns were enqueued for the thread notice.
+    let turn_count: i64 = store.with_connection(|db| {
+        Ok(db.query_row(
+            "SELECT COUNT(*) FROM direct_turns WHERE source_event_id=?1",
+            params![notice_id],
+            |r| r.get(0),
+        )?)
+    })?;
+    assert_eq!(turn_count, 0);
+
+    // Assistant can also post a standalone thread notice pointing to subagent_reply.
+    let asst_notice = store.post_thread_notice(
+        &group.id,
+        Some(&assistant.id),
+        &subagent_reply.id,
+        None,
+        Some("Codex posted the audit result"),
+    )?;
+    assert_eq!(asst_notice.thread_root_event_id, None);
+    let asst_meta: Value = serde_json::from_str(&asst_notice.parts[0].content)?;
+    assert_eq!(asst_meta["kind"], "dynamic-room.thread-notice");
+    assert_eq!(asst_meta["threadRootEventId"], assistant_bubble.id);
+    assert_eq!(asst_meta["targetEventId"], subagent_reply.id);
+    assert_eq!(asst_meta["summary"], "Codex posted the audit result");
+
+    // Omitting `threadRootEventId` and `summary` auto-resolves root from SQLite and
+    // auto-extracts a clean 1-line summary (stripped of markdown/JSON/code fences, <= 120 chars).
+    let markdown_body = "```json\n{\"internal\": true}\n```\n\n## **Schema** [audit](https://example.invalid) — verified `events_thread_root_idx` cleanly with extra details that exceed one hundred and twenty characters in total length for truncation check\n- Second line ignored";
+    let (md_reply, _) = store.post_room_message(
+        &group.id,
+        Some(&subagent.id),
+        markdown_body,
+        None,
+        MessageTargets {
+            membership_ids: &[],
+            specialists: &[],
+        },
+        &[],
+        EventThreadLink {
+            thread_root_event_id: Some(&assistant_bubble.id),
+            reply_to_event_id: None,
+        },
+    )?;
+    let auto_notice =
+        store.post_thread_notice(&group.id, Some(&subagent.id), &md_reply.id, None, None)?;
+    assert_eq!(auto_notice.thread_root_event_id, None);
+    let auto_meta: Value = serde_json::from_str(&auto_notice.parts[0].content)?;
+    assert_eq!(auto_meta["threadRootEventId"], assistant_bubble.id);
+    assert_eq!(auto_meta["targetEventId"], md_reply.id);
+    let auto_summary = auto_meta["summary"].as_str().unwrap();
+    assert!(auto_summary.starts_with("Schema audit — verified events_thread_root_idx"));
+    assert!(auto_summary.chars().count() <= 120);
+    assert!(auto_summary.ends_with('…'));
+    assert!(!auto_summary.contains("```"));
+    assert!(!auto_summary.contains("**"));
+    assert!(!auto_summary.contains("##"));
+    assert!(!auto_summary.contains("internal"));
+
+    // 1:1 DM (is_group == false) does not block agent top-level messages.
+    let dm = store.create_conversation("Direct", owner())?;
+    let dm_agent = store.add_member(
+        &dm.id,
+        Principal {
+            id: "agent:codex".into(),
+            kind: PrincipalKind::Agent,
+            display_name: "Codex".into(),
+            agent_id: Some("codex".into()),
+            created_at_unix_ms: 3,
+        },
+        MembershipAccess::Member,
+    )?;
+    let (dm_msg, _) = store.post_room_message(
+        &dm.id,
+        Some(&dm_agent.id),
+        "Direct reply",
+        None,
+        MessageTargets {
+            membership_ids: &[],
+            specialists: &[],
+        },
+        &[],
+        EventThreadLink::default(),
+    )?;
+    assert_eq!(dm_msg.thread_root_event_id, None);
+    Ok(())
+}

@@ -47,6 +47,7 @@ pub(super) const CONVERSATION_SCHEMA_TABLES: &str = "
            id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
            sequence INTEGER NOT NULL, author_membership_id TEXT REFERENCES memberships(id), kind TEXT NOT NULL,
            causation_id TEXT, correlation_id TEXT,
+           thread_root_event_id TEXT, reply_to_event_id TEXT,
            created_at INTEGER NOT NULL, finalized INTEGER NOT NULL DEFAULT 0 CHECK(finalized IN (0,1)),
            UNIQUE(conversation_id, sequence)
          );
@@ -245,6 +246,8 @@ fn ensure_current_layout(connection: &Connection) -> StoreResult<()> {
         "preferred_context_window",
         "INTEGER",
     )?;
+    ensure_column(connection, "events", "thread_root_event_id", "TEXT")?;
+    ensure_column(connection, "events", "reply_to_event_id", "TEXT")?;
     ensure_column(
         connection,
         "membership_profiles",
@@ -259,7 +262,10 @@ fn ensure_current_layout(connection: &Connection) -> StoreResult<()> {
            ON conversations(pinned DESC, updated_at DESC, id DESC);
          CREATE INDEX IF NOT EXISTS event_parts_runtime_replay_idx
            ON event_parts(event_id, runtime_cursor, ordinal)
-           WHERE runtime_cursor IS NOT NULL;",
+           WHERE runtime_cursor IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS events_thread_root_idx
+           ON events(conversation_id, thread_root_event_id, sequence)
+           WHERE thread_root_event_id IS NOT NULL;",
     )?;
     Ok(())
 }

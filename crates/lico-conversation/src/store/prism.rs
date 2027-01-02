@@ -370,6 +370,7 @@ pub struct PrismAdmission<'a> {
     pub group_id: Option<&'a str>,
     pub depends_on: &'a [String],
     pub source_ids: &'a [String],
+    pub thread_root_event_id: Option<&'a str>,
     pub handoff: Option<&'a PrismHandoff>,
     pub budget: u32,
     pub session_policy: PrismSessionPolicy<'a>,
@@ -384,6 +385,7 @@ pub struct PrismAdmission<'a> {
 pub struct PrismStart {
     pub deferred: bool,
     pub source_ids: Vec<String>,
+    pub thread_root_event_id: Option<String>,
     pub receipt: PrismReceipt,
     pub prior: Option<PrismBinding>,
     pub handoff: Option<PrismHandoff>,
@@ -550,7 +552,8 @@ fn existing(
     let found = tx
         .query_row(
             "SELECT id,seat_id,session_handle,request_hash,parent_id,
-        CASE WHEN json_valid(contract_json) THEN json_extract(contract_json,'$.handoff') END
+        CASE WHEN json_valid(contract_json) THEN json_extract(contract_json,'$.handoff') END,
+        CASE WHEN json_valid(contract_json) THEN json_extract(contract_json,'$.threadRootEventId') END
         FROM prism_runs WHERE conversation_id=?1 AND actor_id=?2 AND request_id=?3",
             params![room, auth.id, key],
             |r| {
@@ -563,11 +566,12 @@ fn existing(
                     r.get::<_, String>(3)?,
                     r.get::<_, Option<String>>(4)?,
                     r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some((receipt, stored, parent, handoff)) = found else {
+    let Some((receipt, stored, parent, handoff, thread_root_event_id)) = found else {
         return Ok(None);
     };
     ensure!(
@@ -577,6 +581,7 @@ fn existing(
     Ok(Some(PrismStart {
         deferred: false,
         source_ids: Vec::new(),
+        thread_root_event_id: thread_root_event_id.filter(|s| !s.trim().is_empty()),
         receipt,
         prior: None,
         handoff: handoff.as_deref().map(serde_json::from_str).transpose()?,
@@ -584,6 +589,109 @@ fn existing(
         assistant_id: auth.assistant.clone(),
         designation_epoch: auth.epoch,
     }))
+}
+
+fn infer_prism_thread_root(
+    tx: &Connection,
+    room: &str,
+    auth: &Authority,
+    source_ids: &[String],
+    depends_on: &[String],
+) -> StoreResult<Option<String>> {
+    let mut assistant_root_candidate: Option<String> = None;
+    for source_id in source_ids {
+        let row: Option<(Option<String>, Option<String>, String)> = tx
+            .query_row(
+                "SELECT thread_root_event_id, author_membership_id, kind
+                 FROM events WHERE conversation_id=?1 AND id=?2",
+                params![room, source_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((thread_root, author, kind)) = row {
+            if let Some(existing_root) = thread_root.filter(|s| !s.trim().is_empty()) {
+                return Ok(Some(existing_root));
+            }
+            if assistant_root_candidate.is_none()
+                && !auth.assistant.is_empty()
+                && kind == "message"
+                && author.as_deref() == Some(auth.assistant.as_str())
+            {
+                assistant_root_candidate = Some(source_id.clone());
+            }
+        }
+    }
+    if assistant_root_candidate.is_some() {
+        return Ok(assistant_root_candidate);
+    }
+    if let Some(parent_id) = auth.parent.as_deref() {
+        let parent_root: Option<String> = tx
+            .query_row(
+                "SELECT CASE WHEN json_valid(contract_json) THEN json_extract(contract_json,'$.threadRootEventId') END
+                 FROM prism_runs WHERE conversation_id=?1 AND id=?2",
+                params![room, parent_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten()
+            .filter(|s: &String| !s.trim().is_empty());
+        if parent_root.is_some() {
+            return Ok(parent_root);
+        }
+    }
+    for dep_id in depends_on {
+        let dep_root: Option<String> = tx
+            .query_row(
+                "SELECT CASE WHEN json_valid(contract_json) THEN json_extract(contract_json,'$.threadRootEventId') END
+                 FROM prism_runs WHERE conversation_id=?1 AND id=?2",
+                params![room, dep_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten()
+            .filter(|s: &String| !s.trim().is_empty());
+        if dep_root.is_some() {
+            return Ok(dep_root);
+        }
+    }
+    if !auth.assistant.is_empty() {
+        let active_assistant_root: Option<String> = tx
+            .query_row(
+                "SELECT e.id
+                 FROM events e
+                 WHERE e.conversation_id = ?1
+                   AND e.author_membership_id = ?2
+                   AND e.kind = 'message'
+                   AND e.thread_root_event_id IS NULL
+                   AND COALESCE(e.causation_id, '') NOT IN ('dynamic-room.turn', 'dynamic-room.backstage')
+                   AND NOT EXISTS (
+                     SELECT 1 FROM event_parts ep
+                     WHERE ep.event_id = e.id AND ep.kind = 'metadata'
+                       AND CASE WHEN json_valid(ep.content) THEN json_extract(ep.content, '$.kind') END = 'dynamic-room.thread-notice'
+                   )
+                   AND (
+                     e.finalized = 0
+                     OR e.sequence >= COALESCE((
+                       SELECT MAX(h.sequence)
+                       FROM events h
+                       JOIN memberships m ON m.id = h.author_membership_id
+                       JOIN principals p ON p.id = m.principal_id
+                       WHERE h.conversation_id = ?1
+                         AND h.kind = 'message'
+                         AND h.thread_root_event_id IS NULL
+                         AND p.kind = 'human'
+                     ), 0)
+                   )
+                 ORDER BY e.sequence DESC LIMIT 1",
+                params![room, auth.assistant],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if active_assistant_root.is_some() {
+            return Ok(active_assistant_root);
+        }
+    }
+    Ok(None)
 }
 
 impl ConversationStore {
@@ -938,10 +1046,30 @@ impl ConversationStore {
             }else{
                 (run_id.clone(),Some(input.budget.checked_sub(1).ok_or_else(||anyhow!("prism_budget_exhausted"))?))
             };
+            let resolved_thread_root = if let Some(raw) = input
+                .thread_root_event_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let (root, _) = event_writes::resolve_thread_link_in_tx(
+                    &tx,
+                    room,
+                    EventThreadLink {
+                        thread_root_event_id: Some(raw),
+                        reply_to_event_id: None,
+                    },
+                )?;
+                root
+            } else {
+                infer_prism_thread_root(&tx, room, &auth, &source_ids, input.depends_on)?
+            };
             let prior = reserve_session(&tx, room, &seat, input.session_policy)?;
             let reserve_binding = prior.is_some() && input.session_policy != PrismSessionPolicy::Fresh;
             let mut contract = input.contract.clone();
             contract["sourceEventIds"]=json!(source_ids);
+            if let Some(ref thread_root) = resolved_thread_root {
+                contract["threadRootEventId"] = json!(thread_root);
+            }
             if !deferred && let Some(fields)=contract.as_object_mut(){ fields.remove("launch"); }
             if deferred {contract["prior"]=json!(prior);}
             if let Some(handoff) = input.handoff {
@@ -954,9 +1082,28 @@ impl ConversationStore {
             meta["runId"]=json!(run_id);
             meta["summonId"]=json!(run_id);
             meta["membershipId"]=json!(seat);
+            if let Some(ref thread_root) = resolved_thread_root {
+                meta["threadRootEventId"] = json!(thread_root);
+            }
             let mut parts=vec![NewEventPart{id:String::new(),kind:EventPartKind::Metadata,content:meta.to_string()}];
             if let Some(text)=&input.invitation{parts.push(NewEventPart{id:String::new(),kind:EventPartKind::Text,content:text.clone()})}
-            insert_event(&tx,&notice_id,room,None,EventKind::Availability,&parts,Some("dynamic-room.summon"),Some(&run_id),true,true,now)?;
+            insert_event_with_thread(
+                &tx,
+                &notice_id,
+                room,
+                None,
+                EventKind::Availability,
+                &parts,
+                Some("dynamic-room.summon"),
+                Some(&run_id),
+                EventThreadLink {
+                    thread_root_event_id: resolved_thread_root.as_deref(),
+                    reply_to_event_id: None,
+                },
+                true,
+                true,
+                now,
+            )?;
             tx.execute("INSERT INTO prism_runs(id,conversation_id,root_id,parent_id,actor_id,assistant_id,designation_epoch,seat_id,agent_id,session_handle,request_id,request_hash,posture,mode,state,remaining_calls,resume_key,group_id,notice_event_id,created_at,updated_at,lineage_digest,dry_run,contract_json,capability_json,depends_on_json)
                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?24,?15,?16,?17,?18,?19,?19,?20,?21,?22,?23,?25)",
                 params![run_id,room,root,auth.parent,auth.id,auth.assistant,auth.epoch,seat,agent,session_id,input.request_id,input.request_hash,input.posture,input.mode,budget,reserve_binding.then_some("binding"),input.group_id,notice_id,now,input.lineage_digest,input.dry_run,contract.to_string(),input.capabilities.to_string(),if deferred {"deferred"} else {"queued"},serde_json::to_string(input.depends_on)?])?;
@@ -969,7 +1116,7 @@ impl ConversationStore {
                 })?;
             }
             tx.commit()?;
-            Ok(PrismStart{deferred,source_ids,receipt:PrismReceipt{run_id,seat_id:seat,session_id},prior,handoff:input.handoff.cloned(),reused:false,assistant_id:auth.assistant,designation_epoch:auth.epoch})
+            Ok(PrismStart{deferred,source_ids,thread_root_event_id:resolved_thread_root,receipt:PrismReceipt{run_id,seat_id:seat,session_id},prior,handoff:input.handoff.cloned(),reused:false,assistant_id:auth.assistant,designation_epoch:auth.epoch})
         })
     }
 
@@ -1450,11 +1597,14 @@ fn settle_one(
         None => json!({}),
     };
     if tx.execute("UPDATE prism_runs SET contract_json=json_patch(json_remove(contract_json,'$.launch','$.prior','$.reviewCheckpoint'),?10),state=?2,failure_code=?3,private_result=?4,native_session_id=COALESCE(?5,native_session_id),native_turn_id=COALESCE(?6,native_turn_id),context_window=COALESCE(?9,context_window),result_event_id=?7,updated_at=?8,settled_at=?8,cleanup_pending=CASE WHEN json_type(contract_json,'$.writeScope')='array' OR json_type(contract_json,'$.handoff.taskId')='text' THEN 1 ELSE 0 END,lineage_digest=NULL WHERE id=?1 AND settled_at IS NULL",params![id,end.state,end.failure_code,end.private_result,session,turn,event,now,end.context_window,patch.to_string()])?==0{return Ok(None)}
-    let (room, seat, posture): (String, String, String) = tx.query_row(
-        "SELECT conversation_id,seat_id,posture FROM prism_runs WHERE id=?1",
+    let (room, seat, posture, thread_root): (String, String, String, Option<String>) = tx.query_row(
+        "SELECT conversation_id,seat_id,posture,
+                CASE WHEN json_valid(contract_json) THEN json_extract(contract_json,'$.threadRootEventId') END
+         FROM prism_runs WHERE id=?1",
         [id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
+    let thread_root = thread_root.filter(|s| !s.trim().is_empty());
     if end.state == "completed"
         && let Some((prior, cwd)) = end.rotate
         && end.session.is_some()
@@ -1470,15 +1620,39 @@ fn settle_one(
     } else {
         (EventKind::Message, "dynamic-room.turn")
     };
-    insert_event(
+    let mut parts_owned: Vec<NewEventPart>;
+    let effective_parts: &[NewEventPart] = if let Some(ref root) = thread_root {
+        parts_owned = end.parts.to_vec();
+        for p in &mut parts_owned {
+            if p.kind == EventPartKind::Metadata
+                && let Ok(mut val) = serde_json::from_str::<Value>(&p.content)
+                && val
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|k| k.starts_with("dynamic-room."))
+                && val.get("threadRootEventId").is_none()
+            {
+                val["threadRootEventId"] = json!(root);
+                p.content = val.to_string();
+            }
+        }
+        &parts_owned
+    } else {
+        end.parts
+    };
+    insert_event_with_thread(
         tx,
         &event,
         &room,
         Some(&seat),
         kind,
-        end.parts,
+        effective_parts,
         Some(cause),
         Some(id),
+        EventThreadLink {
+            thread_root_event_id: thread_root.as_deref(),
+            reply_to_event_id: None,
+        },
         true,
         false,
         now,
@@ -1559,6 +1733,7 @@ mod tests {
             group_id,
             depends_on,
             source_ids: &[],
+            thread_root_event_id: None,
             handoff: None,
             budget,
             session_policy: PrismSessionPolicy::Isolated,

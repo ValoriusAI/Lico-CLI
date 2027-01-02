@@ -568,6 +568,8 @@ pub(super) fn event_from_row(row: &Row<'_>) -> rusqlite::Result<ConversationEven
         kind: decode(row.get(4)?)?,
         causation_id: row.get(5)?,
         correlation_id: row.get(6)?,
+        thread_root_event_id: row.get(9)?,
+        reply_to_event_id: row.get(10)?,
         created_at_unix_ms: row.get(7)?,
         finalized: row.get::<_, i64>(8)? != 0,
         runtime_model: None,

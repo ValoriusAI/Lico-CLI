@@ -233,6 +233,7 @@ fn prism_wake_waits_for_abandonment_and_dispatches_only_identifiers_once() {
             group_id: None,
             depends_on: &[],
             source_ids: &[],
+            thread_root_event_id: None,
             handoff: None,
             budget: 1,
             session_policy: lico_conversation::PrismSessionPolicy::Isolated,

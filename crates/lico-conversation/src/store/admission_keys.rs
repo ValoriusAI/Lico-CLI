@@ -27,7 +27,7 @@ pub(super) const TABLE: &str = "CREATE TABLE IF NOT EXISTS event_admission_keys 
 #[derive(Clone, Debug)]
 pub enum EventAppendOutcome {
     /// The admission key was unused: the Event is committed under it.
-    Appended(ConversationEvent),
+    Appended(Box<ConversationEvent>),
     /// The admission key was already consumed: nothing was written. The Event
     /// that consumed the key is named when this owner still knows it, so a
     /// caller can merge into the effect it already produced.
@@ -146,7 +146,7 @@ impl ConversationStore {
                 params![conversation_id, admission_key, event.id, event.sequence],
             )?;
             transaction.commit()?;
-            Ok(EventAppendOutcome::Appended(event))
+            Ok(EventAppendOutcome::Appended(Box::new(event)))
         })
         .inspect(|outcome| {
             if outcome.appended().is_none() {

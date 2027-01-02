@@ -72,8 +72,9 @@ pub(super) fn insert_import_entry(
         connection.execute(
             "INSERT INTO events(
                id, conversation_id, sequence, author_membership_id, kind,
-               causation_id, correlation_id, created_at, finalized
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+               causation_id, correlation_id, thread_root_event_id, reply_to_event_id,
+               created_at, finalized
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 event.id,
                 conversation.id,
@@ -82,6 +83,8 @@ pub(super) fn insert_import_entry(
                 enum_wire(event.kind)?,
                 event.causation_id,
                 event.correlation_id,
+                event.thread_root_event_id,
+                event.reply_to_event_id,
                 event.created_at_unix_ms,
                 event.finalized as i64,
             ],

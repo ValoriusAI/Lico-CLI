@@ -202,8 +202,23 @@ impl ConversationStore {
             } else {
                 causation_id.map(str::to_owned)
             };
+            let inherited_thread_root: Option<String> = if let Some(cause_id) =
+                turn_causation_id.as_deref()
+            {
+                transaction
+                    .query_row(
+                        "SELECT thread_root_event_id FROM events WHERE id=?1 AND conversation_id=?2",
+                        params![cause_id, conversation_id],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            };
             let event_id = new_id("event");
-            insert_event(
+            insert_event_with_thread(
                 &transaction,
                 &event_id,
                 &conversation_id,
@@ -212,6 +227,10 @@ impl ConversationStore {
                 &[],
                 turn_causation_id.as_deref(),
                 Some(&dispatch_id),
+                EventThreadLink {
+                    thread_root_event_id: inherited_thread_root.as_deref(),
+                    reply_to_event_id: None,
+                },
                 false,
                 false,
                 now,

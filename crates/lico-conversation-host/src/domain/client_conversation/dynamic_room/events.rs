@@ -80,15 +80,506 @@ fn sanitize_bounded(raw: &str, max_bytes: usize) -> String {
 fn humanize_tool_label(raw_tool: &str) -> String {
     let trimmed = raw_tool.trim();
     match trimmed {
-        "exec_command" | "run_command" | "bash" | "shell" => "执行终端命令".to_owned(),
-        "read_file" | "view_file" => "读取文件".to_owned(),
-        "edit_file" | "write_file" | "apply_patch" => "修改文件".to_owned(),
+        "exec_command" | "run_command" | "bash" | "shell" | "command_execution" => {
+            "执行终端命令".to_owned()
+        }
+        "read_file" | "view_file" | "read" => "读取文件".to_owned(),
+        "edit_file"
+        | "write_file"
+        | "apply_patch"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "write_to_file"
+        | "file_change" => "修改文件".to_owned(),
         "search_web" | "web_search" => "检索网络资料".to_owned(),
+        "grep_search" | "find_by_name" | "glob" | "list_dir" => "检索代码".to_owned(),
         "lico_prism_summon" | "lico_prism_dispatch" => "派发 Prism 并行专员".to_owned(),
         "lico_prism_wait" => "等待 Prism 专员汇总进展".to_owned(),
         "lico_prism_status" | "lico_prism_run_status" => "检查 Prism 任务状态".to_owned(),
         other => format!("调用工具 · {other}"),
     }
+}
+
+fn short_tool_verb(raw_tool: &str) -> Option<&'static str> {
+    match raw_tool.trim().to_ascii_lowercase().as_str() {
+        "exec_command" | "run_command" | "bash" | "shell" | "command_execution" | "terminal" => {
+            Some("执行")
+        }
+        "read_file" | "view_file" | "read" | "cat" => Some("读取"),
+        "edit_file"
+        | "write_file"
+        | "apply_patch"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "write_to_file"
+        | "file_change"
+        | "edit"
+        | "write" => Some("修改"),
+        "search_web" | "web_search" | "grep_search" | "find_by_name" | "glob" | "list_dir"
+        | "search" => Some("检索"),
+        _ => None,
+    }
+}
+
+fn is_private_abs_path(token: &str) -> bool {
+    let trimmed = token.trim_matches(['"', '\'', '`', '(', ')', ',', ';']);
+    if trimmed.starts_with("~/")
+        || trimmed.starts_with("/Users/")
+        || trimmed.starts_with("/home/")
+        || trimmed.starts_with("/private/")
+        || trimmed.starts_with("/var/")
+        || trimmed.starts_with("/tmp/")
+        || trimmed.starts_with("/opt/")
+        || trimmed.starts_with("/etc/")
+        || trimmed.starts_with("/Volumes/")
+        || trimmed.starts_with("\\\\")
+    {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+pub(super) fn safe_path_basename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches(['"', '\'', '`']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = trimmed
+        .split(['/', '\\'])
+        .rev()
+        .find(|seg| !seg.is_empty() && *seg != "." && *seg != "..")?;
+    let clean = sanitize_bounded(base, 64);
+    (!clean.is_empty()).then_some(clean)
+}
+
+pub(super) fn scrub_paths_to_basenames(raw: &str) -> String {
+    let mut tokens = Vec::new();
+    for token in raw.split_whitespace() {
+        if is_private_abs_path(token) {
+            let trimmed_end = token.trim_end_matches([',', ';', ')', '`', '"', '\'']);
+            let suffix = &token[trimmed_end.len()..];
+            if let Some(base) = safe_path_basename(trimmed_end) {
+                tokens.push(format!("{base}{suffix}"));
+            }
+            continue;
+        }
+        if let Some((prefix, path_part)) = token.split_once('=')
+            && is_private_abs_path(path_part)
+        {
+            if let Some(base) = safe_path_basename(path_part) {
+                tokens.push(format!("{prefix}={base}"));
+            }
+            continue;
+        }
+        tokens.push(token.to_owned());
+    }
+    tokens.join(" ")
+}
+
+fn short_command_head(raw: &str) -> Option<String> {
+    let cleaned = sanitize_bounded(raw, 512);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut active_segment = cleaned.as_str();
+    for segment in cleaned.split("&&") {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let first = seg.split_whitespace().next().unwrap_or_default();
+        if first == "cd" || first == "export" || first == "set" || first == "unset" {
+            continue;
+        }
+        active_segment = seg;
+        break;
+    }
+    let head = active_segment
+        .split(['|', ';', '>', '<'])
+        .next()
+        .unwrap_or(active_segment)
+        .trim();
+    let raw_tokens: Vec<&str> = head.split_whitespace().collect();
+    let mut idx = 0usize;
+    while idx < raw_tokens.len() {
+        let tok = raw_tokens[idx];
+        if tok == "env" {
+            idx += 1;
+            continue;
+        }
+        if tok == "nice" {
+            idx += 1;
+            if idx < raw_tokens.len() && raw_tokens[idx] == "-n" {
+                idx += 2;
+            } else if idx < raw_tokens.len() && raw_tokens[idx].starts_with("-n") {
+                idx += 1;
+            }
+            continue;
+        }
+        if tok.contains('=') && !tok.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+    let mut kept = Vec::new();
+    let mut i = idx;
+    while i < raw_tokens.len() && kept.len() < 4 {
+        let tok = raw_tokens[i];
+        if matches!(tok, "-C" | "--manifest-path" | "--cwd") {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with("--manifest-path=") || tok.starts_with("--cwd=") {
+            i += 1;
+            continue;
+        }
+        let scrubbed = if is_private_abs_path(tok) {
+            safe_path_basename(tok).unwrap_or_default()
+        } else if let Some((k, v)) = tok.split_once('=')
+            && is_private_abs_path(v)
+        {
+            match safe_path_basename(v) {
+                Some(base) => format!("{k}={base}"),
+                None => String::new(),
+            }
+        } else {
+            tok.to_owned()
+        };
+        if !scrubbed.is_empty() {
+            kept.push(scrubbed);
+        }
+        i += 1;
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    let joined = sanitize_bounded(&kept.join(" "), 64);
+    (!joined.is_empty()).then_some(joined)
+}
+
+fn parse_nested_args(container: &Value) -> Option<Value> {
+    for key in ["arguments", "args", "input", "params"] {
+        if let Some(val) = container.get(key) {
+            if val.is_object() {
+                return Some(val.clone());
+            }
+            if let Some(raw) = val.as_str()
+                && let Ok(parsed) = serde_json::from_str::<Value>(raw)
+                && parsed.is_object()
+            {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+fn first_nonempty_str<'a>(sources: &[Option<&'a Value>], keys: &[&str]) -> Option<&'a str> {
+    for src in sources.iter().flatten() {
+        for key in keys {
+            if let Some(s) = src
+                .get(*key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+fn extract_active_plan_item(sources: &[Option<&Value>]) -> Option<String> {
+    for src in sources.iter().flatten() {
+        for list_key in ["plan", "steps", "todos", "items"] {
+            let Some(items) = src.get(list_key).and_then(Value::as_array) else {
+                continue;
+            };
+            let pick = items
+                .iter()
+                .find(|item| {
+                    item.get("status")
+                        .or_else(|| item.get("state"))
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .is_some_and(|s| {
+                            matches!(
+                                s.as_str(),
+                                "in_progress" | "in-progress" | "active" | "running"
+                            )
+                        })
+                })
+                .or_else(|| {
+                    items.iter().find(|item| {
+                        item.get("status")
+                            .or_else(|| item.get("state"))
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .is_some_and(|s| s == "pending")
+                    })
+                });
+            if let Some(item) = pick
+                && let Some(text) = first_nonempty_str(
+                    &[Some(item)],
+                    &[
+                        "activeForm",
+                        "step",
+                        "title",
+                        "content",
+                        "description",
+                        "label",
+                        "text",
+                    ],
+                )
+            {
+                let clean = sanitize_bounded(&scrub_paths_to_basenames(text), 96);
+                if !clean.is_empty() {
+                    return Some(clean);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn extract_programmatic_step(kind: &str, frame: &Value) -> Option<String> {
+    let payload = frame.get("payload");
+    let item = payload
+        .and_then(|p| p.get("item"))
+        .or_else(|| frame.get("item"));
+    let parsed_args = item
+        .and_then(parse_nested_args)
+        .or_else(|| payload.and_then(parse_nested_args))
+        .or_else(|| parse_nested_args(frame));
+    let args_ref = parsed_args.as_ref();
+    let sources = [args_ref, item, payload, Some(frame)];
+
+    let lower = kind.trim().to_ascii_lowercase();
+    let raw_tool = first_nonempty_str(&[item, payload, Some(frame)], &["toolName", "tool", "name"]);
+    let raw_item_type = first_nonempty_str(&[item, payload], &["itemType", "type"]);
+    let evidence_kind = payload
+        .and_then(|p| p.get("evidenceKind"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+
+    let tool_lower = raw_tool.map(|s| s.trim().to_ascii_lowercase());
+    let is_plan_or_focus_tool = tool_lower.as_deref().is_some_and(|t| {
+        matches!(
+            t,
+            "update_plan"
+                | "todo_write"
+                | "todowrite"
+                | "update_steps"
+                | "update_focus"
+                | "set_focus"
+                | "task_boundary"
+                | "plan_update"
+        )
+    });
+    let is_plan_frame = is_plan_or_focus_tool
+        || evidence_kind.as_deref() == Some("plan")
+        || lower.contains("plan")
+        || lower.contains("todo")
+        || lower.contains("focus");
+
+    if is_plan_frame {
+        if let Some(focus) = first_nonempty_str(
+            &sources,
+            &[
+                "focus",
+                "currentStep",
+                "activeStep",
+                "TaskStatus",
+                "taskStatus",
+            ],
+        ) {
+            let clean = sanitize_bounded(&scrub_paths_to_basenames(focus), 96);
+            if !clean.is_empty() && !is_generic_placeholder_summary(&clean) {
+                return Some(format!("规划 · {clean}"));
+            }
+        }
+        if let Some(step) = extract_active_plan_item(&sources) {
+            return Some(format!("规划 · {step}"));
+        }
+        if let Some(expl) =
+            first_nonempty_str(&sources, &["explanation", "summary", "title", "text"])
+            && !expl.eq_ignore_ascii_case("plan")
+            && !expl.trim_start().starts_with('{')
+        {
+            let clean = sanitize_bounded(&scrub_paths_to_basenames(expl), 96);
+            if !clean.is_empty() && !is_generic_placeholder_summary(&clean) {
+                return Some(format!("规划 · {clean}"));
+            }
+        }
+        return None;
+    }
+
+    let is_tool_event = raw_tool.is_some()
+        || raw_item_type.is_some_and(|t| {
+            matches!(
+                t.to_ascii_lowercase().as_str(),
+                "command_execution"
+                    | "file_change"
+                    | "mcp_tool_call"
+                    | "web_search"
+                    | "tool_use"
+                    | "function_call"
+            )
+        })
+        || lower == "item.started"
+        || lower == "agent.tool.call";
+    if !is_tool_event {
+        return None;
+    }
+
+    // Prefer native human summary/title/description when provided by the raw Agent.
+    if let Some(native_summary) =
+        first_nonempty_str(&sources, &["toolSummary", "title", "description"])
+        && !native_summary.trim_start().starts_with('{')
+        && raw_tool.is_none_or(|t| !native_summary.eq_ignore_ascii_case(t))
+    {
+        let clean = sanitize_bounded(&scrub_paths_to_basenames(native_summary), 120);
+        if !clean.is_empty() && !is_generic_placeholder_summary(&clean) {
+            return Some(clean);
+        }
+    }
+
+    let effective_tool = raw_tool
+        .or_else(|| {
+            raw_item_type.filter(|t| {
+                matches!(
+                    t.to_ascii_lowercase().as_str(),
+                    "command_execution" | "file_change" | "mcp_tool_call" | "web_search"
+                )
+            })
+        })
+        .unwrap_or_default();
+    if effective_tool.is_empty() {
+        return None;
+    }
+
+    let target_file = first_nonempty_str(
+        &sources,
+        &[
+            "path",
+            "file_path",
+            "filePath",
+            "Path",
+            "TargetFile",
+            "AbsolutePath",
+            "target_file",
+            "filename",
+            "file",
+        ],
+    )
+    .and_then(safe_path_basename)
+    .or_else(|| {
+        sources.iter().flatten().find_map(|src| {
+            src.get("changes")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|c| c.get("path").or_else(|| c.get("file_path")))
+                .and_then(Value::as_str)
+                .and_then(safe_path_basename)
+        })
+    });
+    let target_cmd =
+        first_nonempty_str(&sources, &["command", "CommandLine", "cmd", "command_line"])
+            .and_then(short_command_head);
+    let target_query = first_nonempty_str(
+        &sources,
+        &[
+            "query",
+            "Query",
+            "pattern",
+            "Pattern",
+            "search_term",
+            "searchQuery",
+            "q",
+        ],
+    )
+    .map(|q| sanitize_bounded(&scrub_paths_to_basenames(q), 48))
+    .filter(|q| !q.is_empty());
+
+    let target = target_file.or(target_cmd).or(target_query);
+    if let Some(target) = target {
+        let label = short_tool_verb(effective_tool)
+            .map(str::to_owned)
+            .unwrap_or_else(|| humanize_tool_label(effective_tool));
+        return Some(sanitize_summary(&format!("{label} · {target}")));
+    }
+
+    Some(sanitize_summary(&humanize_tool_label(effective_tool)))
+}
+
+pub(super) fn format_tool_call_part(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "tool" {
+        return "正在调用工具...".to_owned();
+    }
+    if trimmed.starts_with('{')
+        && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        && let Some(step) = extract_programmatic_step("agent.tool.call", &val)
+    {
+        return step;
+    }
+    if !trimmed.is_ascii() {
+        return sanitize_bounded(&scrub_paths_to_basenames(trimmed), 120);
+    }
+    sanitize_summary(&humanize_tool_label(trimmed))
+}
+
+pub(super) fn is_generic_placeholder_summary(summary: &str) -> bool {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if matches!(
+        trimmed,
+        "正在思考与处理..."
+            | "正在思考与分析..."
+            | "正在生成回复..."
+            | "正在准备执行环境..."
+            | "正在调用工具..."
+            | "正在规划执行步骤..."
+            | "工具执行完成，继续分析..."
+            | "正在工作中..."
+            | "正在输出回复..."
+            | "已接收消息，正在启动..."
+            | "stream"
+            | "status"
+            | "running"
+            | "queued"
+            | "deferred"
+    ) {
+        return true;
+    }
+    trimmed.starts_with("agent.")
+        || trimmed.starts_with("dispatch.")
+        || trimmed.starts_with("conversation.")
+        || trimmed.starts_with("item.")
+        || trimmed.starts_with("(+")
+}
+
+fn push_commentary_step(log: &mut VecDeque<String>, step: String) -> bool {
+    let clean = sanitize_bounded(&scrub_paths_to_basenames(&step), MAX_COMMENTARY_BYTES);
+    if is_generic_placeholder_summary(&clean) {
+        return false;
+    }
+    if log.iter().rev().take(4).any(|existing| existing == &clean) {
+        return false;
+    }
+    if log.len() >= MAX_COMMENTARY_LOG {
+        log.pop_front();
+    }
+    log.push_back(clean);
+    true
 }
 
 fn stream_frame_summary(kind: &str, frame: &Value) -> String {
@@ -104,12 +595,8 @@ fn stream_frame_summary(kind: &str, frame: &Value) -> String {
     {
         return text;
     }
-    if let Some(tool) = payload
-        .and_then(|p| p.get("toolName").or_else(|| p.get("tool")))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        return sanitize_summary(&humanize_tool_label(tool));
+    if let Some(step) = extract_programmatic_step(kind, frame) {
+        return step;
     }
     if lower == "agent.turn.processing" {
         let evidence = payload
@@ -568,7 +1055,14 @@ impl PrismEventHub {
         } else {
             None
         };
-        let summary = stream_frame_summary(kind, frame);
+        let programmatic_step = if !is_chunk && !is_message_completed {
+            extract_programmatic_step(kind, frame).filter(|s| !is_generic_placeholder_summary(s))
+        } else {
+            None
+        };
+        let summary = programmatic_step
+            .clone()
+            .unwrap_or_else(|| stream_frame_summary(kind, frame));
         let sanitized_kind = sanitize_summary(kind);
 
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -600,19 +1094,23 @@ impl PrismEventHub {
                 }
             } else if let Some(full_msg) = completed_message_text {
                 run.in_flight_commentary.clear();
-                let clean = sanitize_bounded(full_msg, MAX_COMMENTARY_BYTES);
+                let clean =
+                    sanitize_bounded(&scrub_paths_to_basenames(full_msg), MAX_COMMENTARY_BYTES);
                 if !clean.is_empty() {
                     run.latest_commentary = clean.clone();
-                    if run.commentary_log.back() != Some(&clean) {
-                        if run.commentary_log.len() >= MAX_COMMENTARY_LOG {
-                            run.commentary_log.pop_front();
-                        }
-                        run.commentary_log.push_back(clean);
+                    if push_commentary_step(&mut run.commentary_log, clean) {
                         commentary_completed = true;
                     }
                 }
                 if !run.partial_output.is_empty() && !run.partial_output.ends_with("\n\n") {
                     run.partial_output.push_str("\n\n");
+                }
+            } else if let Some(step) = programmatic_step {
+                if push_commentary_step(&mut run.commentary_log, step.clone()) {
+                    commentary_completed = true;
+                }
+                if run.in_flight_commentary.is_empty() {
+                    run.latest_commentary = step;
                 }
             }
             let mut captured_identity = false;
@@ -1092,5 +1590,124 @@ mod tests {
             ),
             "正在生成回复..."
         );
+    }
+
+    #[test]
+    fn programmatic_step_extraction_populates_deduped_privacy_safe_commentary_log() {
+        let hub = PrismEventHub::new();
+        hub.register_run("room:p", "run:p", "codex", None, None, "running", "start");
+
+        // Generic heartbeats & chunks must NOT pollute commentary_log.
+        for frame in [
+            json!({"event": "agent.turn.accepted"}),
+            json!({"event": "agent.turn.processing", "payload": {"evidenceKind": "reasoning"}}),
+            json!({"event": "agent.message.chunk", "payload": {"text": "partial..."}}),
+        ] {
+            hub.record_stream_frame("room:p", "run:p", "codex", None, &frame);
+        }
+        assert!(hub.live_run("run:p").unwrap().commentary_log.is_empty());
+
+        // Raw native frames across tool calls, Codex item.started, and plan/focus updates.
+        let frames = [
+            json!({
+                "event": "agent.tool.call",
+                "payload": {
+                    "toolName": "read_file",
+                    "arguments": {"path": "/Users/alice/secret-repo/crates/schema.rs"}
+                }
+            }),
+            // Duplicate consecutive read should be deduplicated.
+            json!({
+                "event": "agent.tool.call",
+                "payload": {
+                    "toolName": "read_file",
+                    "arguments": {"path": "/Users/alice/secret-repo/crates/schema.rs"}
+                }
+            }),
+            // Native toolSummary wins over generic synthesis and scrubs private paths.
+            json!({
+                "event": "agent.tool.call",
+                "payload": {
+                    "toolName": "run_command",
+                    "arguments": {
+                        "CommandLine": "cargo test -p lico-conversation",
+                        "toolSummary": "Inspect /Users/alice/work/events.rs"
+                    }
+                }
+            }),
+            // Codex item.started command_execution without toolSummary synthesizes command head.
+            json!({
+                "event": "item.started",
+                "payload": {
+                    "item": {
+                        "type": "command_execution",
+                        "command": "cd /Users/alice/repo && nice -n 16 cargo test -p lico-conversation --lib"
+                    }
+                }
+            }),
+            // Codex item.started file_change extracts basename from changes[0].path.
+            json!({
+                "event": "item.started",
+                "payload": {
+                    "item": {
+                        "type": "file_change",
+                        "changes": [{"path": "C:\\Users\\alice\\repo\\src\\event_writes.rs", "kind": "update"}]
+                    }
+                }
+            }),
+            // Web search query extraction.
+            json!({
+                "event": "item.started",
+                "payload": {
+                    "item": {
+                        "type": "web_search",
+                        "query": "rusqlite partial index"
+                    }
+                }
+            }),
+            // Plan update extracts active in_progress step.
+            json!({
+                "event": "agent.tool.call",
+                "payload": {
+                    "toolName": "update_plan",
+                    "arguments": {
+                        "plan": [
+                            {"step": "Read schema", "status": "completed"},
+                            {"step": "Verify flat 2-level thread resolution", "status": "in_progress"}
+                        ]
+                    }
+                }
+            }),
+            // Focus update extracts focus string.
+            json!({
+                "event": "agent.tool.call",
+                "payload": {
+                    "toolName": "update_focus",
+                    "arguments": {"focus": "Running unit tests to verify fix"}
+                }
+            }),
+        ];
+
+        for frame in &frames {
+            hub.record_stream_frame("room:p", "run:p", "codex", None, frame);
+        }
+
+        let log = hub.live_run("run:p").unwrap().commentary_log;
+        assert_eq!(
+            log,
+            vec![
+                "读取 · schema.rs",
+                "Inspect events.rs",
+                "执行 · cargo test -p lico-conversation",
+                "修改 · event_writes.rs",
+                "检索 · rusqlite partial index",
+                "规划 · Verify flat 2-level thread resolution",
+                "规划 · Running unit tests to verify fix",
+            ]
+        );
+        for entry in &log {
+            assert!(!entry.contains("/Users/"), "leaked POSIX path: {entry}");
+            assert!(!entry.contains("C:\\"), "leaked Windows path: {entry}");
+        }
     }
 }

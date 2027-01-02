@@ -794,6 +794,15 @@ pub struct MessageTargets<'a> {
     pub specialists: &'a [(Principal, ProfileIntentUpdate)],
 }
 
+/// Optional flat 2-level Thread coordinates attached to a persisted Event.
+/// Strictly decoupled from `causation_id` so runtime dispatch and cascade
+/// deletion semantics remain untouched.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EventThreadLink<'a> {
+    pub thread_root_event_id: Option<&'a str>,
+    pub reply_to_event_id: Option<&'a str>,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewEventPart {
@@ -860,8 +869,8 @@ mod event_queries;
 use event_queries::{
     direct_turn_execution_context, enqueue_mention_turns_in_transaction, ensure_conversation,
     event_by_id, get_inner, image_attachment_for_part, image_attachments_for_event, insert_event,
-    page_events_inner, page_events_window_inner, search_inner, upsert_principal,
-    validate_import_entry,
+    insert_event_with_thread, page_events_inner, page_events_window_inner, search_inner,
+    upsert_principal, validate_import_entry,
 };
 
 #[path = "member_updates.rs"]

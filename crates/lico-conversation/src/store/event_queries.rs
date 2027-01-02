@@ -96,7 +96,8 @@ pub(super) fn page_events_window_inner(
     };
     let mut statement = connection.prepare(&format!(
         "SELECT id, conversation_id, sequence, author_membership_id, kind,
-         causation_id, correlation_id, created_at, finalized
+         causation_id, correlation_id, created_at, finalized,
+         thread_root_event_id, reply_to_event_id
          FROM events WHERE conversation_id=?1 AND sequence {operator} ?2
          ORDER BY sequence {order} LIMIT ?3"
     ))?;
@@ -163,7 +164,8 @@ pub(super) fn search_inner(
 ) -> StoreResult<Vec<ConversationEvent>> {
     let mut statement = connection.prepare(
         "SELECT e.id, e.conversation_id, e.sequence, e.author_membership_id,
-         e.kind, e.causation_id, e.correlation_id, e.created_at, e.finalized
+         e.kind, e.causation_id, e.correlation_id, e.created_at, e.finalized,
+         e.thread_root_event_id, e.reply_to_event_id
          FROM event_search s JOIN events e ON e.id=s.event_id
          WHERE s.content MATCH ?1 ORDER BY e.created_at DESC LIMIT ?2",
     )?;
@@ -208,7 +210,8 @@ pub(super) fn event_by_id(
 ) -> StoreResult<ConversationEvent> {
     let mut event = connection.query_row(
         "SELECT id, conversation_id, sequence, author_membership_id, kind,
-         causation_id, correlation_id, created_at, finalized
+         causation_id, correlation_id, created_at, finalized,
+         thread_root_event_id, reply_to_event_id
          FROM events WHERE id=?1",
         params![event_id],
         event_from_row,
@@ -386,6 +389,37 @@ pub(super) fn insert_event(
     require_active_author: bool,
     now: i64,
 ) -> StoreResult<ConversationEvent> {
+    insert_event_with_thread(
+        connection,
+        event_id,
+        conversation_id,
+        author_membership_id,
+        kind,
+        parts,
+        causation_id,
+        correlation_id,
+        EventThreadLink::default(),
+        finalized,
+        require_active_author,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn insert_event_with_thread(
+    connection: &impl CountedSqlite,
+    event_id: &str,
+    conversation_id: &str,
+    author_membership_id: Option<&str>,
+    kind: EventKind,
+    parts: &[NewEventPart],
+    causation_id: Option<&str>,
+    correlation_id: Option<&str>,
+    thread: EventThreadLink<'_>,
+    finalized: bool,
+    require_active_author: bool,
+    now: i64,
+) -> StoreResult<ConversationEvent> {
     ensure_conversation(connection, conversation_id)?;
     if let Some(author) = author_membership_id {
         let author_status: Option<String> = connection
@@ -409,8 +443,8 @@ pub(super) fn insert_event(
     )?;
     connection.execute(
         "INSERT INTO events(id, conversation_id, sequence, author_membership_id, kind,
-         causation_id, correlation_id, created_at, finalized)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+         causation_id, correlation_id, thread_root_event_id, reply_to_event_id, created_at, finalized)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             event_id,
             conversation_id,
@@ -419,6 +453,8 @@ pub(super) fn insert_event(
             enum_wire(kind)?,
             causation_id,
             correlation_id,
+            thread.thread_root_event_id,
+            thread.reply_to_event_id,
             now,
             finalized as i64,
         ],
@@ -469,6 +505,8 @@ pub(super) fn insert_event(
         kind,
         causation_id: causation_id.map(str::to_owned),
         correlation_id: correlation_id.map(str::to_owned),
+        thread_root_event_id: thread.thread_root_event_id.map(str::to_owned),
+        reply_to_event_id: thread.reply_to_event_id.map(str::to_owned),
         created_at_unix_ms: now,
         finalized,
         runtime_model: None,
@@ -889,6 +927,12 @@ pub(super) fn validate_import_entry(
                 .is_some_and(|id| !membership_ids.contains(id))
         {
             return Err(anyhow!("conversation_import_event_invalid"));
+        }
+        if let Some(root) = event.thread_root_event_id.as_deref() {
+            validate_identifier(root, "thread_root_event_id")?;
+        }
+        if let Some(reply_to) = event.reply_to_event_id.as_deref() {
+            validate_identifier(reply_to, "reply_to_event_id")?;
         }
         last_sequence = event.sequence;
         for (ordinal, part) in event.parts.iter().enumerate() {

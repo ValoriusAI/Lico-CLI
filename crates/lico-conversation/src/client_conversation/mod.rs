@@ -381,6 +381,10 @@ pub struct ConversationEvent {
     pub kind: EventKind,
     pub causation_id: Option<String>,
     pub correlation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_root_event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_event_id: Option<String>,
     pub created_at_unix_ms: i64,
     pub finalized: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

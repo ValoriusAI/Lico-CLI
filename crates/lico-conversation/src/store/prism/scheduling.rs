@@ -84,10 +84,14 @@ pub(super) fn project(
                 "routeReceipt",
                 "decisionTaskId",
                 "sourceEventIds",
+                "threadRootEventId",
                 "isolation",
                 "opId",
             ] {
-                if let Some(v) = value.get(k).filter(|v| !v.is_null()) {
+                if let Some(v) = value
+                    .get(k)
+                    .filter(|v| !v.is_null() && v.as_str() != Some(""))
+                {
                     item[k] = v.clone();
                 }
             }
@@ -222,7 +226,13 @@ impl ConversationStore {
                  WHERE conversation_id=? AND state='queued' AND json_type(contract_json,'$.launch')='object'
                  ORDER BY created_at,rowid LIMIT 1",[room],|r|Ok((PrismReceipt{run_id:r.get(0)?,seat_id:r.get(1)?,session_id:r.get(2)?},r.get(3)?,r.get(4)?,r.get::<_,String>(5)?))).optional()? else{return Ok(None)};
             let mut contract:Value=serde_json::from_str(&raw)?;
-            let start=PrismStart{deferred:false,source_ids:serde_json::from_value(contract["sourceEventIds"].take())?,prior:serde_json::from_value(contract["prior"].take())?,handoff:serde_json::from_value(contract["handoff"].take())?,reused:false,assistant_id,designation_epoch,receipt};
+            let thread_root_event_id = contract
+                .get("threadRootEventId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let start=PrismStart{deferred:false,source_ids:serde_json::from_value(contract["sourceEventIds"].take())?,thread_root_event_id,prior:serde_json::from_value(contract["prior"].take())?,handoff:serde_json::from_value(contract["handoff"].take())?,reused:false,assistant_id,designation_epoch,receipt};
             tx.execute("UPDATE prism_runs SET lineage_digest=?2,contract_json=json_remove(contract_json,'$.launch','$.prior') WHERE id=?1",params![start.receipt.run_id,lineage_digest])?;
             tx.commit()?;
             Ok(Some((start,contract["launch"].take())))

@@ -166,6 +166,21 @@ fn run_say(args: &[String], json_output: bool) -> Result<()> {
             }
             "--choice" => params.resolve_choice = Some(next_flag_value(args, &mut i, "--choice")?),
             "--note" => params.resolve_note = Some(next_flag_value(args, &mut i, "--note")?),
+            "--thread-root" => {
+                params.thread_root_event_id = Some(next_flag_value(args, &mut i, "--thread-root")?)
+            }
+            "--reply-to" => {
+                params.reply_to_event_id = Some(next_flag_value(args, &mut i, "--reply-to")?)
+            }
+            "--notify-main-chat" => params.notify_main_chat = true,
+            "--notice-target" => {
+                params.thread_notice_target_event_id =
+                    Some(next_flag_value(args, &mut i, "--notice-target")?)
+            }
+            "--notice-summary" => {
+                params.thread_notice_summary =
+                    Some(next_flag_value(args, &mut i, "--notice-summary")?)
+            }
             "--json" => {}
             other if other.starts_with("--") => {
                 return Err(anyhow!("unknown say option: {other}"));

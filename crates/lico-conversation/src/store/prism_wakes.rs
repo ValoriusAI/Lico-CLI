@@ -358,6 +358,7 @@ mod tests {
                     group_id: None,
                     depends_on: &[],
                     source_ids: &[],
+                    thread_root_event_id: None,
                     handoff: None,
                     budget: 1,
                     session_policy: crate::PrismSessionPolicy::Isolated,
